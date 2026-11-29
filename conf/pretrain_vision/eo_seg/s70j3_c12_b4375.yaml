@@ -1,0 +1,13 @@
+# @package _global_
+#
+# A2 Step 7.0j3 (docs/plans/a2_segmentation.md, Step 7, "7.0j3", pre-registered 2026-11-28 before any of its numbers):
+# C196, R0's CloudSen12 recipe (s52_cloudsen12 with learning_rate=3e-3 and seed=42 on the command line, the plateau stop,
+# R0's map base) with the 196-token map of 4,375 codes: arm b4375_224 (b224_4375_long: f16 at 224 px, 14 x 14 = 196
+# tokens, FSQ 7-5-5-5-5). The map order is R0's raster, one map token per input patch, so the sequence keeps R0's length.
+# Differs from s52_cloudsen12 in exactly seg.arm (gate Z40a, eo/scripts/verify_seg_p7j3.py).
+defaults:
+  - s52_cloudsen12
+  - _self_
+
+seg:
+  arm: b4375_224

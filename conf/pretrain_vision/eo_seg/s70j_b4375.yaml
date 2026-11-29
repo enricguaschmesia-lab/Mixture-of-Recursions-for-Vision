@@ -1,0 +1,13 @@
+# @package _global_
+#
+# A2 Step 7.0j (docs/plans/a2_segmentation.md, Step 7, "7.0j", pre-registered 2026-11-28 before any of its numbers):
+# S196, B1's recipe (s70_p7 with learning_rate=3e-3 and seed=42 on the command line, the plateau stop) with a 196-token
+# map of E784's codebook size: arm b4375_224 (b224_4375_long: f16 at 224 px, 14 x 14 = 196 tokens, FSQ 7-5-5-5-5 =
+# 4,375 codes). The map order is B1's raster, one map token per input patch at the same 198-token offsets, so the
+# sequence keeps 1,605 tokens. Differs from s70_p7 in exactly seg.arm (gate Z39a, eo/scripts/verify_seg_p7j.py).
+defaults:
+  - s70_p7
+  - _self_
+
+seg:
+  arm: b4375_224

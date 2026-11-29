@@ -26,7 +26,12 @@ FOLLOWUP = {"b256_64000": "short_B_b256_64000", "c4375_224": "long_C_c4375_224",
             "cosmos16_224": "aligned_D_d224_cosmos16_lg"}
 #: A2 Step 4.3's palette ablation (2026-11-23): the aligned tokenizer itself, its maps rendered with palette.ARBITRARY
 PALETTE_ALIASES = {"aligned_arb": ARMS["aligned"]}
-ALL = {**ARMS, **FOLLOWUP, **PALETTE_ALIASES}
+#: A2 Step 7.0j's diagnostic arm (Enric, 2026-11-28; plan Step 7, "7.0j"): b224_64000_long's recipe with E784's codebook
+#: size (FSQ 7-5-5-5-5, 4,375 codes; f16, 196 tokens). Frozen under band `diag` whether or not it passes rule 1.3's bar
+#: (eo/experiments/segmentation/step70j_freeze.py, Step 1's own freeze()); never A2's pick. Kept apart from FOLLOWUP so
+#: that the gates iterating FOLLOWUP (verify_segmentation Z7followup) are unchanged.
+DIAG = {"b4375_224": "diag_B_b224_4375_long"}
+ALL = {**ARMS, **FOLLOWUP, **PALETTE_ALIASES, **DIAG}
 REPO = Path(__file__).resolve().parents[2]
 
 

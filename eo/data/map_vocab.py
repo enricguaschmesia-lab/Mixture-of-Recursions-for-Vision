@@ -61,7 +61,11 @@ ALIASES: Dict[str, Tuple[str, int, int, int]] = {"b256_64000": ("aligned", 64_00
                                                  "cells_cloudsen12": ("short", 4, 784, 28),
                                                  #: A2 Step 4.3's palette ablation: the aligned tokenizer and slot, the
                                                  #: maps rendered with palette.ARBITRARY (palette.arm_palette)
-                                                 "aligned_arb": ("aligned", 64_000, 196, 14)}
+                                                 "aligned_arb": ("aligned", 64_000, 196, 14),
+                                                 #: A2 Step 7.0j's diagnostic arm (eo/maps/frozen.DIAG): b224_4375_long,
+                                                 #: 196 tokens on the inputs' 14 x 14 grid with 4,375 codes, in the
+                                                 #: aligned slot's first 4,375 ids (never trained beside aligned)
+                                                 "b4375_224": ("aligned", 4_375, 196, 14)}
 #: Route B's aliases, by task (eo/maps/cells.py and eo/eval/seg_routes.py read them).
 CELL_ARMS: Dict[str, str] = {"pastis": "cells_pastis", "cloudsen12": "cells_cloudsen12"}
 
