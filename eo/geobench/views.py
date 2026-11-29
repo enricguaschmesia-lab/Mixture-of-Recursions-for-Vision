@@ -13,6 +13,9 @@ PASTIS (128 px, one crop: the whole patch):
            /data/enric/reports/pastis/step0/patches.parquet; clear for 91.7% of patches)
     p7_j   GEO-Bench-2's 7 evenly spaced indices int(j * T / 7), j = 0..6, dates from the patch's own
            date list at those indices (finding 9)
+KuroSiwo (224-px samples, one crop: the whole sample; the universal map tokenizer plan's G2, 2026-11-29):
+  train  each of the 4,000 samples x 8 dihedral variants;  val  1,000 samples, k = 0;  test  never indexed
+  frames per view (eo/geobench/kurosiwo.FRAMES, sequence order): dem, pre_1, pre_2, post
 CloudSen12 (512-px tiles, 224-px crops):
   train  9 fixed random crops per tile (seed SEED) x 8 dihedral variants = 72 views per tile
   val, test  the 3 x 3 test crops at offsets 0, 144, 288 (eo/maps/tiling.py), k = 0
@@ -33,7 +36,8 @@ from eo.maps import tiling
 SEED = 20261119
 N_RANDOM_CROPS = 9
 CROP = 224
-TOK_ROOT = {"pastis": S.ROOT / "pastis" / "tok", "cloudsen12": S.ROOT / "cloudsen12" / "tok"}
+TOK_ROOT = {"pastis": S.ROOT / "pastis" / "tok", "cloudsen12": S.ROOT / "cloudsen12" / "tok",
+            "kurosiwo": S.ROOT / "kurosiwo" / "tok"}
 STEP0 = Path("/data/enric/reports/pastis/step0/patches.parquet")
 FRAMES_P7 = [f"p7_{j}" for j in range(7)]
 
@@ -88,6 +92,29 @@ def cloudsen12_views() -> pd.DataFrame:
     return v
 
 
+def kurosiwo_views() -> pd.DataFrame:
+    """Train (8 dihedral variants a sample) and val (k = 0); the test split is never indexed."""
+    t = S.kurosiwo_table()
+    rows = []
+    for split in ("train", "val"):
+        ks = range(8) if split == "train" else (0,)
+        for r in t[t.split == split].sort_values("idx").itertuples():
+            for k in ks:
+                rows.append((split, int(r.idx), int(r.idx), 0, 0, 224, k))
+    v = pd.DataFrame(rows, columns=["split", "sample_idx", "sample_id", "y0", "x0", "size", "k"])
+    v.insert(0, "view", np.arange(len(v)))
+    return v
+
+
+def kurosiwo_inputs(views: pd.DataFrame) -> pd.DataFrame:
+    """One row per (view, frame), the frames in sequence order, with each block's modality."""
+    from eo.geobench.kurosiwo import FRAMES, MODALITY
+    rows = [(v.view, f, MODALITY[f]) for v in views.itertuples() for f in FRAMES]
+    x = pd.DataFrame(rows, columns=["view", "frame", "modality"])
+    x.insert(0, "row", np.arange(len(x)))
+    return x
+
+
 def build(task: str) -> dict[str, pd.DataFrame]:
     if task == "pastis":
         v = pastis_views()
@@ -95,6 +122,9 @@ def build(task: str) -> dict[str, pd.DataFrame]:
     if task == "cloudsen12":
         v = cloudsen12_views()
         return {"views": v, "inputs": v.rename(columns={"view": "row"}).assign(view=v.view.values)}
+    if task == "kurosiwo":
+        v = kurosiwo_views()
+        return {"views": v, "inputs": kurosiwo_inputs(v)}
     raise KeyError(task)
 
 

@@ -2,6 +2,8 @@
 
     ARMS      Step 4.0's three arms: aligned (b224_64000_long, 196 tokens), short (b256_15360_long,
               256 tokens), long (c1000_256L, 1,024 tokens). The two superseded 0.1-point picks are not here.
+    UNIVERSAL A2's map tokenizer for every map task since 2026-11-29: b224_4375_long (196 tokens, 4,375 codes), band
+              `universal`; arm b4375_224 serves the same weights.
     load(arm) every file in the arm's SHA256SUMS re-hashed, the repo's loader module equal to the frozen
               copy (else the frozen copy is imported), then the record's `loader_frozen` called
 
@@ -32,6 +34,19 @@ PALETTE_ALIASES = {"aligned_arb": ARMS["aligned"]}
 #: that the gates iterating FOLLOWUP (verify_segmentation Z7followup) are unchanged.
 DIAG = {"b4375_224": "diag_B_b224_4375_long"}
 ALL = {**ARMS, **FOLLOWUP, **PALETTE_ALIASES, **DIAG}
+#: The universal map tokenizer plan's diagnostic arms (docs/plans/a2_universal_map_tokenizer.md, U2, 2026-11-28): the
+#: codebook curve at 196 tokens, frozen under band `diag` by eo/experiments/segmentation/umt_freeze.py; never A2's pick.
+UMT = {"b15360_224": "diag_B_b224_15360_long"}
+#: The plan's held-out arm (G1, 2026-11-29): b224_4375_long's recipe with CloudSen12's maps left out, frozen under band
+#: `heldout` (the record exists once G1's tokenizer is trained and frozen; load and verify refuse it before that)
+UMT["b4375l12_224"] = "heldout_B_b224_4375_lo12"
+ALL.update(UMT)
+#: A2's map tokenizer for every map task (the universal map tokenizer plan, "R"; Enric, 2026-11-29): b224_4375_long frozen
+#: again under band `universal` (eo/experiments/segmentation/umt_universal_freeze.py), the same weights as
+#: DIAG["b4375_224"], whose arm and ids serve it in eo/data/map_vocab.py. Rule 1.3's LULC bar is dropped for it (its
+#: record's bar_exception). It replaces Step 4.0's aligned pick, which stays in ARMS so the gates iterating ARMS hold.
+UNIVERSAL = {"universal": "universal_B_b224_4375_long"}
+ALL.update(UNIVERSAL)
 REPO = Path(__file__).resolve().parents[2]
 
 

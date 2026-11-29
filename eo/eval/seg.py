@@ -218,7 +218,7 @@ def score(task: str, arm: str, codes: np.ndarray, views, device: str = "cuda", m
         raise RuntimeError("views are not a whole number of crops a sample")
     conf = S.Confusion(t.n_classes, t.ignore, device)
     hist = torch.zeros(t.n_classes, dtype=torch.float64)
-    per = maps_per_chunk or {"pastis": 64, "cloudsen12": 4}[task]
+    per = maps_per_chunk or {"pastis": 64, "cloudsen12": 4, "kurosiwo": 64}[task]
     preds_out = []
     with torch.no_grad():
         for s in range(0, len(labels), per):

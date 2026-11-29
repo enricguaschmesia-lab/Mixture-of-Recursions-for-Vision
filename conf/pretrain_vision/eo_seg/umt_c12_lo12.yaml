@@ -1,0 +1,13 @@
+# @package _global_
+#
+# A2 universal map tokenizer, G1 (docs/plans/a2_universal_map_tokenizer.md, "G1", pre-registered 2026-11-29 before any
+# of its numbers): the held-out fine-tune. C196's cell exactly (s70j3_c12_b4375: R0's CloudSen12 recipe, learning_rate
+# 3e-3 and seed 42 on the command line, R0's base) with the map tokenizer trained without CloudSen12's maps: arm
+# b4375l12_224 (b224_4375_lo12, frozen heldout_B_b224_4375_lo12: 196 tokens, 4,375 codes, in b4375_224's ids).
+# Differs from s70j3_c12_b4375 in exactly seg.arm (gate ZG1, verify_seg_umt_g.py).
+defaults:
+  - s70j3_c12_b4375
+  - _self_
+
+seg:
+  arm: b4375l12_224

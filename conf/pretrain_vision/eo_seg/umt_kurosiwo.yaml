@@ -1,0 +1,22 @@
+# @package _global_
+#
+# A2 universal map tokenizer, G2 (docs/plans/a2_universal_map_tokenizer.md, "G2", pre-registered 2026-11-29 before any
+# of its numbers): a KuroSiwo row on b4375_224 (b224_4375_long: 196 tokens, 4,375 codes), a tokenizer that never saw a
+# KuroSiwo map. R0's CloudSen12 recipe (s52_cloudsen12, learning_rate=3e-3 and seed=42 on the command line, R0's base
+# from train_eo.sh --init-from), whose epoch is also 4,000 samples: 125 steps of 32, up to 50 epochs, the plateau stop
+# on the val maps' CE.
+#
+# KuroSiwo (GEO-Bench-2 at 25997dc6): 4,000 training samples x 8 dihedral variants, one view drawn per sample and epoch;
+# val's 1,000 samples at k = 0; test never indexed. The sequence (eo/data/seg_dataset.py, frames dem_s1x3):
+#   [BO_DEM 196 EO] [BO_S1GRD pre_1 EO] [BO_S1GRD pre_2 EO] [BO_S1GRD post EO] [BO_MAP_KUROSIWO 196 EO_MAP] = 990 tokens,
+# sequential positions (no date block: the tortilla holds no acquisition dates).
+# Differs from s52_cloudsen12 in exactly seg.task, seg.frames, seg.arm and max_length (gate ZG2, verify_seg_umt_g.py).
+defaults:
+  - s52_cloudsen12
+  - _self_
+
+seg:
+  task: kurosiwo
+  frames: dem_s1x3
+  arm: b4375_224
+max_length: 990

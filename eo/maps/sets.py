@@ -37,6 +37,15 @@ SPLITS = ("train", "train_sub", "monitor", "fit", "val")
 FORBIDDEN = ("test",)
 
 
+#: Held-out read sets (the universal map tokenizer plan, U3 and G2, 2026-11-28/29): the val maps of a task no map
+#: tokenizer trained on, read to score it. Val only, never a training pool, never in DATASETS (so no tokenizer's
+#: training, monitor or Step 1 read sees them). ids are tortilla rows. Written by umt_u3_kurosiwo.py's `labels`.
+HELD_OUT = {"kurosiwo": {"labels": "/data/enric/reports/a2_seg/umt/u3/kurosiwo_val.npy",
+                         "labels_sha256": "c6c2f7328e8ce5e834586d67124148b8105836e142cf20ea524e216a3fec9355",
+                         "ids": "/data/enric/reports/a2_seg/umt/u3/kurosiwo_val_ids.npy",
+                         "ids_sha256": "a6652bff3363122b33df304b9164d7e555f6bfc15e8e668224321e6e1fcd9f4a"}}
+
+
 class ForbiddenSplit(RuntimeError):
     pass
 
@@ -67,6 +76,14 @@ def load(dataset: str, split: str, mmap: bool = True, check: bool = True) -> tup
     tortilla ids, or TerraMesh val row indices (tok_index.parquet order)."""
     if split in FORBIDDEN or "test" in split:
         raise ForbiddenSplit(f"{dataset}/{split}: Step 1 never reads a test split")
+    if dataset in HELD_OUT:
+        if split != "val":
+            raise KeyError(f"{dataset}/{split}: a held-out read set has its val maps only")
+        ent = HELD_OUT[dataset]
+        if check:
+            _checked(ent["labels"], ent["labels_sha256"])
+            _checked(ent["ids"], ent["ids_sha256"])
+        return np.load(ent["labels"], mmap_mode="r" if mmap else None), np.load(ent["ids"], allow_pickle=False)
     if dataset not in DATASETS or split not in SPLITS:
         raise KeyError(f"unknown set {dataset}/{split}")
     ent = manifest()["sets"][f"{dataset}/{'val' if split == 'val' else 'train'}"]

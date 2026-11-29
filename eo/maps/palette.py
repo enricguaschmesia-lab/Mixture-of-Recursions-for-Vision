@@ -73,6 +73,7 @@ PASTIS_NAMES = ("background", "meadow", "soft winter wheat", "corn", "winter bar
                 "winter durum wheat", "fruits, vegetables, flowers", "potatoes", "leguminous fodder",
                 "soybeans", "orchard", "mixed cereal", "sorghum", "void label")
 CLOUDSEN12_NAMES = ("clear", "thick cloud", "thin cloud", "cloud shadow")
+KUROSIWO_NAMES = ("No Data", "No Water", "Permanent Water", "Flood")
 
 
 @dataclass(frozen=True)
@@ -123,7 +124,15 @@ TASKS: dict[str, Task] = {
     # GEO-Bench-2's CloudSen12 has no void class: all four are scored.
     "cloudsen12": Task("cloudsen12", CLOUDSEN12_NAMES, ignore=None, native=512,
                        assign=_assign(4, None, {1: 8}), lulc_matches={1: 8}),
+    # KuroSiwo (the universal map tokenizer plan, U3 and G2, 2026-11-28/29): a task no map tokenizer trained on.
+    # Permanent Water reuses LULC's water (1); No Data, No Water and Flood take 10, 11, 12. GeoBenchV2 0.9 has no ignore
+    # index for KuroSiwo, so all four are scored. It is outside RECORDED_TASKS, so the palette hash stays Step 1's.
+    "kurosiwo": Task("kurosiwo", KUROSIWO_NAMES, ignore=None, native=224,
+                     assign=_assign(4, None, {2: 1}), lulc_matches={2: 1}),
 }
+#: The tasks palette_record() hashes: Step 1's three, whose assignments every frozen tokenizer and map artifact records
+#: (palette_sha256). A task added later (KuroSiwo) stays out of the hash, so those records stay valid.
+RECORDED_TASKS = ("lulc", "pastis", "cloudsen12")
 
 
 #: A2 Step 4.3's palette ablation (2026-11-23; plan Step 4, "Steps 4.3 and 4.4's design and reading", item 2): the task's
@@ -217,7 +226,7 @@ def palette_record(colours: np.ndarray = UNIVERSAL) -> dict:
     """What a frozen tokenizer records: the colours, each task's assignment, and one hash."""
     rec = {"colours": np.asarray(colours).round(6).tolist(),
            "tasks": {k: {"assign": list(t.assign), "ignore": t.ignore, "classes": list(t.class_names),
-                         "lulc_matches": t.lulc_matches} for k, t in TASKS.items()}}
+                         "lulc_matches": t.lulc_matches} for k, t in TASKS.items() if k in RECORDED_TASKS}}
     rec["sha256"] = hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()
     return rec
 

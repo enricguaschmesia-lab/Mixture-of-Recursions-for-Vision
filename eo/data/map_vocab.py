@@ -66,6 +66,12 @@ ALIASES: Dict[str, Tuple[str, int, int, int]] = {"b256_64000": ("aligned", 64_00
                                                  #: 196 tokens on the inputs' 14 x 14 grid with 4,375 codes, in the
                                                  #: aligned slot's first 4,375 ids (never trained beside aligned)
                                                  "b4375_224": ("aligned", 4_375, 196, 14)}
+#: The universal map tokenizer plan's diagnostic arm (docs/plans/a2_universal_map_tokenizer.md, U2, 2026-11-28):
+#: b224_15360_long, 196 tokens with 15,360 codes, in the short slot's 15,360 ids (never trained beside short or c4375_224)
+ALIASES["b15360_224"] = ("short", 15_360, 196, 14)
+#: The plan's held-out arm (G1, 2026-11-29): b224_4375_lo12, b224_4375_long's recipe without CloudSen12's maps, in the
+#: aligned slot's first 4,375 ids, exactly b4375_224's (never trained beside b4375_224 or aligned)
+ALIASES["b4375l12_224"] = ("aligned", 4_375, 196, 14)
 #: Route B's aliases, by task (eo/maps/cells.py and eo/eval/seg_routes.py read them).
 CELL_ARMS: Dict[str, str] = {"pastis": "cells_pastis", "cloudsen12": "cells_cloudsen12"}
 

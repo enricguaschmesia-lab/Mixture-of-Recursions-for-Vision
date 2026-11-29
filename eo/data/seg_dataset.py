@@ -6,8 +6,14 @@ THE LAYOUTS (plan, "How the inputs and the map are ordered"; the base's nc tempo
     PASTIS-1     [BO_S2L2A s1..s196 EO_S2L2A] [BO_MAP_PASTIS m1..mG EO_MAP]                      396 + (G - 196)
     PASTIS-7     7 x ([BO_Date D EO_Date] [BO_S2L2A .. EO_S2L2A]), chronological, then the map    1,605 + (G - 196)
     CloudSen12   one 224-px crop: [BO_S2L2A .. EO_S2L2A] [BO_MAP_CLOUDSEN12 .. EO_MAP]            396 + (G - 196)
+    KuroSiwo     [BO_DEM .. EO] [BO_S1GRD pre_1 .. EO] [BO_S1GRD pre_2 .. EO] [BO_S1GRD post .. EO]
+                 [BO_MAP_KUROSIWO .. EO_MAP] (frames "dem_s1x3"; the universal map tokenizer plan's G2)  990 + (G - 196)
 
   G is the arm's tokens a map: 196 (aligned), 256 (short), 1,024 (long), eo/data/map_vocab.ARMS.
+  * KuroSiwo (2026-11-29): the tortilla holds no acquisition dates, so no date block; the order fixes each block's
+    role, and every block sits 198 positions after the one before it (the post image 198 before the map). Its
+    input tokens are two artifacts, <task>/tok/DEM_tok224 and S1GRD_tok224, each row-aligned with inputs.parquet
+    (one row per view and frame, eo/geobench/views.py), each present on its own modality's rows.
   * Date blocks carry the day bin only (decision 8: PASTIS is 2018-19, whose year rows barely trained), from
     the date eo/geobench/views.py read off each frame's index in the patch's own date list (inputs.parquet).
     Day bin = (day of year - 1) // 5, temporal_index's rule.
@@ -116,8 +122,11 @@ except Exception:                                # pragma: no cover
     TrainerCallback = object
 
 ROOT = Path("/data/enric/data/geobench2")
-TASKS = ("pastis", "cloudsen12")
-FRAMES = {"pastis": ("p1", "p7"), "cloudsen12": ("single",)}
+TASKS = ("pastis", "cloudsen12", "kurosiwo")
+FRAMES = {"pastis": ("p1", "p7"), "cloudsen12": ("single",), "kurosiwo": ("dem_s1x3",)}
+#: KuroSiwo's input blocks in sequence order and their modalities (= eo/geobench/kurosiwo.FRAMES and MODALITY)
+KS_FRAMES = ("dem", "pre_1", "pre_2", "post")
+KS_MODALITY = {"dem": "DEM", "pre_1": "S1GRD", "pre_2": "S1GRD", "post": "S1GRD"}
 VARIANTS = ("full", "prior", "wrong", "shuffled_dates", "one_date", "wrong_lulc", "wrong_early")
 CHAIN_MOD = "LULC"                               # the chained block's modality (A2 Step 4.3)
 INPUT = "S2L2A"
@@ -192,6 +201,8 @@ def required_length(task: str, frames: str, arm: str, variant: str = "full", cha
     img = (TOKENS_PER_SAMPLE if int(s2_crop) == 224 else NATIVE_SIDE * NATIVE_SIDE) + 2
     if chain:                                    # one LULC block before the image (A2 Step 4.3)
         return 2 * img + g
+    if task == "kurosiwo":
+        return len(KS_FRAMES) * img + g
     if task == "pastis" and frames == "p7":
         d = normalise_dates(dates)
         n = 1 if variant == "one_date" else (len(d) if d is not None else 7)
@@ -240,6 +251,10 @@ class SegSpec:
             raise ValueError(f"arm {self.arm!r}: {sorted(MV.ARMS) + sorted(MV.ALIASES)}")
         if self.map_order not in MAP_ORDERS:
             raise ValueError(f"map_order {self.map_order!r}: {MAP_ORDERS}")
+        if self.task == "kurosiwo" and (self.map_order != "raster" or self.map_shift or self.chain
+                                        or int(self.s2_crop) != 224 or self.dates is not None):
+            raise ValueError("KuroSiwo's layout (G2) is its four input blocks then the raster map: no map order, shift, "
+                             "chain, S2 crop or dates")
         if int(self.map_shift) < 0 or (self.map_shift and self.map_order != "raster"):
             raise ValueError(f"map_shift {self.map_shift}: a non-negative shift of the raster layout only")
         if int(self.s2_crop) not in S2_CROPS:
@@ -336,20 +351,35 @@ class SegDataset(Dataset):
         if meta.get("arm") != sp.arm or int(meta["frozen"]["tokens"]) != self.n_map \
                 or int(meta["frozen"]["n_codes"]) != self.map_size or int(meta["n_views"]) != len(views):
             raise RuntimeError(f"{mdir}/metadata.json is not arm {sp.arm}'s map over these {len(views)} views")
-        idir = tok / f"{INPUT}_tok{int(sp.s2_crop)}"
-        imeta = json.loads((idir / "metadata.json").read_text())
-        per = TOKENS_PER_SAMPLE if not self.native else NATIVE_SIDE * NATIVE_SIDE
-        if int(imeta["n_rows"]) != len(inputs) or int(imeta["tokens_per_sample"]) != per:
-            raise RuntimeError(f"{idir}/metadata.json does not match inputs.parquet")
-        if self.native and int(imeta.get("crop", -1)) != NATIVE_CROP:
-            raise RuntimeError(f"{idir}/metadata.json is not a {NATIVE_CROP}-px artifact")
+        self.by_mod = None
+        if sp.task == "kurosiwo":                      # two input artifacts, each on its own modality's rows
+            self.by_mod, imeta = {}, {}
+            for mod in sorted(set(KS_MODALITY.values())):
+                d = tok / f"{mod}_tok224"
+                m = json.loads((d / "metadata.json").read_text())
+                if int(m["n_rows"]) != len(inputs) or int(m["tokens_per_sample"]) != TOKENS_PER_SAMPLE \
+                        or m.get("modality") != mod:
+                    raise RuntimeError(f"{d}/metadata.json does not match inputs.parquet")
+                pres = np.load(d / "present.npy")
+                if not np.array_equal(pres, inputs.modality.values == mod):
+                    raise RuntimeError(f"{d}: present on other rows than inputs.parquet's {mod} rows")
+                self.by_mod[mod], imeta[mod] = np.load(d / "tokens.npy", mmap_mode="r"), m
+            self.s2, s2_present = None, None
+        else:
+            idir = tok / f"{INPUT}_tok{int(sp.s2_crop)}"
+            imeta = json.loads((idir / "metadata.json").read_text())
+            per = TOKENS_PER_SAMPLE if not self.native else NATIVE_SIDE * NATIVE_SIDE
+            if int(imeta["n_rows"]) != len(inputs) or int(imeta["tokens_per_sample"]) != per:
+                raise RuntimeError(f"{idir}/metadata.json does not match inputs.parquet")
+            if self.native and int(imeta.get("crop", -1)) != NATIVE_CROP:
+                raise RuntimeError(f"{idir}/metadata.json is not a {NATIVE_CROP}-px artifact")
+            self.s2 = np.load(idir / "tokens.npy", mmap_mode="r")
+            s2_present = np.load(idir / "present.npy")
         self.maps = np.load(mdir / "tokens.npy", mmap_mode="r")
-        self.s2 = np.load(idir / "tokens.npy", mmap_mode="r")
         # The map artifact must hold every view of the split read (checked below, once the split is selected): Route B's
         # cells (A2 Step 4.2) hold train and val only, since the test split's labels are never read.
         map_present = np.load(mdir / "present.npy")
-        s2_present = np.load(idir / "present.npy")
-        if not self.native and not s2_present.all():
+        if s2_present is not None and not self.native and not s2_present.all():
             raise RuntimeError(f"{tok}: an artifact is incomplete")
         self.map_meta, self.input_meta = meta, imeta
         self.lulc = None
@@ -372,6 +402,14 @@ class SegDataset(Dataset):
                 raise RuntimeError("inputs.parquet does not hold every frame of every view")
             self.in_rows = piv.loc[views.view].to_numpy(np.int64)
             self.in_dates = dates.loc[views.view].to_numpy(np.int64)
+        elif sp.task == "kurosiwo":
+            piv = inputs.pivot(index="view", columns="frame", values="row")[list(KS_FRAMES)]
+            mods = inputs.pivot(index="view", columns="frame", values="modality")[list(KS_FRAMES)]
+            if len(piv) != len(views) or piv.isna().any().any() or \
+                    not (mods == pd.Series(KS_MODALITY)[list(KS_FRAMES)].values).all().all():
+                raise RuntimeError("kurosiwo: inputs.parquet does not hold every frame of every view, with its modality")
+            self.in_rows = piv.loc[views.view].to_numpy(np.int64)
+            self.in_dates = None
         else:
             if not np.array_equal(inputs.view.values, views.view.values):
                 raise RuntimeError("cloudsen12: inputs and views are not row-aligned")
@@ -443,6 +481,12 @@ class SegDataset(Dataset):
         body = torch.from_numpy(np.asarray(self.s2[row]).astype(np.int64)) + info.codebook_offset
         return torch.cat([torch.tensor([info.bo_id]), body, torch.tensor([info.eo_id])])
 
+    def _mod_chunk(self, mod: str, row: int) -> torch.Tensor:
+        """[BO_<mod>, the row's codes (+ the modality's offset), EO_<mod>] (KuroSiwo's DEM and S1GRD blocks)."""
+        info = self.V.get_modality(mod)
+        body = torch.from_numpy(np.asarray(self.by_mod[mod][row]).astype(np.int64)) + info.codebook_offset
+        return torch.cat([torch.tensor([info.bo_id]), body, torch.tensor([info.eo_id])])
+
     def _lulc_chunk(self, view: int) -> torch.Tensor:
         """[BO_LULC, the view's generated LULC codes (+ LULC's offset), EO_LULC] (CHAIN)."""
         info = self.V.get_modality(CHAIN_MOD)
@@ -510,6 +554,9 @@ class SegDataset(Dataset):
         src = self.derangement()[view] if variant == "wrong" else view
         rows = self.in_rows[src]
         chunks, mods = [], []
+        if self.spec.task == "kurosiwo":                # DEM, then the three S1 acquisitions, no date block
+            mods = [KS_MODALITY[f] for f in KS_FRAMES]
+            return [self._mod_chunk(m, int(r)) for m, r in zip(mods, rows)], mods
         if self.spec.frames != "p7":                    # PASTIS-1 and CloudSen12: one image, no date block
             chunks, mods = [self._s2_chunk(int(r)) for r in rows], [INPUT] * len(rows)
             if self.lulc is not None:                   # CHAIN: the LULC block first

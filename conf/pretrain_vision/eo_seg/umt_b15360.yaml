@@ -1,0 +1,14 @@
+# @package _global_
+#
+# A2 universal map tokenizer plan, U2b and U2c (docs/plans/a2_universal_map_tokenizer.md, pre-registered 2026-11-28
+# before any of their numbers): S196's cell (eo_seg/s70j_b4375: s70_p7 + seg.arm, with learning_rate=3e-3 and seed=42
+# on the command line, the plateau stop) with the 196-token map of 15,360 codes: arm b15360_224 (b224_15360_long: f16 at
+# 224 px, 14 x 14 = 196 tokens, FSQ 8-8-8-6-5). B1's raster order, one map token per input patch at the 198-token
+# offsets; 1,605 tokens. Differs from s70_p7 in exactly seg.arm (gate ZU2, eo/scripts/verify_seg_umt.py). U2c runs it
+# with seg.root set to the canonical-pure-code root.
+defaults:
+  - s70_p7
+  - _self_
+
+seg:
+  arm: b15360_224
