@@ -146,20 +146,19 @@ def _build_ben(cfg, want="train"):
       ben.unlab                     L11b: {role, teacher, condition, ratio}; training only, the
                                     teacher-block examples on top of the labelled ones (BenMixDataset)
     """
-    from eo.data.ben_dataset import BenMixDataset, BenTokenDataset, CONDITIONS
+    from eo.data.ben_dataset import BenMixDataset, BenTokenDataset, from_config
 
     bcfg = cfg.get("ben", {})
     role = bcfg.get("train_role", "ft_train") if want == "train" else bcfg.get("eval_role", None)
     if role is None:
         return None
     root = MULTIMODAL_DATASETS["ben_multimodal"]["root_dir"]
-    ds = BenTokenDataset(root=root, role=role,
-                         condition="random", seed=cfg.get("seed", 42),
-                         max_length=cfg.max_length, loss_on=bcfg.get("loss_on", "labels"),
-                         conditions=tuple(bcfg.get("conditions", None) or CONDITIONS),
-                         gen_s2=bcfg.get("gen_s2", None))
-    print(f"BEN {want}: role {role}, {len(ds)} patches, loss on {ds.loss_on}, conditions {ds.conditions}, "
-          f"max_length {ds.max_length} (required {ds.required_length})")
+    # ben.source (v1, the default, or benv2), ben.root and the run's id layout (A4 Step 4): from_config. BEN v1's
+    # root stays this table's BEN_ROOT, as before.
+    v1 = (bcfg.get("source", None) or "v1") == "v1"
+    ds = from_config(cfg, role, max_length=cfg.max_length, **({"root": root} if v1 else {}))
+    print(f"BEN {want}: source {ds.source}, layout {ds.V.__name__}, role {role}, {len(ds)} patches, loss on "
+          f"{ds.loss_on}, conditions {ds.conditions}, max_length {ds.max_length} (required {ds.required_length})")
     unl = bcfg.get("unlab", None)
     if want == "train" and unl:
         u = BenTokenDataset(root=root, role=unl["role"], condition=unl.get("condition", "S1"),

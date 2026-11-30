@@ -43,6 +43,22 @@ examples are unchanged (gate X10b/X11a hold them bit-identical):
   generated S2 body (S1 -> S2 by the extended base, stored like a token dir), UNMARKED: the model
   cannot tell it from a real S2 except by its content. `conditions=` adds it to the random draw.
 
+A DATE INPUT (A4 Step 6's T6, 2026-11-30; `date="first"`, BEN v2 on nc only). The patch's acquisition date goes
+first as `[BO_Date Y D EO_Date]` (temporal_index.date_ids: year 2015 + Y, day bin (day of year - 1) // 5), as the
+temporal pilot saw dates, and positions follow the pilot's LATTICE (temporal_dataset.lattice_positions): after the date
+block the counter goes back to where it began, so the image blocks keep positions 0..197 and 198..395 and the label
+block starts at 396, exactly as without a date. Prompts carry the same positions (`prompt_positions`); a decoder that
+ignored them would shift every image block by four. The date is an input: the wrong-input control takes it from the
+other patch, with the other inputs. Default "none": every example as before.
+
+BEN v2 (A4 Step 4, 2026-11-30). `source="benv2"` reads GEO-Bench-2's BigEarthNet v2, tokenized by
+eo/scripts/tokenize_benv2.py: `index.parquet` and `labels19.npy` (multi-hot, test rows -1) under its root,
+adapted by `load_index_v2` to v1's columns (row, labels19 as a 19-bit mask, s2 = the patch id, a bool column per
+split). Its roles are `train` and `val`; `test` serves prompts only, its labels staying unread until the
+protocol's test read. `vocab=` names the id layout: ben_vocab (v1, the default, so every earlier example is
+unchanged) or ben_vocab_nc (BEN's 21 ids in the Coords-free temporal table). `from_config` resolves source,
+root and layout from a run's config, for training (lm_dataset/load_dataset.py) and eval_ben.py alike.
+
 Runs in `.venv`.
 """
 from __future__ import annotations
@@ -63,6 +79,12 @@ from lm_dataset.sequence_assembly import assemble_sequence
 
 DEFAULT_ROOT = os.environ.get("BEN_ROOT", "/data/enric/data/BigEarthNet")
 INDEX_NAME = "index_v1.parquet"
+#: BEN v2 (GEO-Bench-2): its token root on the workstation (on RCP the launcher overrides ben.root)
+BENV2_ROOT = "/data/enric/data/geobench2/benv2/tok"
+#: source -> (default root, the metadata.json key naming each token dir's tokenizer modality)
+SOURCES = {"v1": (DEFAULT_ROOT, "tokenizer_modality"), "benv2": (BENV2_ROOT, "modality")}
+#: BEN v2's splits; test serves prompts only (its labels are -1 in labels19.npy)
+BENV2_ROLES = ("train", "val", "test")
 CONDITIONS = ("S1", "S2", "S1S2")
 #: L10: S1 with a generated S2 in S2's slot (needs gen_s2); never part of the default draw
 GEN_CONDITION = "S1G2"
@@ -72,11 +94,44 @@ INPUT_WIDTH = TOKENS_PER_SAMPLE + 2
 # The absolute bound: both inputs plus a label block carrying all 19 classes.
 MAX_LENGTH_BOUND = 2 * INPUT_WIDTH + V.N_CLASSES + 2          # 417
 _TEACHER_STREAM = 1                                          # the teacher-block draw's RNG key tag
+DATE_MODES = ("none", "first")                               # T6's date input (BEN v2 on nc only)
+DATE_WIDTH = 4                                               # BO_Date Y D EO_Date
 
 
-def load_index(root: str = DEFAULT_ROOT):
+def load_index(root: str = DEFAULT_ROOT, source: str = "v1"):
+    if source == "benv2":
+        return load_index_v2(root)
+    if source != "v1":
+        raise ValueError(f"BEN source {source!r}: one of {tuple(SOURCES)}")
     import pandas as pd
     return pd.read_parquet(Path(root) / INDEX_NAME)
+
+
+def load_index_v2(root: str = BENV2_ROOT):
+    """BEN v2's index in v1's columns: row (tortilla position order), labels19 (bit c = class c in the canonical
+    order, -1 for an unlabelled row), s2 (the patch id), split, and one bool column per split (the roles)."""
+    import pandas as pd
+    root = Path(root)
+    idx = pd.read_parquet(root / "index.parquet")
+    y = np.load(root / "labels19.npy")
+    if not (idx["row"].to_numpy() == np.arange(len(idx))).all():
+        raise RuntimeError(f"{root / 'index.parquet'}: rows are not 0..N-1")
+    if y.shape != (len(idx), V.N_CLASSES):
+        raise RuntimeError(f"{root / 'labels19.npy'}: shape {y.shape}, index has {len(idx)} rows x {V.N_CLASSES}")
+    unl = (y < 0).all(1)
+    if not ((y < 0).any(1) == unl).all() or not np.isin(y[~unl], (0, 1)).all():
+        raise RuntimeError(f"{root / 'labels19.npy'}: a row is neither multi-hot nor wholly -1")
+    split = idx["split"].astype(str).to_numpy()
+    if not np.isin(split, BENV2_ROLES).all() or not (unl == (split == "test")).all():
+        raise RuntimeError(f"{root}: the unlabelled rows are not exactly the test split")
+    masks = (y.astype(np.int64) << np.arange(V.N_CLASSES, dtype=np.int64)).sum(1)
+    masks[unl] = -1
+    out = pd.DataFrame({"row": idx["row"].to_numpy(np.int64), "labels19": masks,
+                        "s2": idx["patch_id"].astype(str).to_numpy(), "split": split,
+                        "date": idx["date"].astype(str).to_numpy()})
+    for r in BENV2_ROLES:
+        out[r] = split == r
+    return out
 
 
 def load_teacher(root, name: str):
@@ -101,8 +156,24 @@ class BenTokenDataset(Dataset):
                  max_length: Optional[int] = MAX_LENGTH_BOUND, loss_on: str = "labels",
                  rows: Optional[Sequence[int]] = None, index=None,
                  conditions: Sequence[str] = CONDITIONS, gen_s2: Optional[str] = None,
-                 teacher: Optional[str] = None, prompts_only: bool = False):
+                 teacher: Optional[str] = None, prompts_only: bool = False,
+                 vocab=None, source: str = "v1", date: str = "none"):
         super().__init__()
+        if date not in DATE_MODES:
+            raise ValueError(f"date must be one of {DATE_MODES}, got {date!r}")
+        if source not in SOURCES:
+            raise ValueError(f"BEN source {source!r}: one of {tuple(SOURCES)}")
+        # The id layout: ben_vocab (v1) unless a registry is given (ben_vocab_nc for an nc temporal base).
+        self.V = V if vocab is None else vocab
+        self.source = source
+        if source == "benv2" and (gen_s2 is not None or teacher is not None):
+            raise ValueError("gen_s2 and teacher blocks exist for BEN v1 only")
+        if date != "none" and (source != "benv2" or not hasattr(self.V, "date_block")):
+            raise ValueError("a date input exists for BEN v2 on the nc layout only (ben_vocab_nc's date ids)")
+        self.date = date
+        if source == "benv2" and role == "test" and rows is None and not prompts_only:
+            raise ValueError("BEN v2's test split serves prompts only (prompts_only=True): its labels stay unread "
+                             "until the protocol's test read")
         conditions = tuple(conditions)
         if not conditions or len(set(conditions)) != len(conditions) \
                 or any(c not in _COND_INPUTS for c in conditions):
@@ -124,12 +195,17 @@ class BenTokenDataset(Dataset):
             raise ValueError("prompts_only serves no labels, so it takes no teacher")
         self.epoch = 0
 
-        idx = load_index(root) if index is None else index
+        idx = load_index(root, source) if index is None else index
         if "labels19" not in idx.columns:
             raise RuntimeError(f"{self.root / INDEX_NAME} has no labels yet "
                                f"(run build_ben_index.py labels after packing)")
         assert (idx["row"].values == np.arange(len(idx))).all(), "index rows must be 0..N-1"
         self.n_rows = len(idx)
+        self.index_frame = idx             # the frame itself, so a caller can build more datasets on it
+        self._dates = None
+        if self.date != "none":
+            from eo.data.temporal_index import date_ids
+            self._dates = date_ids(idx["date"].tolist()).astype(np.int64)     # (N, 2): year id, day bin
         self.labels19 = idx["labels19"].to_numpy(np.int64)
         self.patch = idx["s2"].tolist()
         if rows is None:
@@ -177,9 +253,9 @@ class BenTokenDataset(Dataset):
             if int(meta.get("crop", -1)) != CROP or int(meta.get("tokens_per_sample", -1)) != TOKENS_PER_SAMPLE:
                 raise RuntimeError(f"{d}: crop/tokens_per_sample {meta.get('crop')}/"
                                    f"{meta.get('tokens_per_sample')} != contract {CROP}/{TOKENS_PER_SAMPLE}")
-            if meta.get("tokenizer_modality") != mod:
-                raise RuntimeError(f"{d}: tokenized with {meta.get('tokenizer_modality')!r}, "
-                                   f"expected {mod!r}")
+            mkey = SOURCES[source][1]
+            if meta.get(mkey) != mod:
+                raise RuntimeError(f"{d}: tokenized with {meta.get(mkey)!r}, expected {mod!r}")
             p = np.load(d / "present.npy")
             if p.shape[0] != self.n_rows:
                 raise RuntimeError(f"{d}: {p.shape[0]} rows, index has {self.n_rows}")
@@ -188,7 +264,7 @@ class BenTokenDataset(Dataset):
                 raise RuntimeError(f"{d}: {missing} of the selected rows are not tokenized")
             self._present[src] = p
         n_inputs = max(len(_COND_INPUTS[c]) for c in active)
-        self.required_length = int(n_inputs * INPUT_WIDTH + n_lab.max() + 2)
+        self.required_length = int(n_inputs * INPUT_WIDTH + n_lab.max() + 2) + (DATE_WIDTH if self.date != "none" else 0)
         if max_length is None:
             self.max_length = self.required_length
         elif max_length < self.required_length:
@@ -211,10 +287,15 @@ class BenTokenDataset(Dataset):
         return self._tokens
 
     def _chunk(self, src: str, row: int) -> torch.Tensor:
-        info = V.get_modality(V.INPUT_MODALITIES["S2" if src == "G2" else src])   # G2: S2's own slot
+        info = self.V.get_modality(V.INPUT_MODALITIES["S2" if src == "G2" else src])   # G2: S2's own slot
         raw = self._arrays()[src][row]
         body = torch.from_numpy(np.asarray(raw, dtype=np.int64)) + info.codebook_offset  # int64 FIRST
         return torch.cat([torch.tensor([info.bo_id]), body, torch.tensor([info.eo_id])])
+
+    def date_chunk(self, row: int) -> torch.Tensor:
+        """`BO_Date Y D EO_Date` of index row `row`'s acquisition date (date mode only)."""
+        y, d = (int(v) for v in self._dates[int(row)])
+        return torch.tensor(self.V.date_block(y, d), dtype=torch.long)
 
     def chunk(self, src: str, row: int) -> torch.Tensor:
         """`BO body EO` of input `src` ("S1" | "S2" | "G2") for index row `row`, in global ids."""
@@ -260,13 +341,20 @@ class BenTokenDataset(Dataset):
         row = int(self.rows[pos])
         srcs = self.inputs_for(pos)
         chunks = [self._chunk(s, row) for s in srcs]
-        block = torch.tensor(V.label_block(self.block_classes(pos)), dtype=torch.long)
-        mids = [V.MODALITY_TO_ID[V.INPUT_MODALITIES["S2" if s == "G2" else s]] for s in srcs] \
-            + [V.MODALITY_TO_ID["BEN"]]
+        block = torch.tensor(self.V.label_block(self.block_classes(pos)), dtype=torch.long)
+        mids = [self.V.MODALITY_TO_ID[V.INPUT_MODALITIES["S2" if s == "G2" else s]] for s in srcs] \
+            + [self.V.MODALITY_TO_ID["BEN"]]
+        if self.date != "none":                     # T6: the date block first, on the pilot's lattice
+            chunks = [self.date_chunk(row)] + chunks
+            mids = [self.V.MODALITY_TO_ID["Date"]] + mids
         out = assemble_sequence(chunks=chunks + [block], chunk_modality_ids=mids,
                                 chunk_shufflable=[False] * len(mids), max_length=self.max_length,
-                                pad_id=V.PAD_ID, rng=np.random.default_rng(0),
+                                pad_id=self.V.PAD_ID, rng=np.random.default_rng(0),
                                 shuffle_image_patches=False)
+        if self.date != "none":
+            from eo.data.temporal_dataset import lattice_positions
+            out["position_ids"] = lattice_positions([int(c.shape[0]) for c in chunks + [block]],
+                                                    [True] + [False] * (len(chunks) - 1) + [False], self.max_length)
         if self.loss_on == "labels":
             n_in = sum(int(c.shape[0]) for c in chunks)
             keep = torch.zeros_like(out["labels"], dtype=torch.bool)
@@ -280,7 +368,35 @@ class BenTokenDataset(Dataset):
         inputs (the wrong-input control) while the truth stays this patch's."""
         row = int(self.rows[pos]) if input_row is None else int(input_row)
         chunks = [self._chunk(s, row) for s in _COND_INPUTS[condition]]
-        return torch.cat(chunks + [torch.tensor([V.BO_BEN])])
+        if self.date != "none":                     # the date is an input: the input row's
+            chunks = [self.date_chunk(row)] + chunks
+        return torch.cat(chunks + [torch.tensor([self.V.BO_BEN])])
+
+    def prompt_positions(self, pos: int, condition: str) -> Optional[torch.Tensor]:
+        """The prompt's position_ids: None without a date (the model's own 0..L-1, as always); with one, the lattice
+        (the date block at 0..3, then the inputs from 0, so BO_BEN sits where it sits without a date)."""
+        if self.date == "none":
+            return None
+        from eo.data.temporal_dataset import lattice_positions
+        widths = [DATE_WIDTH] + [INPUT_WIDTH] * len(_COND_INPUTS[condition]) + [1]
+        return lattice_positions(widths, [True] + [False] * (len(widths) - 1), sum(widths))
+
+
+def from_config(cfg, role: str, condition: str = "random", **kw) -> BenTokenDataset:
+    """The BEN dataset a run's config names: `ben.source` (v1, the default, or benv2), `ben.root` (else the
+    source's default; v1's is BEN_ROOT), and the id layout of the run's registry (ben_vocab, or ben_vocab_nc under
+    multimodal.vocab nc). Keyword arguments pass through (prompts_only, rows, max_length, ...)."""
+    from lm_dataset.modality_registry import get_registry
+    bcfg = cfg.get("ben", {}) or {}
+    source = bcfg.get("source", None) or "v1"
+    if source not in SOURCES:
+        raise ValueError(f"ben.source {source!r}: one of {tuple(SOURCES)}")
+    root = kw.pop("root", None) or bcfg.get("root", None) or SOURCES[source][0]
+    args = dict(seed=cfg.get("seed", 42), max_length=cfg.get("max_length", MAX_LENGTH_BOUND),
+                loss_on=bcfg.get("loss_on", "labels"), date=bcfg.get("date", None) or "none",
+                conditions=tuple(bcfg.get("conditions", None) or CONDITIONS), gen_s2=bcfg.get("gen_s2", None))
+    args.update(kw)
+    return BenTokenDataset(root=root, role=role, condition=condition, vocab=get_registry(cfg), source=source, **args)
 
 
 class BenMixDataset(Dataset):

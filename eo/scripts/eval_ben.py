@@ -13,6 +13,12 @@ the class prior and thresholds chosen on val are computed by ben_report.py, not 
 
 Before any number: `cache_check` compares KV-cached against uncached decoding on real
 prompts and refuses above its tolerance.
+
+BEN v2 (A4 Step 4, 2026-11-30): the data source, its root and the id layout come from the config
+(`ben.source`, `ben.root`, `multimodal.vocab`; eo/data/ben_dataset.from_config), and the decoder checks
+the prompts against the model's own layout. Every metrics JSON also carries GEO-Bench-2's headline,
+`marginal_macro_f1_at_0.5` (the Rao-Blackwellized marginal strictly above 0.5, macro F1 as torchmetrics
+computes it, eo/eval/ben.f1_macro_tm), and the greedy set's macro F1 the same way.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from eo.ben import labels as L  # noqa: E402
-from eo.data.ben_dataset import BenTokenDataset, CONDITIONS, load_index  # noqa: E402
+from eo.data.ben_dataset import CONDITIONS, from_config  # noqa: E402
 from eo.eval import ben as E  # noqa: E402
 from eo.finetune.init import build_finetuned  # noqa: E402
 
@@ -73,6 +79,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--init-from", default="/data/enric/runs/pretrain/phase6/base/b10_ext_ckpt3300",
                     help="the extended base (finetune.init_from); used by --checkpoint none")
+    ap.add_argument("--override", action="append", default=[], metavar="KEY=VALUE",
+                    help="a Hydra override for the composed config, repeatable (e.g. ben.root=<the site's token root>)")
     a = ap.parse_args()
 
     dev = "cuda"
@@ -85,8 +93,13 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     ac = {"none": None, "fp16": torch.float16, "bf16": torch.bfloat16}[a.autocast]
 
-    model, cfg = build_finetuned(a.config, ck, device=dev, overrides=[f"finetune.init_from={a.init_from}"])
-    idx = load_index()
+    model, cfg = build_finetuned(a.config, ck, device=dev,
+                                 overrides=[f"finetune.init_from={a.init_from}"] + list(a.override))
+    # gen_s2=None: as before, this script reads only the real inputs (an L10 config's generated S2 dir is not opened)
+    probe_ds = from_config(cfg, a.role, condition=CONDITIONS[0], gen_s2=None)
+    idx = probe_ds.index_frame           # read once; each condition's dataset below reuses it
+    if probe_ds.V is not E.layout_of(model):
+        sys.exit(f"the config's BEN layout {probe_ds.V.__name__} is not the model's {E.layout_of(model).__name__}")
     commit = subprocess.run(["git", "-C", str(Path(__file__).resolve().parents[2]), "rev-parse",
                              "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
 
@@ -96,17 +109,20 @@ def main():
         if npz.exists():
             print(f"[skip] {npz}")
             continue
-        ds = BenTokenDataset(role=a.role, condition=cond, index=idx)
+        ds = from_config(cfg, a.role, condition=cond, index=idx, gen_s2=None)
         pos = np.arange(len(ds))
         if a.limit:
             pos = np.sort(np.random.default_rng(a.seed).permutation(len(ds))[: a.limit])
         rows = ds.rows[pos]
         inp_rows = rows[derangement(len(rows), a.seed + 1)] if a.wrong_input else rows
 
+        # A date input (A4 Step 6's T6) puts the prompt on the lattice: its positions go with it, never 0..L-1.
+        pp0 = ds.prompt_positions(int(pos[0]), cond)
+        ppos = (lambda n: None) if pp0 is None else (lambda n: pp0.unsqueeze(0).expand(n, -1).contiguous().to(dev))
         # Cache check on this condition's real prompts, before any number is kept.
         probe = torch.stack([ds.prompt(int(p), cond, input_row=int(r))
                              for p, r in zip(pos[:4], inp_rows[:4])]).to(dev)
-        cc = E.cache_check(model, probe, autocast=ac)
+        cc = E.cache_check(model, probe, autocast=ac, position_ids=ppos(probe.shape[0]))
         why = refusal(cc, CACHE_TOL[a.autocast])
         if why:
             sys.exit(why)
@@ -118,7 +134,7 @@ def main():
             bp, br = pos[b0:b0 + a.batch], inp_rows[b0:b0 + a.batch]
             prompts = torch.stack([ds.prompt(int(p), cond, input_row=int(r)) for p, r in zip(bp, br)]).to(dev)
             r = E.decode_labels(model, prompts, k_samples=a.k, greedy=True,
-                                seed=a.seed * 1_000_003 + b0, autocast=ac)
+                                seed=a.seed * 1_000_003 + b0, autocast=ac, position_ids=ppos(prompts.shape[0]))
             for k in acc:
                 acc[k].append(r[k])
             steps.append(r["greedy_steps"])
@@ -131,16 +147,23 @@ def main():
             sys.exit(why)
         truth = np.stack([np.isin(np.arange(L.N_CLASSES), ds.classes(int(rw))) for rw in rows])
         np.savez_compressed(npz, rows=rows, input_rows=inp_rows, truth=truth, **res)
+        tm_marg = E.f1_macro_tm(truth, res["marginal"] > 0.5)
+        tm_greedy = E.f1_macro_tm(truth, res["greedy"])
         m = {"condition": cond, "wrong_input": a.wrong_input, "n": int(len(rows)), "k": a.k,
+             "source": ds.source, "layout": ds.V.__name__, "date": ds.date,
+             "marginal_macro_f1_at_0.5": tm_marg["macro_f1"], "marginal_per_class_f1_at_0.5": tm_marg["per_class_f1"],
+             "greedy_macro_f1_tm": tm_greedy["macro_f1"],
              **{f"greedy_{k}": v for k, v in E.f1_scores(truth, res["greedy"]).items() if k != "per_class_f1"},
              **{k: v for k, v in E.map_scores(truth, res["marginal"]).items() if k != "per_class_ap"},
              "mean_slot_mass": float(res["slot_mass"].mean()),
              "mean_labels_true": float(truth.sum(1).mean()), "mean_labels_greedy": float(res["greedy"].sum(1).mean()),
              "seconds": round(time.time() - t0, 1), "patches_per_s": round(len(rows) / (time.time() - t0), 2),
-             "cache_check": cc, "config": a.config, "checkpoint": ck, "gpu": gpu, "autocast": a.autocast,
+             "cache_check": cc, "config": a.config, "overrides": list(a.override), "checkpoint": ck, "gpu": gpu,
+             "autocast": a.autocast,
              "fork_commit": commit, "limit": a.limit}
         (out / f"{name}.json").write_text(json.dumps(m, indent=2) + "\n")
-        print(f"{a.tag} {ck_name} {a.role} {name}: micro-F1 {m['greedy_micro_f1']:.4f}  "
+        print(f"{a.tag} {ck_name} {a.role} {name}: macro-F1@0.5 {m['marginal_macro_f1_at_0.5']:.4f}  "
+              f"micro-F1 {m['greedy_micro_f1']:.4f}  "
               f"micro-mAP {m['micro_map']:.4f}  macro-mAP {m['macro_map']:.4f}  "
               f"slot {m['mean_slot_mass']:.3f}  ({m['seconds']} s)", flush=True)
 

@@ -1,0 +1,14 @@
+# @package _global_
+#
+# BEN v2, LoRA: A4's recipe (A4 Step 4, 2026-11-30). Rank-16 adapters on q/k/v/o/gate/up/down plus BEN's 21 rows, a
+# Parameter of their own; the rows below them and the 87 date rows after them stay frozen (eo/finetune/lora.py's
+# tail), checked bit-identical after training. 10x full fine-tuning's learning rate, no weight decay, as b10_lora.
+# Differs from benv2_base in exactly finetune.regime, learning_rate and weight_decay (gate ZB11).
+defaults:
+  - benv2_base
+  - _self_
+
+finetune:
+  regime: lora
+learning_rate: 1.0e-3
+weight_decay: 0.0

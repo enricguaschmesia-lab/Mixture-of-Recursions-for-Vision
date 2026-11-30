@@ -674,6 +674,39 @@ def main(argv=None) -> int:
         print("\n(Phase 6 controls skipped: no extended checkpoint or BEN tokens on this machine)")
     cases += ben_cases
 
+    # --- A4 Step 4 (2026-11-30): BEN v2 (GEO-Bench-2's BigEarthNet v2) on the nc temporal table, from either
+    # candidate base (eo_ben/benv2_lora). Test is never a training or eval role; v1-only features are refused. ---
+    v2_cfg = REPO / "conf/pretrain_vision/eo_ben/benv2_lora.yaml"
+    v2_root = Path("/data/enric/data/geobench2/benv2/tok")
+    v2_bases = {"single-date": Path("/data/enric/runs/pretrain/temporal/base/b10cltrxnc_ext_temporal_nc_ckpt33000"),
+                "pilot": Path("/data/enric/runs/pretrain/a4_ben/base/b10cltrxnct_ckpt2960")}
+    v2_cases, v2_pos = [], []
+    if (v2_bases["single-date"] / "extension.json").is_file() and (v2_root / "S1GRD_tok224/present.npy").is_file():
+        def v2(init, **ov):
+            return dict(env=GOOD_ENV, config=v2_cfg, overrides={"finetune.init_from": str(init), **ov})
+        v2_notok = tmp / "benv2_notok"
+        v2_notok.mkdir()
+        for f in ("index.parquet", "labels19.npy"):
+            (v2_notok / f).symlink_to(v2_root / f)
+        sd = v2_bases["single-date"]
+        v2_cases = [
+            ("BEN v2: eval role test",           "BEN data",  v2(sd, **{"ben.eval_role": "test"})),
+            ("BEN v2: train role test",          "BEN data",  v2(sd, **{"ben.train_role": "test"})),
+            ("BEN v2: a root without tokens",    "BEN data",  v2(sd, **{"ben.root": str(v2_notok)})),
+            ("BEN v2: a root without an index",  "BEN data",  v2(sd, **{"ben.root": str(tmp)})),
+            ("BEN v2: an unknown source",        "BEN data",  v2(sd, **{"ben.source": "benv3"})),
+            # `+`: benv2_base has no gen_s2 key, and a plain override of an absent key fails composition
+            ("BEN v2: a v1-only generated S2",   "BEN data",  v2(sd, **{"+ben.gen_s2": "S2L2A_gen_l10"})),
+            ("BEN v2: the v1 layout at 81,296",  "config",    v2(sd, **{"multimodal.vocab": "v1"})),
+            ("BEN v2: nc without BEN's rows",    "config",    v2(sd, **{"model_config.vocab_size": 81188})),
+            ("BEN v2: a v1 base (87,577)",       "init from", v2(ext)),
+        ]
+        v2_pos = [(f"BEN v2: benv2_lora from the {n} base", chk, _results(**v2(b)))
+                  for n, b in v2_bases.items() if b.is_dir() for chk in ("config", "BEN data", "init from")]
+    else:
+        print("\n(BEN v2 controls skipped: no nc temporal base or BEN v2 tokens on this machine)")
+    cases += v2_cases
+
     # --- the CLEVR-initialised vanilla (2026-10-27, eo/train/clevr_init.py). Each of these
     # trains happily: an unverified init, a stage 2 whose from_stage1 was forgotten (the
     # mandatory ??? reads as None through .get), a stage 2 from a stage 1 whose body moved
@@ -1287,7 +1320,7 @@ def main(argv=None) -> int:
         (f"token set: {arm} (Hydra overlay)", "token set",
          _results(env=GOOD_ENV, config=arm_cfg / f"{arm}.yaml"))
         for arm in ("arm_b10c_vanilla", "arm_a10c_mor")
-    ] + ben_pos + ci_pos
+    ] + ben_pos + v2_pos + ci_pos
     pos_ok = 0
     for label, target, res in positives:
         ok = res[target]

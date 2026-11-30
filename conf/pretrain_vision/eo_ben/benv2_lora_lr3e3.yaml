@@ -1,0 +1,9 @@
+# @package _global_
+#
+# BEN v2, A4 Step 6, trial T2 (docs/plans/a4_ben_v2.md, Step 6, pre-registered 2026-11-30 14:13): A4's recipe at A2's
+# learning rate. Differs from benv2_lora in exactly learning_rate (gate ZB17, eo/scripts/verify_benv2_ft.py).
+defaults:
+  - benv2_lora
+  - _self_
+
+learning_rate: 3.0e-3

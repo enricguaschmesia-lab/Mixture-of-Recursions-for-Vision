@@ -984,15 +984,38 @@ def check_ben_data(ctx: PreflightContext) -> CheckResult:
     import pandas as _pd
     from eo.data import ben_vocab as BV
     from eo.terramesh_tok.contract import CROP, TOKENS_PER_SAMPLE, tok_dir_name
-    root = Path(ctx.env.get("BEN_ROOT", "/data/enric/data/BigEarthNet"))
-    index = root / "index_v1.parquet"
-    if not index.is_file():
-        return CheckResult("BEN data", False, f"{index} missing", "eo/scripts/build_ben_index.py")
-    idx = _pd.read_parquet(index)
-    if "labels19" not in idx.columns:
-        return CheckResult("BEN data", False, f"{index} has no labels", "build_ben_index.py labels")
     bcfg = cfg.get("ben") or {}
-    roles = [bcfg.get("train_role", "ft_train")] + ([bcfg["eval_role"]] if bcfg.get("eval_role") else [])
+    source = bcfg.get("source") or "v1"
+    if source == "benv2":
+        # A4 Step 4 (2026-11-30): GEO-Bench-2's BigEarthNet v2 under ben.root, its index adapted to v1's columns
+        # (eo/data/ben_dataset.load_index_v2); its tok dirs name their tokenizer under `modality`. Test serves prompts
+        # only, so it is never a training or eval role.
+        from eo.data.ben_dataset import BENV2_ROOT, load_index_v2
+        root = Path(str(bcfg.get("root") or BENV2_ROOT))
+        mkey = "modality"
+        try:
+            idx = load_index_v2(root)
+        except (OSError, RuntimeError, KeyError, ValueError) as e:
+            return CheckResult("BEN data", False, f"BEN v2 at {root}: {str(e).splitlines()[0]}",
+                               "eo/scripts/tokenize_benv2.py pack, then inputs (docs/plans/a4_ben_v2.md)")
+        roles = [bcfg.get("train_role", "train")] + ([bcfg["eval_role"]] if bcfg.get("eval_role") else [])
+        if "test" in roles:
+            return CheckResult("BEN data", False, f"BEN v2 role test in {roles}: its labels stay unread until the "
+                                                  f"protocol's test read", "train on train, select on val")
+        if bcfg.get("gen_s2") or bcfg.get("unlab") or "S1G2" in list(bcfg.get("conditions") or []):
+            return CheckResult("BEN data", False, "BEN v2 with a generated S2 or teacher blocks: built for v1 only")
+    elif source == "v1":
+        root = Path(ctx.env.get("BEN_ROOT", "/data/enric/data/BigEarthNet"))
+        mkey = "tokenizer_modality"
+        index = root / "index_v1.parquet"
+        if not index.is_file():
+            return CheckResult("BEN data", False, f"{index} missing", "eo/scripts/build_ben_index.py")
+        idx = _pd.read_parquet(index)
+        if "labels19" not in idx.columns:
+            return CheckResult("BEN data", False, f"{index} has no labels", "build_ben_index.py labels")
+        roles = [bcfg.get("train_role", "ft_train")] + ([bcfg["eval_role"]] if bcfg.get("eval_role") else [])
+    else:
+        return CheckResult("BEN data", False, f"ben.source {source!r} is neither v1 nor benv2")
     problems, counts = [], {}
     for role in roles:
         if role not in idx.columns:
@@ -1011,9 +1034,9 @@ def check_ben_data(ctx: PreflightContext) -> CheckResult:
                 problems.append(f"{d} not tokenized")
                 continue
             meta = _json.loads((d / "metadata.json").read_text())
-            if meta.get("tokenizer_modality") != mod or int(meta.get("crop", -1)) != CROP \
+            if meta.get(mkey) != mod or int(meta.get("crop", -1)) != CROP \
                     or int(meta.get("tokens_per_sample", -1)) != TOKENS_PER_SAMPLE:
-                problems.append(f"{d}: metadata {meta.get('tokenizer_modality')}/{meta.get('crop')} "
+                problems.append(f"{d}: metadata {meta.get(mkey)}/{meta.get('crop')} "
                                 f"is not {mod}/{CROP}")
             pres = _np.load(d / "present.npy")
             if len(pres) != len(idx):
@@ -1062,7 +1085,8 @@ def check_ben_data(ctx: PreflightContext) -> CheckResult:
                 problems.append(f"{role}: rows not tokenized in S1GRD")
     if problems:
         return CheckResult("BEN data", False, "; ".join(problems[:3]))
-    return CheckResult("BEN data", True, f"{root.name}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
+    where = f"{root.name}" if source == "v1" else f"BEN v2 {root}"
+    return CheckResult("BEN data", True, f"{where}: " + ", ".join(f"{k} {v}" for k, v in counts.items()))
 
 
 def check_init_from(ctx: PreflightContext) -> CheckResult:

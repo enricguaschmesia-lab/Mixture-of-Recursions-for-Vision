@@ -106,16 +106,17 @@ def vocab_layout(cfg) -> str:
     The Coords-free layout is a second id space over the same image codebooks (eo/data/eo_vocab_nc.py),
     so it is chosen per run here, beside the dataset's registry: for TerraMesh pretraining, and for the
     temporal stage since 2026-11-17 (eo/data/temporal_vocab_nc.py, the date rows appended to nc as
-    temporal_vocab appends them to v1). BEN's ids are appended to v1 only: no nc BEN layout exists.
-    A2's map registry (dataset geobench_seg) is built on the nc temporal base only.
+    temporal_vocab appends them to v1). A2's map registry (dataset geobench_seg) is built on the nc temporal
+    base only. BEN on nc (A4 Step 4, 2026-11-30): eo/data/ben_vocab_nc.py, BEN's 21 ids where
+    temporal_vocab_nc reserves them, in the nc temporal table (81,296 ids).
     """
     mm = cfg.get("multimodal") if hasattr(cfg, "get") else None
     name = (mm.get("vocab") if mm is not None and hasattr(mm, "get") else None) or "v1"
     if name not in ("v1", "nc"):
         raise ValueError(f"multimodal.vocab {name!r}: v1 (eo_vocab) or nc (eo_vocab_nc, no Coords)")
-    if name == "nc" and registry_kind(cfg) not in ("eo", "eo_temporal", "eo_map"):
-        raise ValueError(f"multimodal.vocab nc exists for TerraMesh pretraining and its temporal stage only, "
-                         f"not for dataset(s) {dataset_names(cfg)} (no nc BEN layout)")
+    if name == "nc" and registry_kind(cfg) not in ("eo", "eo_temporal", "eo_map", "eo_ben"):
+        raise ValueError(f"multimodal.vocab nc exists for TerraMesh pretraining, its temporal stage, A2's maps and "
+                         f"BEN only, not for dataset(s) {dataset_names(cfg)}")
     return name
 
 
@@ -133,6 +134,8 @@ def get_registry(cfg) -> ModuleType:
         return importlib.import_module("eo.data.eo_vocab_nc")
     if kind == "eo_temporal" and vocab_layout(cfg) == "nc":
         return importlib.import_module("eo.data.temporal_vocab_nc")
+    if kind == "eo_ben" and vocab_layout(cfg) == "nc":
+        return importlib.import_module("eo.data.ben_vocab_nc")
     return importlib.import_module(_MODULE_BY_KIND[kind])
 
 

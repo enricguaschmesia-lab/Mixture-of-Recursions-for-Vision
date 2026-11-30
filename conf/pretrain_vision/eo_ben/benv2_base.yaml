@@ -1,0 +1,71 @@
+# @package _global_
+#
+# BEN v2 (GEO-Bench-2's BigEarthNet v2; A4 Step 4, 2026-11-30): the shared settings of a BEN v2 fine-tune on an nc
+# temporal base. The regime overlays (benv2_lora) differ from this file in the regime key and its optimizer settings
+# only (gate ZB11, eo/scripts/verify_benv2_ft.py).
+#
+# MODEL: B10cL-tr-x10-NC's shape (arm_b10ctrxnc_vanilla: SmolLM-135M's body, 29 layers of 576) at the nc TEMPORAL
+# table's 81,296 ids, where BEN's 21 ids are the block temporal_vocab_nc reserves (81,188-81,208; the registry is
+# eo/data/ben_vocab_nc.py, through multimodal.vocab nc). Either candidate base has that table:
+#   * the single-date base extended to the temporal nc layout:
+#       /data/enric/runs/pretrain/temporal/base/b10cltrxnc_ext_temporal_nc_ckpt33000   (extension.json)
+#   * the temporal pilot's checkpoint-2960, packaged as a continued base:
+#       /data/enric/runs/pretrain/a4_ben/base/b10cltrxnct_ckpt2960                     (continued.json)
+# Before the regime applies, BEN's 21 rows are reset to the extension's mean + noise (ben_vocab_nc.RESET, recorded in
+# finetune_init.json): the temporal stage moved them, though they never occur. Not a resume: a fresh optimizer.
+#   launch:  bash eo/scripts/train_eo.sh --arm benv2lora --config eo_ben/benv2_lora seed=42 --init-from <base> \
+#                --gpu titanx --detach
+#   On RCP the launcher also passes ben.root=<root>/a4_ben/geobench2/benv2/tok (the token root, copied with SHA-256).
+#
+# DATA: GEO-Bench-2's BigEarthNet v2 (eo/geobench/benv2.py, tokenized by eo/scripts/tokenize_benv2.py, gate
+# verify_benv2.py): train 20,000 and val 4,000 patches; test serves prompts only, its labels unread until Step 6's
+# test read. Inputs as BEN v1's: S2 through the S2L2A tokenizer, S1 (VV, VH) through the S1GRD one, each example
+# drawing {S1}, {S2} or {S1, S2} per epoch (eo/data/ben_dataset.py). The label block is last; the loss is on its
+# classes and EO_BEN.
+defaults:
+  - /eo_terramesh/arm_b10ctrxnc_vanilla
+  - _self_
+
+dataset: ben_multimodal
+ben:
+  source: benv2
+  root: /data/enric/data/geobench2/benv2/tok
+  train_role: train
+  eval_role: val                # selection on val; test is read once, by Step 6's protocol
+  loss_on: labels
+multimodal:
+  vocab: nc                     # restated: BEN's registry is ben_vocab_nc through it
+  eval_split: null              # TerraMesh's held-out split does not apply; BEN's eval is ben.eval_role
+model_config:
+  vocab_size: 81296             # asserted against ben_vocab_nc at startup
+# 2 x (196 + BO + EO) + (19 + BO_BEN + EO_BEN): the absolute bound, so no row can truncate.
+max_length: 417
+precision: bf16                 # SmolLM's body nears fp16's range (CLAUDE.md)
+
+finetune:
+  init_from: ???                # set by train_eo.sh --init-from (either base above)
+  regime: ???                   # lora (benv2_lora)
+  lora:
+    r: 16
+    alpha: 32
+
+# === Budget: A4's recipe (t360_lora_e6: 6 epochs at batch 64, warmup-stable-decay, 5% warmup, last 20% decaying) ===
+#   20,000 patches / 8 per device = 2,500 micro-batches, 8 to an update: 313 updates an epoch, the last of 4
+#   micro-batches (HF steps on an epoch's partial chunk); 6 x 313 = 1,878 steps.
+total_batch_size: 64
+per_device_train_batch_size: 8
+per_device_eval_batch_size: 16
+num_train_steps: 1878
+stop_steps: 1878
+num_warmup_steps: 93            # int(5%)
+lr_scheduler_type: warmup_stable_decay
+lr_scheduler_kwargs:
+  num_decay_steps: 375          # int(20%), linear
+save_steps: 313                 # every epoch; selection by generating on val (eval_ben.py), never test
+eval_steps: 156                 # teacher-forced on val twice an epoch, plus step 0
+eval_on_start: true
+save_total_limit: null
+fixed_eval_steps: null
+fixed_save_steps: null
+
+wandb_project: mor-eo-a4ben

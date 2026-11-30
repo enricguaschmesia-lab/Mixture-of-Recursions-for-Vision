@@ -75,6 +75,42 @@ def extend_vocab(model, n_new: int, seed: int = 0, noise: float = 0.01,
 
 
 @torch.no_grad()
+def reset_rows(model, rows, ref: int, n_draw: int, seed: int = 0, noise: float = 0.01) -> Dict:
+    """In place: rows [lo, hi) of the tied table set to extend_vocab's init over the rows below `ref`.
+
+    That is mean + noise*std*N(0,1), with mean and std over rows [0, ref) taken in fp32 on the table's device, and
+    the noise the first hi - lo rows of an (n_draw, d) draw from a CPU generator seeded `seed`: exactly what
+    extend_vocab wrote when it appended n_draw rows after `ref` rows. For rows a base reserves and never trains
+    (BEN's 21 in an nc temporal base, A4 Step 4): reset before a task uses them (temporal_vocab's docstring),
+    so on a base fresh from the extension it reproduces the stored rows, and on a base trained since (the temporal
+    pilot) it replaces rows that were only ever pushed down. The tie is kept: one Parameter, edited in place."""
+    import hashlib
+    assert_tied(model)
+    lo, hi = (int(r) for r in rows)
+    emb, _ = embedding_and_head(model)
+    w = emb.weight.data
+    v, d = w.shape
+    if not (0 < ref <= lo < hi <= v and hi - lo <= n_draw):
+        raise ValueError(f"reset of rows [{lo}, {hi}) over the rows below {ref} with {n_draw} drawn: "
+                         f"not a block above the reference inside a {v}-row table")
+    g = torch.Generator(device="cpu").manual_seed(int(seed))
+    old = w[:ref]
+    mean = old.float().mean(0, keepdim=True).cpu()
+    std = old.float().std(0, keepdim=True).cpu()
+    new = (mean + float(noise) * std * torch.randn(int(n_draw), d, generator=g))[: hi - lo].to(w.dtype)
+    before = w[lo:hi].detach().float().cpu().clone()
+    w[lo:hi] = new.to(w.device)
+    assert_tied(model)
+    after = w[lo:hi].detach().float().cpu()
+    rel = (before - after).norm(dim=1) / before.norm(dim=1).clamp_min(1e-12)
+    return {"rows": [lo, hi], "ref": int(ref), "n_draw": int(n_draw), "seed": int(seed), "noise": float(noise),
+            "init": "mean + noise*std*N(0,1) over the rows below ref; the first hi-lo rows of the (n_draw, d) draw",
+            "max_abs_change": float((before - after).abs().max()), "rel_change_median": float(rel.median()),
+            "dtype": str(w.dtype), "device": str(w.device),
+            "rows_sha256": hashlib.sha256(after.numpy().tobytes()).hexdigest()}
+
+
+@torch.no_grad()
 def logits_on(model, batch: Dict[str, torch.Tensor], device) -> torch.Tensor:
     """fp32 logits for a TerraMesh batch (no autocast)."""
     out = model(input_ids=batch["input_ids"].to(device),

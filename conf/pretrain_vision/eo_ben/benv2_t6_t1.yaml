@@ -1,0 +1,10 @@
+# @package _global_
+#
+# BEN v2, A4 Step 6, trial T6 if T1 wins the search (docs/plans/a4_ben_v2.md, Step 6, rule (b), pre-registered 2026-11-30
+# 14:13): T1's overlay (benv2_lora) with the acquisition date as an input (the fragment benv2_date). Differs from benv2_lora
+# in exactly ben.date and max_length (gate ZB19). Written before the search's read, one per possible winner, so the
+# runner launches the winner's twin without new code.
+defaults:
+  - benv2_lora
+  - benv2_date
+  - _self_

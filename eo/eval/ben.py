@@ -24,6 +24,13 @@ recursive classes still raise (Phase 3 S3.c is not done).
 METRICS. Average precision is implemented to sklearn's definition (`average_precision_score`:
 step-wise, ties grouped at distinct thresholds) because `.venv` has no sklearn; gate X7
 cross-checks it against sklearn in the `mor` env. SMARTIES reports MICRO mAP only.
+GEO-Bench-2's BigEarthNet v2 (A4) reports macro F1 at 0.5 as torchmetrics computes it
+(`f1_macro_tm`): verify_benv2_ft ZB13 cross-checks it against torchmetrics in `a2seg`.
+
+LAYOUT (A4 Step 4, 2026-11-30). BEN's ids are ben_vocab's on a v1 model and ben_vocab_nc's on an nc
+temporal base. The decoder and the cache check take the layout from the MODEL's vocabulary size
+(`layout_of`), and refuse prompts that do not end in that layout's BO_BEN: an nc prompt fed to a v1
+model, or the reverse, would otherwise run without an error.
 """
 from __future__ import annotations
 
@@ -33,6 +40,7 @@ import numpy as np
 import torch
 
 from eo.data import ben_vocab as V
+from eo.data import ben_vocab_nc as _VNC
 
 #: max |cached - uncached| next-token logit difference accepted per autocast mode (eval_ben, ben_chain)
 CACHE_TOL = {"none": 1e-3, "fp16": 5e-2, "bf16": 2e-1}
@@ -64,15 +72,32 @@ def derangement(n: int, seed: int) -> np.ndarray:
     return p
 
 
-ALLOWED = V.CLASS_IDS + [V.EO_BEN]            # the 20 ids the block can contain after BO_BEN
-_EO_POS = V.N_CLASSES                        # EO_BEN's column in the 20-way restricted logits
+def allowed_ids(bv=V) -> List[int]:
+    """The 20 ids a label block can hold after BO_BEN, in a BEN layout: its classes, then EO_BEN."""
+    return list(bv.CLASS_IDS) + [bv.EO_BEN]
+
+
+ALLOWED = allowed_ids(V)                     # v1's 20 ids (ben_vocab), as before
+_EO_POS = V.N_CLASSES                        # EO_BEN's column in the 20-way restricted logits (either layout)
+
+
+def layout_of(model):
+    """BEN's id layout for this model, from its vocabulary size: ben_vocab or ben_vocab_nc."""
+    return _VNC.for_vocab_size(int(model.config.vocab_size))
+
+
+def _check_prompts(prompts: torch.Tensor, bv) -> None:
+    last = prompts[:, -1]
+    if not bool((last == bv.BO_BEN).all()):
+        raise ValueError(f"prompts must end in this model's BO_BEN ({bv.BO_BEN}, {bv.__name__}); got "
+                         f"{sorted(set(last.tolist()))[:4]}: a prompt of the other layout?")
 
 
 # ------------------------------------------------------------------ generation
 
-def _restricted(logits: torch.Tensor, last: torch.Tensor) -> torch.Tensor:
+def _restricted(logits: torch.Tensor, last: torch.Tensor, allowed: Sequence[int] = ALLOWED) -> torch.Tensor:
     """(B, V) full logits -> (B, 20) log-probs over [classes..., EO_BEN], masked to c > last."""
-    sub = logits[:, ALLOWED].float()
+    sub = logits[:, list(allowed)].float()
     cls = torch.arange(V.N_CLASSES, device=logits.device)
     bad = cls.unsqueeze(0) <= last.unsqueeze(1)                       # (B, 19)
     bad = torch.cat([bad, torch.zeros_like(bad[:, :1])], 1)           # EO_BEN always allowed
@@ -92,25 +117,37 @@ def _expand_cache(cache, k: int):
 @torch.no_grad()
 def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: bool = True,
                   seed: int = 0, autocast: Optional[torch.dtype] = None,
-                  return_samples: bool = False) -> Dict[str, np.ndarray]:
+                  return_samples: bool = False,
+                  position_ids: Optional[torch.Tensor] = None) -> Dict[str, np.ndarray]:
     """prompts: (B, L) equal-length prompts ending in BO_BEN, on the model's device.
 
     Returns greedy multi-hot sets (B, 19), RB marginals (B, 19) averaged over k_samples paths,
     the first-step slot mass (B,), and the greedy path length. return_samples adds every sampled
     set, (B, k_samples, 19) bool: the teacher blocks of L11b (`sample_freq` is their mean).
+
+    `position_ids` (B, L), optional (A4 Step 6's T6, 2026-11-30): the prompt's positions, for a layout whose positions
+    are not 0..L-1 (a date block on the lattice, ben_dataset.prompt_positions); the t-th generated token then sits at
+    the prompt's last position + 1 + t. None, the default, is the model's own positions, exactly as before.
     """
     dev = prompts.device
     B = prompts.shape[0]
+    bv = layout_of(model)
+    _check_prompts(prompts, bv)
+    allowed = allowed_ids(bv)
     ctx = torch.autocast("cuda", dtype=autocast) if autocast is not None else _null()
+    if position_ids is not None and tuple(position_ids.shape) != tuple(prompts.shape):
+        raise ValueError(f"position_ids {tuple(position_ids.shape)} do not match the prompts {tuple(prompts.shape)}")
     with ctx:
         # logits_to_keep=1: only the last position's 87,577-way logits are used; the full
         # (B, L, V) tensor would cost ~25% more compute and GBs of memory per batch.
-        out = model(input_ids=prompts, use_cache=True, logits_to_keep=1)
+        out = model(input_ids=prompts, use_cache=True, logits_to_keep=1,
+                    **({} if position_ids is None else {"position_ids": position_ids}))
     first = out.logits[:, -1, :].float()
-    slot_mass = torch.softmax(first, -1)[:, ALLOWED].sum(-1)
+    last_pos = None if position_ids is None else position_ids[:, -1]
+    slot_mass = torch.softmax(first, -1)[:, allowed].sum(-1)
     res = {"slot_mass": slot_mass.cpu().numpy()}
 
-    def run(cache, first_logits, n, sample: bool, gen: Optional[torch.Generator]):
+    def run(cache, first_logits, n, sample: bool, gen: Optional[torch.Generator], lpos=None):
         last = torch.full((n,), -1, dtype=torch.long, device=dev)
         stopped = torch.zeros(n, dtype=torch.bool, device=dev)
         chosen = torch.zeros(n, V.N_CLASSES, dtype=torch.bool, device=dev)
@@ -118,7 +155,7 @@ def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: b
         logits = first_logits
         steps = 0
         for _ in range(V.N_CLASSES + 1):
-            lp = _restricted(logits, last)
+            lp = _restricted(logits, last, allowed)
             p = lp.exp()
             rb += p[:, :V.N_CLASSES] * (~stopped).unsqueeze(1)
             if sample:
@@ -133,21 +170,23 @@ def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: b
             steps += 1
             if bool(stopped.all()):
                 break
-            ids = torch.tensor(ALLOWED, device=dev)[x].unsqueeze(1)
+            ids = torch.tensor(allowed, device=dev)[x].unsqueeze(1)
+            step_kw = {} if lpos is None else {"position_ids": (lpos + steps).unsqueeze(1)}   # last + 1 + t
             with ctx:
-                o = model(input_ids=ids, past_key_values=cache, use_cache=True)
+                o = model(input_ids=ids, past_key_values=cache, use_cache=True, **step_kw)
             cache = o.past_key_values
             logits = o.logits[:, -1, :].float()
         return chosen, rb, steps
 
     if greedy:
-        ch, _, steps = run(_copy_cache(out.past_key_values), first, B, False, None)
+        ch, _, steps = run(_copy_cache(out.past_key_values), first, B, False, None, last_pos)
         res["greedy"] = ch.cpu().numpy()
         res["greedy_steps"] = steps
     if k_samples:
         g = torch.Generator(device=dev).manual_seed(seed)
         cache = _expand_cache(out.past_key_values, k_samples)
-        ch, rb, _ = run(cache, first.repeat_interleave(k_samples, 0), B * k_samples, True, g)
+        ch, rb, _ = run(cache, first.repeat_interleave(k_samples, 0), B * k_samples, True, g,
+                        None if last_pos is None else last_pos.repeat_interleave(k_samples, 0))
         res["marginal"] = rb.view(B, k_samples, -1).mean(1).cpu().numpy()
         res["sample_freq"] = ch.view(B, k_samples, -1).float().mean(1).cpu().numpy()
         if return_samples:
@@ -186,7 +225,10 @@ def cache_check(model, prompts: torch.Tensor, n_steps: int = 3,
     in the cached and the full pass alike. None, the default, is the model's own positions, as before.
     """
     ctx = torch.autocast("cuda", dtype=autocast) if autocast is not None else _null()
-    cont = torch.tensor(V.CLASS_IDS[:n_steps], device=prompts.device)
+    bv = layout_of(model)
+    _check_prompts(prompts, bv)
+    allowed = allowed_ids(bv)
+    cont = torch.tensor(bv.CLASS_IDS[:n_steps], device=prompts.device)
     diff, mag = [], []
     pos = position_ids
     kw = {} if pos is None else {"position_ids": pos}
@@ -204,7 +246,7 @@ def cache_check(model, prompts: torch.Tensor, n_steps: int = 3,
                 pos = torch.cat([pos, step["position_ids"]], 1)
             full = model(input_ids=seq, use_cache=False, logits_to_keep=1,
                          **({} if pos is None else {"position_ids": pos})).logits[:, -1, :]
-            a, b = o.logits[:, -1, ALLOWED].float(), full[:, ALLOWED].float()
+            a, b = o.logits[:, -1, allowed].float(), full[:, allowed].float()
             diff.append((a - b).abs().max())
             mag.append(torch.maximum(a.abs(), b.abs()).max())
     d, m = torch.stack(diff).max(), torch.stack(mag).max()
@@ -248,6 +290,24 @@ def f1_scores(y: np.ndarray, pred: np.ndarray) -> Dict[str, object]:
     return {"micro_f1": float(micro), "macro_f1": float(np.nanmean(per)),
             "sample_f1": float(samp.mean()), "per_class_f1": per.tolist(),
             "exact_match": float((y == pred).all(1).mean())}
+
+
+def f1_macro_tm(y: np.ndarray, pred: np.ndarray) -> Dict[str, object]:
+    """Macro F1 as torchmetrics' MultilabelF1Score(average="macro") computes it (GEO-Bench-2's
+    `Multilabel_F1_Score`): per class 2TP / (2TP + FP + FN), 0 where that is 0/0 (zero_division 0), and the
+    plain mean over ALL classes, so a class with no positive and no prediction counts as 0. f1_scores' macro
+    drops such a class (nan-mean) instead. `pred` is the thresholded set: for the leaderboard's 0.5, pass
+    `score > 0.5` (torchmetrics thresholds probabilities strictly). Cross-checked in verify_benv2_ft ZB13."""
+    y, pred = np.asarray(y, bool), np.asarray(pred, bool)
+    if y.shape != pred.shape or y.ndim != 2:
+        raise ValueError(f"y {y.shape} and pred {pred.shape} must be the same (N, C)")
+    tp = (y & pred).sum(0).astype(np.float64)
+    fp = (~y & pred).sum(0).astype(np.float64)
+    fn = (y & ~pred).sum(0).astype(np.float64)
+    den = 2 * tp + fp + fn
+    per = np.where(den > 0, 2 * tp / np.where(den > 0, den, 1.0), 0.0)
+    return {"macro_f1": float(per.mean()), "per_class_f1": per.tolist(),
+            "classes_without_support_or_prediction": int((den == 0).sum())}
 
 
 def map_scores(y: np.ndarray, s: np.ndarray) -> Dict[str, object]:

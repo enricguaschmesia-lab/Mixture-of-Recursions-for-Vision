@@ -211,23 +211,50 @@ def strict_load(model, ckpt_dir: Path) -> Dict:
     return {"tensors": len(state), "missing_allowed": sorted(set(missing) & allowed)}
 
 
+def _ben_registry(cfg):
+    """BEN's id layout for this run: ben_vocab (v1), or ben_vocab_nc under multimodal.vocab nc (A4 Step 4)."""
+    from lm_dataset.modality_registry import get_registry
+    return get_registry(cfg)
+
+
 def frozen_rows(cfg) -> int:
-    """How many leading vocabulary rows LoRA and head freeze: the pretraining vocabulary. BEN: ben_vocab.BASE
-    (87,556). A2's segmentation (dataset geobench_seg): the temporal base the map rows were appended to,
-    derived from the model's size (eo/data/map_vocab.py), so the map rows, and only they, train."""
+    """How many leading vocabulary rows LoRA and head freeze: the pretraining vocabulary. BEN: its registry's BASE
+    (ben_vocab 87,556; ben_vocab_nc 81,188). A2's segmentation (dataset geobench_seg): the temporal base the map
+    rows were appended to, derived from the model's size (eo/data/map_vocab.py), so the map rows, and only they,
+    train."""
     if cfg.get("dataset") == "geobench_seg":
         from eo.data import map_vocab as MV
         return MV.for_total(int(cfg.model_config.vocab_size)).base_vocab
-    from eo.data import ben_vocab as BV
-    return BV.BASE
+    return int(_ben_registry(cfg).BASE)
+
+
+def trainable_rows(cfg) -> Optional[int]:
+    """How many rows after frozen_rows train under LoRA and head; None = every row after them. BEN on nc: its 21
+    (ben_vocab_nc.TRAIN_ROWS), the 87 date rows after them frozen as the split's tail (eo/finetune/lora.py)."""
+    if cfg.get("dataset") == "geobench_seg":
+        return None
+    rows = getattr(_ben_registry(cfg), "TRAIN_ROWS", None)
+    if rows is None:
+        return None
+    if int(rows[0]) != frozen_rows(cfg):
+        raise RuntimeError(f"the registry's trainable rows {rows} do not start at its frozen rows {frozen_rows(cfg)}")
+    return int(rows[1]) - int(rows[0])
+
+
+def reset_spec(cfg) -> Optional[Dict]:
+    """The rows a fine-tune resets before it starts (extend.reset_rows), or None: BEN on nc resets its 21 rows,
+    which the temporal base reserves and never trains (ben_vocab_nc.RESET)."""
+    if cfg.get("dataset") == "geobench_seg":
+        return None
+    spec = getattr(_ben_registry(cfg), "RESET", None)
+    return None if spec is None else dict(spec)
 
 
 def expected_vocab(cfg) -> int:
     if cfg.get("dataset") == "geobench_seg":
         from eo.data import map_vocab as MV
         return MV.TOTAL_VOCAB_SIZE
-    from eo.data import ben_vocab as BV
-    return BV.TOTAL_VOCAB_SIZE
+    return int(_ben_registry(cfg).TOTAL_VOCAB_SIZE)
 
 
 def continue_lora(model, cfg, base_doc: Dict) -> Dict:
@@ -297,19 +324,25 @@ def init_from(model, cfg) -> Dict:
     report = {"init_from": str(init_dir), "extension_source": ext["source_checkpoint"],
               "weights_sha256": ext["weights_sha256"], "load": load,
               "regime": str(ft.regime), "init_kind": ext.get("kind", "extension")}
+    spec = reset_spec(cfg)
+    if spec is not None:
+        # BEN on an nc temporal base (A4 Step 4): its reserved rows, reset as the extension wrote them, before
+        # the regime splits the table. Recorded, with the rows' hash, in finetune_init.json.
+        report["reset"] = X.reset_rows(model, **spec)
+    n_new = trainable_rows(cfg)
     if ft.regime == "lora":
         if cfg.recursive.get("enable"):
             raise NotImplementedError(
                 "LoRA on a recursive/MoR model: the shared block's adapter must be shared "
                 "across recursion steps and verified as the same tensor (PHASE6_PLAN §4.6). "
                 "Only the vanilla arm (B10) is wired so far.")
-        report["lora"] = LR.apply_lora(model, int(ft.lora.r), float(ft.lora.alpha), n_old)
+        report["lora"] = LR.apply_lora(model, int(ft.lora.r), float(ft.lora.alpha), n_old, n_new)
         if ft.get("continue_from"):
             report["continued"] = continue_lora(model, cfg, ext)
     elif ft.get("continue_from"):
         raise ValueError(f"finetune.continue_from continues a LoRA fine-tune; regime is {ft.regime!r}")
     elif ft.regime == "head":
-        report["head"] = LR.apply_head(model, n_old)
+        report["head"] = LR.apply_head(model, n_old, n_new)
     elif ft.regime == "full":
         for p in model.parameters():
             p.requires_grad_(True)
@@ -324,8 +357,9 @@ def build_finetuned(config_name: str, checkpoint: Optional[str], device: str = "
                     overrides: Optional[Sequence[str]] = None):
     """A fine-tuned (or extended-base, `checkpoint=None` -> finetune.init_from) model, for eval.
 
-    Built exactly as training built it: compose the BEN config, build at 87,577, apply the
-    regime's structure (LoRA wraps BEFORE loading, so the keys match), then strict-load.
+    Built exactly as training built it: compose the BEN config, build at its registry's size, apply the
+    regime's structure (LoRA wraps BEFORE loading, so the keys match), then strict-load. The base itself
+    (`checkpoint=None`) gets the fine-tune's reset of its reserved rows, so it is read as a fine-tune starts.
     """
     from eo.generate.conditional import build_model
     model, cfg = build_model(config_name, None, device="cpu", overrides=overrides)
@@ -334,12 +368,15 @@ def build_finetuned(config_name: str, checkpoint: Optional[str], device: str = "
         verify_extension(Path(str(ft.init_from)), int(model.config.vocab_size))
         strict_load(model, Path(str(ft.init_from)))
         X.assert_tied(model)
+        spec = reset_spec(cfg)
+        if spec is not None:
+            X.reset_rows(model, **spec)
     else:
-        n_old = frozen_rows(cfg)
+        n_old, n_new = frozen_rows(cfg), trainable_rows(cfg)
         if ft.regime == "lora":
-            LR.apply_lora(model, int(ft.lora.r), float(ft.lora.alpha), n_old)
+            LR.apply_lora(model, int(ft.lora.r), float(ft.lora.alpha), n_old, n_new)
         elif ft.regime == "head":
-            LR.apply_head(model, n_old)
+            LR.apply_head(model, n_old, n_new)
         strict_load(model, Path(checkpoint))
         if ft.regime not in ("lora", "head"):
             X.assert_tied(model)
