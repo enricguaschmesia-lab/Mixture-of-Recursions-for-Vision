@@ -1,0 +1,13 @@
+# @package _global_
+#
+# A4 design confirmation (C) of pilot P-R (docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45): the design at the
+# final configuration's recipe, T6 (benv2_t6_t3: 12 epochs, the acquisition date first on the lattice). Run only if P-R reads (P).
+# Differs from benv2_t6_t3 in exactly the design's keys and max_length (the date's 4 tokens included; gate ZD10).
+defaults:
+  - benv2_t6_t3
+  - _self_
+
+ben:
+  output: map
+  refmap: /data/enric/data/reben/benv2_refmaps
+max_length: 598

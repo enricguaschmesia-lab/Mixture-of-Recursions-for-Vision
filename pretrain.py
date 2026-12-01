@@ -335,9 +335,14 @@ def main(cfg: DictConfig):
         trainer_cls = EOTrainer
         if (cfg.get("seg_head") or {}).get("enable"):
             from eo.finetune.seg_head import SegHeadTrainer as trainer_cls    # A2 Route C: the head's own LR group
+        loss_kw = {}
+        if ((cfg.get("ben") or {}).get("output", None) or "set") == "mil":
+            # A4's P-M (docs/plans/a4_ben_v2_design.md): a pooled loss over aligned cells; every other run keeps HF's own
+            from eo.data.ben_design import compute_loss_func
+            loss_kw["compute_loss_func"] = compute_loss_func(cfg)
         trainer = trainer_cls(model=model, args=train_args, train_dataset=train_dataset,
                               eval_dataset=eval_dataset, callbacks=callbacks, cfg=cfg,
-                              data_collator=data_collator,)
+                              data_collator=data_collator, **loss_kw)
     else:
         # CLEVR and anything else: untouched.
         trainer = Trainer(model=model, args=train_args, train_dataset=train_dataset,

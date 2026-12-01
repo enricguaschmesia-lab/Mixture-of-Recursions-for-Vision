@@ -1,0 +1,15 @@
+# @package _global_
+#
+# A4 design pilot P-R (docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45): an aligned 196-token class map from
+# reBEN's reference maps. After the inputs, `BO_BEN m_1 .. m_196 EO_BEN` on the lattice, m_i the dominant class of cell i
+# (ben.refmap's cells19.npy, SHA-256 pinned in eo/data/ben_design.py); next-token targets on the map and EO_BEN. T1's recipe
+# (benv2_lora). max_length: 2 x 198 inputs + 198. On RCP the launcher sets ben.refmap to the site's copy. Differs from
+# benv2_lora in exactly ben.output, ben.refmap and max_length (gate ZD10).
+defaults:
+  - benv2_lora
+  - _self_
+
+ben:
+  output: map
+  refmap: /data/enric/data/reben/benv2_refmaps
+max_length: 594

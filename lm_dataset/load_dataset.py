@@ -146,6 +146,10 @@ def _build_ben(cfg, want="train"):
       ben.unlab                     L11b: {role, teacher, condition, ratio}; training only, the
                                     teacher-block examples on top of the labelled ones (BenMixDataset)
     """
+    if ((cfg.get("ben") or {}).get("output", None) or "set") != "set":
+        # A4's other output designs (docs/plans/a4_ben_v2_design.md): eo/data/ben_design.py. Absent or "set": below, as before.
+        from eo.data.ben_design import build as build_design
+        return build_design(cfg, want)
     from eo.data.ben_dataset import BenMixDataset, BenTokenDataset, from_config
 
     bcfg = cfg.get("ben", {})

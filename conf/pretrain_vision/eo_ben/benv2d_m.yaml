@@ -1,0 +1,14 @@
+# @package _global_
+#
+# A4 design pilot P-M (docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45): 196 aligned cells pooled to the
+# labels (multiple-instance learning). After the inputs, `BO_BEN x 196, EO_BEN`; per cell logit(c) - logit(EO_BEN),
+# log-sum-exp pooled (r = 5), binary cross-entropy on the labels: pretrain.py passes eo/data/ben_design.compute_loss_func
+# to the Trainer. T1's recipe (benv2_lora). max_length: 2 x 198 inputs + 197. Differs from benv2_lora in exactly
+# ben.output and max_length (gate ZD10).
+defaults:
+  - benv2_lora
+  - _self_
+
+ben:
+  output: mil
+max_length: 593

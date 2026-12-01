@@ -1,0 +1,12 @@
+# @package _global_
+#
+# A4 design pilot P-Q (docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45): 19 class queries answered in one
+# pass. After the inputs, the block `BO_BEN c_0 .. c_18 EO_BEN`; at class k's query the next-token target is c_k if
+# present, else EO_BEN (eo/data/ben_design.py). T1's recipe (benv2_lora), its inputs example by example. Differs from
+# benv2_lora in exactly ben.output (gate ZD10, eo/scripts/verify_benv2_design.py). Scored by eo/scripts/eval_ben_design.py.
+defaults:
+  - benv2_lora
+  - _self_
+
+ben:
+  output: queries
