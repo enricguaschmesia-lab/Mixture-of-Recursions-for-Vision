@@ -21,6 +21,8 @@ Every check is paired with a deliberately broken control that must fail it (CLAU
   ZD9  scoring on the base, 4 val patches per design (P-R with its cache check). Controls: prompts of another design refused.
   ZD10 each overlay differs from its parent (benv2_lora, benv2_t6_t3) in exactly its design's keys. Control: against
        another parent.
+  ZD11 the confirmation overlays (T6's recipe, the date first; added 16:39): pretrain.py 2 steps on CPU, then the scorer on
+       4 val patches from that checkpoint. Control: the same checkpoint scored with ben.date=none reads other probabilities.
 Writes /data/enric/reports/benv2/design/gate/gate.json.
 """
 from __future__ import annotations
@@ -391,51 +393,102 @@ def _base(cname):
 
 # ----------------------------------------------------------------------------------------------------------- ZD8
 def zd8():
+    for out, cname in DESIGNS.items():
+        ok, detail, _, moved, _ = _pretrain2(out, cname, "zd8")
+        record(f"ZD8 pretrain.py, {out}", ok, detail)
+        record(f"ZD8 control {out}: BEN's rows moved", moved > 1e-4, f"checkpoint-2's 21 BEN rows moved by {moved:.3e}")
+
+
+def _pretrain2(out: str, cname: str, tag: str):
+    """pretrain.py, 2 steps on CPU at fp32 from the pilot's base (ZD8, ZD11) -> (ok, detail, run dir, BEN rows' move, stdout)."""
     from safetensors.torch import load_file
     from util.env import load_dotenv
     load_dotenv()
     save = os.environ.get("MOR_SAVE_DIR", "")
     if not save.startswith("/data/"):
         raise RuntimeError(f"MOR_SAVE_DIR {save!r} is not under /data")
-    for out, cname in DESIGNS.items():
-        rel = f"gate_benv2d/{time.strftime('%Y%m%d_%H%M%S')}_zd8_{out}"
-        od = Path(save) / "pretrain" / rel
-        env = dict(os.environ, WANDB_MODE="disabled", TOKENIZERS_PARALLELISM="false", CUDA_VISIBLE_DEVICES="")
-        ov = {"name": od.name, "output_dir": rel, "wandb_run_name": od.name, "wandb": "false",
-              "finetune.init_from": str(PL_BASE), "num_train_steps": "2", "stop_steps": "2", "num_warmup_steps": "0",
-              "lr_scheduler_kwargs.num_decay_steps": "0", "save_steps": "2", "eval_on_start": "false",
-              "eval_steps": "1000", "total_batch_size": "4", "per_device_train_batch_size": "2", "logging_steps": "1",
-              "dataloader_num_workers": "0", "precision": "fp32", "seed": "42", "hydra.run.dir": f"{od}/hydra"}
-        cmd = [sys.executable, "pretrain.py", "--config-path", "conf/pretrain_vision", "--config-name", cname] \
-            + [f"{k}={v}" for k, v in ov.items()]
-        t0 = time.time()
-        r = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=3600)
-        od.mkdir(parents=True, exist_ok=True)
-        (od / "pretrain.log").write_text(r.stdout + r.stderr)
-        st = od / "trainer_state.json"
-        hist = json.loads(st.read_text())["log_history"] if st.exists() else []
-        losses = [h["loss"] for h in hist if "loss" in h]
-        fi = json.loads((od / "finetune_init.json").read_text()) if (od / "finetune_init.json").exists() else {}
-        ck = od / "checkpoint-2" / "model.safetensors"
-        frozen_ok, moved = False, 0.0
-        if ck.exists():
-            s, b = load_file(str(ck)), load_file(str(PL_BASE / "model.safetensors"))
-            w = b["model.embed_tokens.weight"]
-            lo, hi = N.TRAIN_ROWS
-            pairs = [(k, k.replace(".weight", ".base.weight")) for k in b if "embed_tokens" not in k]
-            frozen_ok = (torch.equal(s["model.embed_tokens.old"], w[:lo]) and torch.equal(s["model.embed_tokens.tail"], w[hi:])
-                         and all(torch.equal(b[k], s[k2] if k2 in s else s[k]) for k, k2 in pairs))
-            moved = float((s["model.embed_tokens.new"] - w[lo:hi]).abs().max())
-        design_line = f"design {out}" in r.stdout
-        # P-M trains on the pooled BCE (about ln 2 from reset rows), the others on next-token CE over 81,296 ids
-        scale = all(x < 2.0 for x in losses) if out == "mil" else all(x > 2.0 for x in losses)
-        ok = (r.returncode == 0 and len(losses) == 2 and all(math.isfinite(x) for x in losses)
-              and fi.get("trainable_params") == 4_733_760 and frozen_ok and design_line and scale)
-        record(f"ZD8 pretrain.py, {out}", ok,
-               f"exit {r.returncode}; losses {[round(x, 4) for x in losses]}; trainable {fi.get('trainable_params')}; "
-               f"frozen rows and base tensors = the base's {frozen_ok}; the design's dataset {design_line}; loss scale {scale}; "
-               f"{time.time() - t0:.0f} s; log {od / 'pretrain.log'}")
-        record(f"ZD8 control {out}: BEN's rows moved", moved > 1e-4, f"checkpoint-2's 21 BEN rows moved by {moved:.3e}")
+    rel = f"gate_benv2d/{time.strftime('%Y%m%d_%H%M%S')}_{tag}_{out}"
+    od = Path(save) / "pretrain" / rel
+    env = dict(os.environ, WANDB_MODE="disabled", TOKENIZERS_PARALLELISM="false", CUDA_VISIBLE_DEVICES="")
+    ov = {"name": od.name, "output_dir": rel, "wandb_run_name": od.name, "wandb": "false",
+          "finetune.init_from": str(PL_BASE), "num_train_steps": "2", "stop_steps": "2", "num_warmup_steps": "0",
+          "lr_scheduler_kwargs.num_decay_steps": "0", "save_steps": "2", "eval_on_start": "false",
+          "eval_steps": "1000", "total_batch_size": "4", "per_device_train_batch_size": "2", "logging_steps": "1",
+          "dataloader_num_workers": "0", "precision": "fp32", "seed": "42", "hydra.run.dir": f"{od}/hydra"}
+    cmd = [sys.executable, "pretrain.py", "--config-path", "conf/pretrain_vision", "--config-name", cname] \
+        + [f"{k}={v}" for k, v in ov.items()]
+    t0 = time.time()
+    r = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=3600)
+    od.mkdir(parents=True, exist_ok=True)
+    (od / "pretrain.log").write_text(r.stdout + r.stderr)
+    st = od / "trainer_state.json"
+    hist = json.loads(st.read_text())["log_history"] if st.exists() else []
+    losses = [h["loss"] for h in hist if "loss" in h]
+    fi = json.loads((od / "finetune_init.json").read_text()) if (od / "finetune_init.json").exists() else {}
+    ck = od / "checkpoint-2" / "model.safetensors"
+    frozen_ok, moved = False, 0.0
+    if ck.exists():
+        s, b = load_file(str(ck)), load_file(str(PL_BASE / "model.safetensors"))
+        w = b["model.embed_tokens.weight"]
+        lo, hi = N.TRAIN_ROWS
+        pairs = [(k, k.replace(".weight", ".base.weight")) for k in b if "embed_tokens" not in k]
+        frozen_ok = (torch.equal(s["model.embed_tokens.old"], w[:lo]) and torch.equal(s["model.embed_tokens.tail"], w[hi:])
+                     and all(torch.equal(b[k], s[k2] if k2 in s else s[k]) for k, k2 in pairs))
+        moved = float((s["model.embed_tokens.new"] - w[lo:hi]).abs().max())
+    design_line = f"design {out}" in r.stdout
+    # P-M trains on the pooled BCE (about ln 2 from reset rows), the others on next-token CE over 81,296 ids
+    scale = all(x < 2.0 for x in losses) if out == "mil" else all(x > 2.0 for x in losses)
+    ok = (r.returncode == 0 and len(losses) == 2 and all(math.isfinite(x) for x in losses)
+          and fi.get("trainable_params") == 4_733_760 and frozen_ok and design_line and scale)
+    detail = (f"exit {r.returncode}; losses {[round(x, 4) for x in losses]}; trainable {fi.get('trainable_params')}; "
+              f"frozen rows and base tensors = the base's {frozen_ok}; the design's dataset {design_line}; loss scale {scale}; "
+              f"{time.time() - t0:.0f} s; log {od / 'pretrain.log'}")
+    return ok, detail, od, moved, r.stdout
+
+
+# ---------------------------------------------------------------------------------------------------------- ZD11
+T6_DESIGNS = {"queries": "eo_ben/benv2d_q_t6", "map": "eo_ben/benv2d_r_t6", "mil": "eo_ben/benv2d_m_t6"}
+
+
+def zd11():
+    """The confirmation overlays (T6's recipe: the date first on the lattice; added 2026-12-01 16:39): pretrain.py 2 steps
+    on CPU, then eval_ben_design.py on 4 val patches from that checkpoint, as the RCP cell scores. Control: the same
+    checkpoint scored with ben.date=none must read other probabilities (the date reaches the scoring prompt)."""
+    for out, cname in T6_DESIGNS.items():
+        ok, detail, od, _, stdout = _pretrain2(out, cname, "zd11")
+        dated = "date first" in stdout
+        record(f"ZD11 pretrain.py, {out} with the date", ok and dated, f"{detail}; the dataset's date first {dated}")
+        ck = od / "checkpoint-2"
+        if not ck.is_dir():
+            record(f"ZD11 scoring {out} with the date", False, f"no {ck}")
+            continue
+        res = {}
+        for date in ("first", "none"):
+            tag = f"zd11_{out}_{date}_{time.strftime('%Y%m%d_%H%M%S')}"
+            cmd = [sys.executable, "eo/scripts/eval_ben_design.py", "--config", cname, "--checkpoint", str(ck), "--tag", tag,
+                   "--role", "val", "--conditions", "S2,S1S2", "--k", "2", "--batch", "4", "--limit", "4",
+                   "--init-from", str(PL_BASE), "--out-root", str(OUT / "zd11"), "--device", "cpu"]
+            cmd += ["--override", "ben.date=none"] if date == "none" else []
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES="", WANDB_MODE="disabled", TOKENIZERS_PARALLELISM="false")
+            r = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=3600)
+            d = OUT / "zd11" / tag / "checkpoint-2" / "val"
+            js = {c: json.loads((d / f"{c}.json").read_text()) for c in ("S2", "S1S2") if (d / f"{c}.json").is_file()}
+            mg = {c: np.load(d / f"{c}.npz")["marginal"] for c in js}
+            res[date] = (r.returncode, js, mg, (r.stdout + r.stderr)[-3000:])
+        rc, js, mg, log = res["first"]
+        ok = (rc == 0 and len(js) == 2 and all(m["date"] == "first" and m["n"] == 4 and math.isfinite(m["marginal_macro_f1_at_0.5"])
+                                                for m in js.values()) and all(np.isfinite(v).all() for v in mg.values()))
+        if out == "map":
+            ok = ok and all(m.get("cache_check") for m in js.values())
+        record(f"ZD11 scoring {out} with the date", ok,
+               f"exit {rc}; rows {sorted(js)}; date {[m['date'] for m in js.values()]}; "
+               f"P in [{min(float(v.min()) for v in mg.values()) if mg else float('nan'):.4f}, "
+               f"{max(float(v.max()) for v in mg.values()) if mg else float('nan'):.4f}]" + ("" if ok else f"\n{log}"))
+        rc0, js0, mg0, log0 = res["none"]
+        diffs = {c: float(np.abs(mg0[c] - mg[c]).max()) for c in mg0 if c in mg}
+        differ = (rc0 == 0 and len(diffs) == 2 and all(js0[c]["date"] == "none" for c in js0) and all(v > 1e-6 for v in diffs.values()))
+        record(f"ZD11 control {out}: scored without the date", differ,
+               f"exit {rc0}; max |P(date) - P(no date)| per row {diffs}" + ("" if rc0 == 0 else f"\n{log0}"))
 
 
 # ----------------------------------------------------------------------------------------------------------- ZD9
@@ -497,18 +550,18 @@ def zd10():
 
 
 CHECKS = {"ZD1": zd1, "ZD2": zd2, "ZD3": zd3, "ZD4": zd4, "ZD5": zd5, "ZD6": zd6, "ZD7": zd7, "ZD8": zd8, "ZD9": zd9,
-          "ZD10": zd10}
+          "ZD10": zd10, "ZD11": zd11}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
-    ap.add_argument("--skip-train", action="store_true", help="skip ZD8 (pretrain.py on CPU)")
+    ap.add_argument("--skip-train", action="store_true", help="skip ZD8 and ZD11 (pretrain.py on CPU)")
     ap.add_argument("--out", type=Path, default=OUT)
     a = ap.parse_args()
     names = a.only.split(",") if a.only else list(CHECKS)
-    if a.skip_train and "ZD8" in names:
-        names.remove("ZD8")
+    if a.skip_train:
+        names = [n for n in names if n not in ("ZD8", "ZD11")]
     t0 = time.time()
     for n in names:
         try:

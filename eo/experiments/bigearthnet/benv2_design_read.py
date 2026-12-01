@@ -16,7 +16,10 @@ says failed is excluded and reported. The confirmations (a4bd<x>c, T6's recipe) 
 real chance of surpassing iff search >= 64.43 and S2 >= 63.53 and S1+S2 >= 63.84.
 Beside, deciding nothing: per-class F1, micro/macro-mAP, the labels predicted per patch, the slot mass, the teacher-forced
 val loss curve; map: the greedy map's classes and cells, and the sampled maps' class frequency above 0.5; mil: its cells
-against cells19.
+against cells19. For both, `localisation` (added 2026-12-01 16:34, before any pilot number; RCP's mil scoring has no cells): the
+predicted cell map (map's greedy cells, mil's best class per cell) against cells19 as aligned, against the same map with
+the grid turned 180 degrees (each patch keeps its classes, which move in space: the control), and against the patch's top
+class at every cell (no localisation at all), on all patches and on those whose cells19 holds two classes or more.
 """
 from __future__ import annotations
 
@@ -61,6 +64,32 @@ def best(sc: dict):
     return step, sc[step]
 
 
+CELLS_ROOT = "/data/enric/data/reben/benv2_refmaps"
+_CELLS = {}
+
+
+def cells19():
+    if "a" not in _CELLS:
+        from eo.data.ben_design import load_cells
+        _CELLS["a"] = load_cells(CELLS_ROOT)
+    return _CELLS["a"]
+
+
+def localisation(pred: np.ndarray, marginal: np.ndarray, true: np.ndarray) -> dict:
+    """Beside: (N, 196) predicted cell classes against cells19's (N, 196): aligned, turned 180 degrees (the control), and
+    the patch's top class everywhere; on all patches and on those whose true cells hold >= 2 classes."""
+    n = len(pred)
+    turned = pred.reshape(n, 14, 14)[:, ::-1, ::-1].reshape(n, -1)
+    top = np.repeat(np.asarray(marginal).argmax(1)[:, None], pred.shape[1], 1)
+    multi = np.array([len(np.unique(t)) >= 2 for t in true])
+    out = {"n": int(n), "n_multi": int(multi.sum())}
+    for nm, p in (("aligned", pred), ("turned_180", turned), ("top_class", top)):
+        eq = np.asarray(p, np.int64) == np.asarray(true, np.int64)
+        out[nm] = round(float(eq.mean()), 4)
+        out[nm + "_multi"] = round(float(eq[multi].mean()), 4) if multi.any() else None
+    return out
+
+
 def band(delta: float, rows_d: dict) -> str:
     signs = {np.sign(v) for v in rows_d.values()}
     if len(signs) > 1 and 0 not in signs:
@@ -100,6 +129,11 @@ def read_run(run: str, root: Path = VAL):
                 b["marginal_above_1_share"] = float((z["marginal"] > 1).mean())
         if m.get("design") == "mil":
             b["cells_vs_refmap"] = m.get("cells_vs_refmap")
+        npz = root / run / f"checkpoint-{st}" / "val" / f"{row}.npz"
+        if m.get("design") in ("map", "mil") and npz.is_file():
+            z = np.load(npz)
+            b["localisation"] = localisation(z["greedy_cells" if m["design"] == "map" else "cell_class"], z["marginal"],
+                                             cells19()[z["rows"]])
         beside[row] = b
     return {"rows": rows, "selected": sel, "search": float(np.mean(list(rows.values()))), "beside": beside}
 
@@ -113,12 +147,14 @@ def val_curve(run: str):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--state", type=Path, default=Path("/data/enric/rcp_a4bd/state"))
+    ap.add_argument("--state", type=Path, action="append", default=None,
+                    help="a runner's state dir (repeatable: the pilots' state/, the confirmations' state_c/)")
     ap.add_argument("--out", type=Path, default=Path("/data/enric/reports/benv2/design/pilot_read"))
     ap.add_argument("--selftest", action="store_true")
     a = ap.parse_args()
     if a.selftest:
         return selftest()
+    states = a.state or [Path("/data/enric/rcp_a4bd/state")]
     base = read_run(T1, STEP6)
     if base is None or any(abs(round(base["rows"][r], 2) - T1_ROWS[r]) > 0.005 for r in T1_ROWS):
         sys.exit(f"T1 does not reproduce Step 6's read: {None if base is None else base['rows']}")
@@ -127,22 +163,23 @@ def main():
     lines = ["# A4 output-design pilots: the read", "",
              f"Baseline T1 ({T1}): S2 {base['rows']['S2']:.2f}, S1+S2 {base['rows']['S1S2']:.2f}, search {base['search']:.2f}.", "",
              "| Pilot | Run | S2 (step) | S1+S2 (step) | Search | Δ | Band | Wrong input S2 / S1+S2 |", "|---|---|---|---|---|---|---|---|"]
-    q = (a.state / "queue.txt").read_text().split("\n") if (a.state / "queue.txt").is_file() else []
     runs = {}
-    for line in q:
-        if not line.strip():
-            continue
-        name, run = line.split()
-        run_f = a.state / f"{name}.run"
-        runs[name] = run_f.read_text().strip() if run_f.is_file() else run
-    for name, run in runs.items():
+    for sd in states:
+        q = (sd / "queue.txt").read_text().split("\n") if (sd / "queue.txt").is_file() else []
+        for line in q:
+            if not line.strip():
+                continue
+            name, run = line.split()
+            run_f = sd / f"{name}.run"
+            runs[name] = (run_f.read_text().strip() if run_f.is_file() else run, sd)
+    for name, (run, sd) in runs.items():
         if name == "S0":
             continue
         d = re.match(r"^a4bd([qrm])(c)?_", run)
         if not d:
             continue
         x, conf = d.group(1), bool(d.group(2))
-        failed = (a.state / f"{name}.failed").is_file()
+        failed = (sd / f"{name}.failed").is_file()
         r = None if failed else read_run(run)
         if r is None:
             res["pilots" if not conf else "confirmations"][NAMES[x]] = {"run": run, "excluded": "failed" if failed else "no scores"}
@@ -173,7 +210,7 @@ def main():
             for row in ("S2", "S1S2"):
                 bz = v["beside"][row]
                 extra = {k: bz[k] for k in ("greedy_map_classes", "greedy_cells", "sample_freq_above_0.5",
-                                             "marginal_above_1_share", "cells_vs_refmap") if k in bz}
+                                             "marginal_above_1_share", "cells_vs_refmap", "localisation") if k in bz}
                 lines.append(f"- {nm} {row}: curve {bz['curve']}; micro-mAP {bz['micro_map']:.3f}, macro-mAP {bz['macro_map']:.3f}; "
                              f"labels at 0.5 {bz['labels_at_0.5']:.2f} (true {bz['labels_true']:.2f}); slot {bz['slot_mass']:.3f}; {extra}")
                 lines.append(f"  per class: {bz['per_class_f1']}")
@@ -193,6 +230,17 @@ def selftest():
         ok &= got == want
         print(f"band({dl}, {rd}) = {got} (want {want})")
     assert best({313: 50.0, 626: 52.0, 939: 52.0}) == (939, 52.0)
+    # localisation: a two-class patch split top/bottom, predicted exactly: aligned 1, turned 0; a one-class patch: both 1
+    t = np.zeros((2, 196), np.int8)
+    t[0, 98:] = 3
+    mg = np.zeros((2, 19))
+    mg[:, 0] = 1
+    lo = localisation(t.copy(), mg, t)
+    want = {"aligned": 1.0, "turned_180": 0.5, "aligned_multi": 1.0, "turned_180_multi": 0.0, "top_class": 0.75,
+            "top_class_multi": 0.5, "n_multi": 1}
+    lok = all(lo[k] == v for k, v in want.items())
+    ok &= lok
+    print(f"localisation {lo} ({'ok' if lok else 'WRONG'})")
     print("selftest", "PASS" if ok else "FAIL")
     sys.exit(0 if ok else 1)
 
