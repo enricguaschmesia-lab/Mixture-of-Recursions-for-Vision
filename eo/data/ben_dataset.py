@@ -59,6 +59,20 @@ protocol's test read. `vocab=` names the id layout: ben_vocab (v1, the default, 
 unchanged) or ben_vocab_nc (BEN's 21 ids in the Coords-free temporal table). `from_config` resolves source,
 root and layout from a run's config, for training (lm_dataset/load_dataset.py) and eval_ben.py alike.
 
+THE A4 OPTIMISATION'S OPTIONS (2026-12-01, docs/plans/a4_ben_v2_optimize.md; BEN v2 only, every default off, so every
+earlier example is unchanged):
+* `order` (O5b): "canonical" (the default: ascending class index, ben_vocab.label_block) or "random": the label block holds
+  the patch's classes in a uniform random permutation, drawn per (seed, epoch, row) on a stream of its own (_ORDER_STREAM),
+  so the condition draw is unchanged. Decoding then allows any class not yet emitted (eo/eval/ben.decode_labels order="any").
+* `oversample` (O3c, training role only): {"method": "rfs", "tau": t}: LVIS's repeat-factor sampling at the patch level,
+  r_c = max(1, sqrt(t / f_c)) over the role's own class frequencies, r_i = the max over the patch's classes. An epoch keeps
+  len(rows) examples: systematic resampling of the dataset positions proportional to r_i (one uniform offset per
+  (seed, epoch)), so each patch is drawn floor or ceil of its expected count. A patch's j-th copy in an epoch draws its
+  condition (and view, order) from a key with j in it; copy 0 keeps the key it has without oversampling.
+* `dihedral` (O4b, training role only): a token root holding every row in its 8 dihedral views, patch-major (row 8 i + k,
+  eo/experiments/bigearthnet/benv2_opt_d8.py); each example takes the view drawn per (seed, epoch, row) on a stream of its
+  own (_D8_STREAM). Prompts take `view=` (0, the default, reads the main root, exactly as before).
+
 Runs in `.venv`.
 """
 from __future__ import annotations
@@ -94,6 +108,12 @@ INPUT_WIDTH = TOKENS_PER_SAMPLE + 2
 # The absolute bound: both inputs plus a label block carrying all 19 classes.
 MAX_LENGTH_BOUND = 2 * INPUT_WIDTH + V.N_CLASSES + 2          # 417
 _TEACHER_STREAM = 1                                          # the teacher-block draw's RNG key tag
+_ORDER_STREAM = 2                                            # O5b: a random label order (A4 optimisation)
+_D8_STREAM = 3                                               # O4b: the dihedral view draw
+_RFS_STREAM = 4                                              # O3c: repeat-factor resampling, per (seed, epoch)
+_COPY_TAG = 100                                              # a copy j > 0 keys on (seed, epoch, row, 100, j, ...)
+ORDERS = ("canonical", "random")
+N_VIEWS = 8
 DATE_MODES = ("none", "first")                               # T6's date input (BEN v2 on nc only)
 DATE_WIDTH = 4                                               # BO_Date Y D EO_Date
 
@@ -157,8 +177,18 @@ class BenTokenDataset(Dataset):
                  rows: Optional[Sequence[int]] = None, index=None,
                  conditions: Sequence[str] = CONDITIONS, gen_s2: Optional[str] = None,
                  teacher: Optional[str] = None, prompts_only: bool = False,
-                 vocab=None, source: str = "v1", date: str = "none"):
+                 vocab=None, source: str = "v1", date: str = "none",
+                 order: str = "canonical", oversample: Optional[dict] = None, dihedral: Optional[str] = None):
         super().__init__()
+        if order not in ORDERS:
+            raise ValueError(f"order must be one of {ORDERS}, got {order!r}")
+        if (order != "canonical" or oversample or dihedral) and source != "benv2":
+            raise ValueError("order, oversample and dihedral exist for BEN v2 only (A4 optimisation)")
+        if oversample and (oversample.get("method") != "rfs" or not float(oversample.get("tau", 0)) > 0):
+            raise ValueError(f"oversample must be {{method: rfs, tau: > 0}}, got {oversample}")
+        self.order = order
+        self.oversample = dict(oversample) if oversample else None
+        self.dihedral = str(dihedral) if dihedral else None
         if date not in DATE_MODES:
             raise ValueError(f"date must be one of {DATE_MODES}, got {date!r}")
         if source not in SOURCES:
@@ -272,6 +302,28 @@ class BenTokenDataset(Dataset):
         else:
             self.max_length = int(max_length)
         self._tokens: Optional[Dict[str, np.ndarray]] = None
+        self._d8: Optional[Dict[str, np.ndarray]] = None
+        self._rfs_cache = (None, None)
+        if self.oversample:
+            if self.prompts_only or teacher is not None:
+                raise ValueError("oversample needs a labelled role")
+            lab19 = (lab[:, None] >> np.arange(V.N_CLASSES)) & 1                      # (n, 19)
+            f = lab19.mean(0)
+            tau = float(self.oversample["tau"])
+            self.rfs_class = np.where(f > 0, np.maximum(1.0, np.sqrt(tau / np.where(f > 0, f, 1.0))), 1.0)
+            self.rfs_patch = np.where(lab19.any(1), (lab19 * self.rfs_class[None, :]).max(1), 1.0)
+        if self.dihedral:
+            d8 = Path(self.dihedral)
+            for src, dname in self._dirs.items():
+                if src == "G2":
+                    raise ValueError("dihedral views exist for the real inputs only")
+                meta = json.loads((d8 / dname / "metadata.json").read_text())
+                if int(meta.get("n_rows", -1)) != self.n_rows * N_VIEWS or int(meta.get("views", -1)) != N_VIEWS:
+                    raise RuntimeError(f"{d8 / dname}: {meta.get('n_rows')} rows in {meta.get('views')} views, expected "
+                                       f"{self.n_rows} x {N_VIEWS}")
+                pres = np.load(d8 / dname / "present.npy").reshape(self.n_rows, N_VIEWS)
+                if not pres[self.rows].all():
+                    raise RuntimeError(f"{d8 / dname}: {int((~pres[self.rows]).sum())} selected views not tokenized")
 
     # --- plumbing ----------------------------------------------------------
     def set_epoch(self, epoch: int):
@@ -286,9 +338,23 @@ class BenTokenDataset(Dataset):
                 self._tokens[src] = a
         return self._tokens
 
-    def _chunk(self, src: str, row: int) -> torch.Tensor:
+    def _d8_arrays(self) -> Dict[str, np.ndarray]:
+        if self._d8 is None:           # memory-map lazily, inside each worker
+            self._d8 = {}
+            for src, dname in self._dirs.items():
+                a = np.load(Path(self.dihedral) / dname / "tokens.npy", mmap_mode="r")
+                assert a.shape == (self.n_rows * N_VIEWS, TOKENS_PER_SAMPLE), a.shape
+                self._d8[src] = a
+        return self._d8
+
+    def _chunk(self, src: str, row: int, view: int = 0) -> torch.Tensor:
         info = self.V.get_modality(V.INPUT_MODALITIES["S2" if src == "G2" else src])   # G2: S2's own slot
-        raw = self._arrays()[src][row]
+        if view:
+            if not self.dihedral:
+                raise ValueError(f"view {view} needs a dihedral root")
+            raw = self._d8_arrays()[src][N_VIEWS * int(row) + int(view)]
+        else:
+            raw = self._arrays()[src][row]
         body = torch.from_numpy(np.asarray(raw, dtype=np.int64)) + info.codebook_offset  # int64 FIRST
         return torch.cat([torch.tensor([info.bo_id]), body, torch.tensor([info.eo_id])])
 
@@ -319,12 +385,45 @@ class BenTokenDataset(Dataset):
             return self.classes(int(self.rows[pos]))
         return L.from_mask(int(self._tmasks[self._tpos[pos], self.teacher_draw(pos)]))
 
-    def inputs_for(self, pos: int) -> List[str]:
+    def _key(self, row: int, copy: int = 0, *tags) -> tuple:
+        """An RNG key for (seed, epoch, row): copy 0 keeps the key it has without oversampling; a copy j > 0 gets
+        (seed, epoch, row, _COPY_TAG, j, ...), which no 3- or 4-tuple key can equal."""
+        base = (self.seed, self.epoch, int(row))
+        return base + tuple(tags) if not copy else base + (_COPY_TAG, int(copy)) + tuple(tags)
+
+    def view_for(self, pos: int, copy: int = 0) -> int:
+        """The dihedral view example `pos` (its copy `copy`) takes at the current epoch: 0 without a dihedral root."""
+        if not self.dihedral:
+            return 0
+        return int(np.random.default_rng(self._key(int(self.rows[pos]), copy, _D8_STREAM)).integers(N_VIEWS))
+
+    def block_ids(self, classes: Sequence[int], pos: int, copy: int = 0) -> List[int]:
+        """The label block's ids: canonical (ben_vocab's label_block), or this epoch's random permutation (O5b)."""
+        if self.order == "canonical":
+            return self.V.label_block(classes)
+        cs = sorted(set(int(c) for c in classes))
+        perm = np.random.default_rng(self._key(int(self.rows[pos]), copy, _ORDER_STREAM)).permutation(len(cs))
+        return [self.V.BO_BEN] + [self.V.CLASS_IDS[cs[i]] for i in perm] + [self.V.EO_BEN]
+
+    def rfs_epoch(self):
+        """O3c: this epoch's (dataset positions, copy indices), both (len(rows),): systematic resampling prop. to r_i."""
+        if self._rfs_cache[0] != self.epoch:
+            n = len(self.rows)
+            w = self.rfs_patch / self.rfs_patch.sum()
+            u = np.random.default_rng((self.seed, self.epoch, _RFS_STREAM)).random()
+            cum = np.cumsum(w) * n
+            cum[-1] = n                                              # no rounding past the last patch
+            idx = np.searchsorted(cum, u + np.arange(n), side="right").astype(np.int64)
+            copy = np.arange(n) - np.searchsorted(idx, idx, side="left")
+            self._rfs_cache = (self.epoch, (idx, copy))
+        return self._rfs_cache[1]
+
+    def inputs_for(self, pos: int, copy: int = 0) -> List[str]:
         """The input sources example `pos` gets at the current epoch, in sequence order."""
         row = int(self.rows[pos])
         if self.condition != "random":
             return list(_COND_INPUTS[self.condition])
-        rng = np.random.default_rng((self.seed, self.epoch, row))
+        rng = np.random.default_rng(self._key(row, copy))
         cond = self.conditions[int(rng.integers(len(self.conditions)))]
         srcs = list(_COND_INPUTS[cond])
         if len(srcs) == 2 and rng.integers(2):
@@ -338,10 +437,15 @@ class BenTokenDataset(Dataset):
     def __getitem__(self, pos: int) -> Dict[str, torch.Tensor]:
         if self.prompts_only:
             raise RuntimeError("a prompts-only dataset serves no examples")
+        copy = 0
+        if self.oversample:                         # O3c: this epoch's resampled position and its copy index
+            idx, cp = self.rfs_epoch()
+            pos, copy = int(idx[pos]), int(cp[pos])
         row = int(self.rows[pos])
-        srcs = self.inputs_for(pos)
-        chunks = [self._chunk(s, row) for s in srcs]
-        block = torch.tensor(self.V.label_block(self.block_classes(pos)), dtype=torch.long)
+        srcs = self.inputs_for(pos, copy)
+        view = self.view_for(pos, copy)
+        chunks = [self._chunk(s, row, view) for s in srcs]
+        block = torch.tensor(self.block_ids(self.block_classes(pos), pos, copy), dtype=torch.long)
         mids = [self.V.MODALITY_TO_ID[V.INPUT_MODALITIES["S2" if s == "G2" else s]] for s in srcs] \
             + [self.V.MODALITY_TO_ID["BEN"]]
         if self.date != "none":                     # T6: the date block first, on the pilot's lattice
@@ -363,11 +467,11 @@ class BenTokenDataset(Dataset):
         return out
 
     # --- prompts for generation (Step 5) ------------------------------------
-    def prompt(self, pos: int, condition: str, input_row: Optional[int] = None) -> torch.Tensor:
+    def prompt(self, pos: int, condition: str, input_row: Optional[int] = None, view: int = 0) -> torch.Tensor:
         """Inputs in the fixed order, then BO_BEN. `input_row` substitutes another patch's
-        inputs (the wrong-input control) while the truth stays this patch's."""
+        inputs (the wrong-input control) while the truth stays this patch's. `view` (O4b): a dihedral view's tokens."""
         row = int(self.rows[pos]) if input_row is None else int(input_row)
-        chunks = [self._chunk(s, row) for s in _COND_INPUTS[condition]]
+        chunks = [self._chunk(s, row, view) for s in _COND_INPUTS[condition]]
         if self.date != "none":                     # the date is an input: the input row's
             chunks = [self.date_chunk(row)] + chunks
         return torch.cat(chunks + [torch.tensor([self.V.BO_BEN])])
@@ -395,6 +499,17 @@ def from_config(cfg, role: str, condition: str = "random", **kw) -> BenTokenData
     args = dict(seed=cfg.get("seed", 42), max_length=cfg.get("max_length", MAX_LENGTH_BOUND),
                 loss_on=bcfg.get("loss_on", "labels"), date=bcfg.get("date", None) or "none",
                 conditions=tuple(bcfg.get("conditions", None) or CONDITIONS), gen_s2=bcfg.get("gen_s2", None))
+    # The A4 optimisation's options (absent from every earlier overlay): the order applies to every role (it is the
+    # output's format); oversampling and dihedral views to the training role only (ben.train_role).
+    if bcfg.get("order", None):
+        args["order"] = bcfg.get("order")
+    if role == (bcfg.get("train_role", None) or "train"):
+        if bcfg.get("oversample", None):
+            from omegaconf import OmegaConf
+            ov = bcfg.get("oversample")
+            args["oversample"] = OmegaConf.to_container(ov) if OmegaConf.is_config(ov) else dict(ov)
+        if bcfg.get("dihedral", None):
+            args["dihedral"] = bcfg.get("dihedral")
     args.update(kw)
     return BenTokenDataset(root=root, role=role, condition=condition, vocab=get_registry(cfg), source=source, **args)
 

@@ -110,6 +110,8 @@ def main():
             print(f"[skip] {npz}")
             continue
         ds = from_config(cfg, a.role, condition=cond, index=idx, gen_s2=None)
+        # A4 optimisation O5b: a model trained on random label orders decodes with the any-order constraint
+        dec_order = "any" if getattr(ds, "order", "canonical") == "random" else None
         pos = np.arange(len(ds))
         if a.limit:
             pos = np.sort(np.random.default_rng(a.seed).permutation(len(ds))[: a.limit])
@@ -134,7 +136,8 @@ def main():
             bp, br = pos[b0:b0 + a.batch], inp_rows[b0:b0 + a.batch]
             prompts = torch.stack([ds.prompt(int(p), cond, input_row=int(r)) for p, r in zip(bp, br)]).to(dev)
             r = E.decode_labels(model, prompts, k_samples=a.k, greedy=True,
-                                seed=a.seed * 1_000_003 + b0, autocast=ac, position_ids=ppos(prompts.shape[0]))
+                                seed=a.seed * 1_000_003 + b0, autocast=ac, position_ids=ppos(prompts.shape[0]),
+                                **({} if dec_order is None else {"order": dec_order}))
             for k in acc:
                 acc[k].append(r[k])
             steps.append(r["greedy_steps"])
@@ -151,6 +154,7 @@ def main():
         tm_greedy = E.f1_macro_tm(truth, res["greedy"])
         m = {"condition": cond, "wrong_input": a.wrong_input, "n": int(len(rows)), "k": a.k,
              "source": ds.source, "layout": ds.V.__name__, "date": ds.date,
+             **({} if dec_order is None else {"order": ds.order, "decode_order": dec_order}),
              "marginal_macro_f1_at_0.5": tm_marg["macro_f1"], "marginal_per_class_f1_at_0.5": tm_marg["per_class_f1"],
              "greedy_macro_f1_tm": tm_greedy["macro_f1"],
              **{f"greedy_{k}": v for k, v in E.f1_scores(truth, res["greedy"]).items() if k != "per_class_f1"},

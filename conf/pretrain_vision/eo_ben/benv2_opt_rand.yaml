@@ -1,0 +1,12 @@
+# @package _global_
+#
+# BEN v2 optimisation, O5b (docs/plans/a4_ben_v2_optimize.md, pre-registered 2026-12-01 14:23): T6's overlay (benv2_t6_t3)
+# with the label block's classes in a random order, redrawn per (seed, epoch, row) (eo/data/ben_dataset.py, `order`);
+# eval_ben.py then decodes with the any-order constraint. The same 3,756 steps and schedule. Differs from benv2_t6_t3 in
+# exactly ben.order (benv2_opt_gate.py).
+defaults:
+  - benv2_t6_t3
+  - _self_
+
+ben:
+  order: random

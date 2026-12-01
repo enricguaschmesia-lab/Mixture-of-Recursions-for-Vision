@@ -162,7 +162,10 @@ def _build_ben(cfg, want="train"):
     v1 = (bcfg.get("source", None) or "v1") == "v1"
     ds = from_config(cfg, role, max_length=cfg.max_length, **({"root": root} if v1 else {}))
     print(f"BEN {want}: source {ds.source}, layout {ds.V.__name__}, role {role}, {len(ds)} patches, loss on "
-          f"{ds.loss_on}, conditions {ds.conditions}, max_length {ds.max_length} (required {ds.required_length})")
+          f"{ds.loss_on}, conditions {ds.conditions}, max_length {ds.max_length} (required {ds.required_length})"
+          + (f", order {ds.order}, oversample {ds.oversample}, dihedral {ds.dihedral}"     # the A4 optimisation's options
+             if getattr(ds, "order", "canonical") != "canonical" or getattr(ds, "oversample", None)
+             or getattr(ds, "dihedral", None) else ""))
     unl = bcfg.get("unlab", None)
     if want == "train" and unl:
         u = BenTokenDataset(root=root, role=unl["role"], condition=unl.get("condition", "S1"),

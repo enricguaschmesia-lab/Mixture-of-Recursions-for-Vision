@@ -95,11 +95,16 @@ def _check_prompts(prompts: torch.Tensor, bv) -> None:
 
 # ------------------------------------------------------------------ generation
 
-def _restricted(logits: torch.Tensor, last: torch.Tensor, allowed: Sequence[int] = ALLOWED) -> torch.Tensor:
-    """(B, V) full logits -> (B, 20) log-probs over [classes..., EO_BEN], masked to c > last."""
+def _restricted(logits: torch.Tensor, last: torch.Tensor, allowed: Sequence[int] = ALLOWED,
+                emitted: Optional[torch.Tensor] = None) -> torch.Tensor:
+    """(B, V) full logits -> (B, 20) log-probs over [classes..., EO_BEN], masked to c > last; or, given `emitted`
+    ((B, 19) bool, the any-order decoder of the A4 optimisation's O5b), masked to the classes not yet emitted."""
     sub = logits[:, list(allowed)].float()
-    cls = torch.arange(V.N_CLASSES, device=logits.device)
-    bad = cls.unsqueeze(0) <= last.unsqueeze(1)                       # (B, 19)
+    if emitted is not None:
+        bad = emitted
+    else:
+        cls = torch.arange(V.N_CLASSES, device=logits.device)
+        bad = cls.unsqueeze(0) <= last.unsqueeze(1)                   # (B, 19)
     bad = torch.cat([bad, torch.zeros_like(bad[:, :1])], 1)           # EO_BEN always allowed
     return torch.log_softmax(sub.masked_fill(bad, float("-inf")), -1)
 
@@ -118,7 +123,8 @@ def _expand_cache(cache, k: int):
 def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: bool = True,
                   seed: int = 0, autocast: Optional[torch.dtype] = None,
                   return_samples: bool = False,
-                  position_ids: Optional[torch.Tensor] = None) -> Dict[str, np.ndarray]:
+                  position_ids: Optional[torch.Tensor] = None,
+                  order: Optional[str] = None) -> Dict[str, np.ndarray]:
     """prompts: (B, L) equal-length prompts ending in BO_BEN, on the model's device.
 
     Returns greedy multi-hot sets (B, 19), RB marginals (B, 19) averaged over k_samples paths,
@@ -128,7 +134,14 @@ def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: b
     `position_ids` (B, L), optional (A4 Step 6's T6, 2026-11-30): the prompt's positions, for a layout whose positions
     are not 0..L-1 (a date block on the lattice, ben_dataset.prompt_positions); the t-th generated token then sits at
     the prompt's last position + 1 + t. None, the default, is the model's own positions, exactly as before.
+
+    `order` (A4 optimisation O5b, 2026-12-01): None, the default, is the canonical constraint (classes above the last one
+    emitted), exactly as before; "any" allows every class not yet emitted, for a model trained on random label orders
+    (ben_dataset order="random"). The Rao-Blackwellized marginal is then sum_t p_t(c | h_t) over the steps where c is not
+    yet emitted and the path has not stopped, still unbiased for P(c in S) since a path emits each class at most once.
     """
+    if order not in (None, "any"):
+        raise ValueError(f"order must be None (canonical) or 'any', got {order!r}")
     dev = prompts.device
     B = prompts.shape[0]
     bv = layout_of(model)
@@ -155,7 +168,7 @@ def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: b
         logits = first_logits
         steps = 0
         for _ in range(V.N_CLASSES + 1):
-            lp = _restricted(logits, last, allowed)
+            lp = _restricted(logits, last, allowed, chosen if order == "any" else None)
             p = lp.exp()
             rb += p[:, :V.N_CLASSES] * (~stopped).unsqueeze(1)
             if sample:

@@ -1,0 +1,15 @@
+# @package _global_
+#
+# BEN v2 optimisation, O2 (docs/plans/a4_ben_v2_optimize.md, pre-registered 2026-12-01 14:23): T6's overlay (benv2_t6_t3: T3's
+# 12-epoch recipe with the date) for 24 epochs. The same warmup-stable-decay shape: 24 x 313 = 7,512 steps, warmup int(5%) =
+# 375, linear decay over the last int(20%) = 1,502; a save every epoch, an eval every half epoch. Differs from benv2_t6_t3 in
+# exactly num_train_steps, stop_steps, num_warmup_steps and lr_scheduler_kwargs.num_decay_steps (benv2_opt_gate.py).
+defaults:
+  - benv2_t6_t3
+  - _self_
+
+num_train_steps: 7512
+stop_steps: 7512
+num_warmup_steps: 375
+lr_scheduler_kwargs:
+  num_decay_steps: 1502

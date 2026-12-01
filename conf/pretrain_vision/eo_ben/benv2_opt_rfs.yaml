@@ -1,0 +1,14 @@
+# @package _global_
+#
+# BEN v2 optimisation, O3c (docs/plans/a4_ben_v2_optimize.md, pre-registered 2026-12-01 14:23): T6's overlay (benv2_t6_t3)
+# with LVIS's repeat-factor sampling on the training role: r_c = max(1, sqrt(0.1 / f_c)), a patch's factor the max over
+# its classes, 20,000 draws an epoch by systematic resampling (eo/data/ben_dataset.py, `oversample`). The same 3,756 steps
+# and schedule. Differs from benv2_t6_t3 in exactly ben.oversample (benv2_opt_gate.py).
+defaults:
+  - benv2_t6_t3
+  - _self_
+
+ben:
+  oversample:
+    method: rfs
+    tau: 0.1
