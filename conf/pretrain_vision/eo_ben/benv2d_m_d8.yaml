@@ -1,0 +1,13 @@
+# @package _global_
+#
+# A4 design (D), M with the dihedral views (docs/plans/a4_ben_v2_design.md; Enric's go 2026-12-02): the confirmation overlay
+# benv2d_m_t6 (M at T6's recipe: 12 epochs, the date first) with O4b's 8 dihedral views on the training role: each example
+# reads its inputs in the view the base draws for it, per (seed, epoch, row), exactly as eo_ben/benv2_opt_d8's set examples do
+# (eo/data/ben_design.py). On RCP the job overrides the root with the site's copy. Val is decoded in view 0, as O4b's.
+# Differs from benv2d_m_t6 in exactly ben.dihedral, and from benv2_opt_d8 in exactly ben.output and max_length (gate ZD12).
+defaults:
+  - benv2d_m_t6
+  - _self_
+
+ben:
+  dihedral: /data/enric/data/geobench2_tta/benv2/tok

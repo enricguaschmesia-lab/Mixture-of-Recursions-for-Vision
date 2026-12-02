@@ -45,6 +45,20 @@ T6_SEARCH = 63.43
 BAND = 1.5
 WRONG_MAX = 25.0
 NAMES = {"q": "P-Q", "r": "P-R", "m": "P-M"}
+# (D), M with O4b's dihedral views (a4bdmv; docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-02): (C)'s rule with the
+# current model, O4b at the matched seed 42, in T6's place. Both numbers are checked against the stored reads before use.
+O7_READ = Path("/data/enric/reports/benv2/opt/reads/o7/read.json")
+O4B = "a4bo4_s42_20261201_1430"
+O4B_SEARCH = 65.33                                 # O4b seed 42's search score at K = 8 (each row's save chosen at K = 8)
+O4B_ROWS = {"S2": 65.48, "S1S2": 66.94}            # O4b seed 42 at K = 64 at those saves: its reported rows
+C_RUN = "a4bdmc_s42_20261201_2154_2"
+C_SEARCH = 64.23                                   # (C): M at T6's recipe, without the views
+SET_VIEWS_GAIN = O4B_SEARCH - T6_SEARCH            # what the views gave the set at K = 8: +1.90
+
+
+def verdict_d(search: float, rows: dict) -> bool:
+    """(D)'s rule: a real chance of surpassing the current model iff search >= O4b's + 1.0 and each row >= O4b's row."""
+    return search >= O4B_SEARCH + 1.0 and all(rows[k] >= O4B_ROWS[k] for k in O4B_ROWS)
 
 
 def row_scores(root: Path, row: str):
@@ -158,8 +172,8 @@ def main():
     base = read_run(T1, STEP6)
     if base is None or any(abs(round(base["rows"][r], 2) - T1_ROWS[r]) > 0.005 for r in T1_ROWS):
         sys.exit(f"T1 does not reproduce Step 6's read: {None if base is None else base['rows']}")
-    res = {"rule": "docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45", "baseline": {"run": T1, **base},
-           "pilots": {}, "confirmations": {}}
+    res = {"rule": "docs/plans/a4_ben_v2_design.md, pre-registered 2026-12-01 14:45 ((D): 2026-12-02)",
+           "baseline": {"run": T1, **base}, "pilots": {}, "confirmations": {}, "views": {}}
     lines = ["# A4 output-design pilots: the read", "",
              f"Baseline T1 ({T1}): S2 {base['rows']['S2']:.2f}, S1+S2 {base['rows']['S1S2']:.2f}, search {base['search']:.2f}.", "",
              "| Pilot | Run | S2 (step) | S1+S2 (step) | Search | Δ | Band | Wrong input S2 / S1+S2 |", "|---|---|---|---|---|---|---|---|"]
@@ -172,8 +186,12 @@ def main():
             name, run = line.split()
             run_f = sd / f"{name}.run"
             runs[name] = (run_f.read_text().strip() if run_f.is_file() else run, sd)
+    d_lines = []
     for name, (run, sd) in runs.items():
         if name == "S0":
+            continue
+        if re.match(r"^a4bdmv_", run):                    # (D): M with the views, against O4b seed 42
+            d_lines += read_d(run, (sd / f"{name}.failed").is_file(), res)
             continue
         d = re.match(r"^a4bd([qrm])(c)?_", run)
         if not d:
@@ -202,8 +220,9 @@ def main():
         lines.append(f"| {NAMES[x]}{' (C)' if conf else ''} | {run} | {r['rows']['S2']:.2f} ({r['selected']['S2']}) | "
                      f"{r['rows']['S1S2']:.2f} ({r['selected']['S1S2']}) | {r['search']:.2f} | {delta:+.2f} | {b} | "
                      f"{wr['S2']} / {wr['S1S2']} |")
+    lines += d_lines
     lines += ["", "Beside, deciding nothing:", ""]
-    for kind in ("pilots", "confirmations"):
+    for kind in ("pilots", "confirmations", "views"):
         for nm, v in res[kind].items():
             if "beside" not in v:
                 continue
@@ -220,11 +239,56 @@ def main():
     print("\n".join(lines))
 
 
+def read_d(run: str, failed: bool, res: dict) -> list:
+    """(D), M with the views (a4bdmv): read by verdict_d against O4b seed 42, after checking O4b's numbers against O7's
+    stored read and (C)'s against its decodes. Beside: what the views gave M against what they gave the set, and the rows
+    against O7's five seeds of O4b."""
+    o7 = json.loads(O7_READ.read_text())
+    p = o7["per_run"][O4B]
+    if round(p["search_k8"], 2) != O4B_SEARCH or any(round(p[k]["k64"], 2) != v for k, v in O4B_ROWS.items()):
+        sys.exit(f"O4b seed 42 does not reproduce from {O7_READ}: {p['search_k8']}, {p['S2']['k64']}, {p['S1S2']['k64']}")
+    c = read_run(C_RUN)
+    if c is None or round(c["search"], 2) != C_SEARCH:
+        sys.exit(f"(C) does not reproduce from its decodes: {None if c is None else c['search']}")
+    r = None if failed else read_run(run)
+    lines = ["", f"(D), M with the views, against O4b seed 42 ({O4B}: search {O4B_SEARCH:.2f} at K = 8; rows at K = 64 "
+             f"S2 {O4B_ROWS['S2']:.2f}, S1+S2 {O4B_ROWS['S1S2']:.2f}); a real chance iff search >= {O4B_SEARCH + 1:.2f} "
+             f"and each row >= O4b's.", "",
+             "| Run | S2 (step) | S1+S2 (step) | Search | vs O4b's search | Views' gain on M (set: +1.90) | Verdict | "
+             "Wrong input S2 / S1+S2 |", "|---|---|---|---|---|---|---|---|"]
+    if r is None:
+        res["views"]["M + views"] = {"run": run, "excluded": "failed" if failed else "no scores"}
+        return lines + [f"| {run} | — | — | — | — | — | excluded ({'failed' if failed else 'no scores'}) | |"]
+    wr = {k: r["beside"][k]["wrong_input"] for k in ("S2", "S1S2")}
+    ctrl_ok = all(v is not None and v <= WRONG_MAX for v in wr.values())
+    verdict = ("real chance" if verdict_d(r["search"], r["rows"]) else "no real chance") if ctrl_ok else "not read (control)"
+    seeds = {k: {m: o7["rows"][k][m] for m in ("k64_mean", "k64_sd", "k64_min", "k64_max")} for k in ("S2", "S1S2")}
+    res["views"]["M + views"] = {"run": run, **r, "delta_vs_o4b_search": r["search"] - O4B_SEARCH,
+                                 "rows_vs_o4b": {k: r["rows"][k] - O4B_ROWS[k] for k in O4B_ROWS},
+                                 "views_gain_on_m": r["search"] - c["search"], "views_gain_on_set": SET_VIEWS_GAIN,
+                                 "rows_vs_o7_seeds": {k: {"mean": seeds[k]["k64_mean"],
+                                                          "delta_vs_mean": r["rows"][k] - seeds[k]["k64_mean"],
+                                                          "z_vs_seed_sd": (r["rows"][k] - seeds[k]["k64_mean"]) / seeds[k]["k64_sd"],
+                                                          "range": [seeds[k]["k64_min"], seeds[k]["k64_max"]]} for k in seeds},
+                                 "verdict": verdict, "wrong_input_ok": ctrl_ok, "val_loss": val_curve(run)}
+    lines.append(f"| {run} | {r['rows']['S2']:.2f} ({r['selected']['S2']}) | {r['rows']['S1S2']:.2f} ({r['selected']['S1S2']}) | "
+                 f"{r['search']:.2f} | {r['search'] - O4B_SEARCH:+.2f} | {r['search'] - c['search']:+.2f} | {verdict} | "
+                 f"{wr['S2']} / {wr['S1S2']} |")
+    lines += ["", "Beside: against O7's five seeds of O4b at K = 64 (mean, sd, range): "
+              + "; ".join(f"{k} {r['rows'][k]:.2f} vs {seeds[k]['k64_mean']:.2f} (sd {seeds[k]['k64_sd']:.2f}, "
+                          f"{seeds[k]['k64_min']:.2f}–{seeds[k]['k64_max']:.2f})" for k in seeds)]
+    return lines
+
+
 def selftest():
+    dcases = [(66.33, {"S2": 65.48, "S1S2": 66.94}, True), (66.32, {"S2": 66.0, "S1S2": 67.0}, False),
+              (67.0, {"S2": 65.47, "S1S2": 68.53}, False), (66.5, {"S2": 65.6, "S1S2": 66.93}, False)]
+    dok = all(verdict_d(s, rw) == want for s, rw, want in dcases)
+    print(f"verdict_d on {len(dcases)} cases: {'ok' if dok else 'WRONG'}")
     cases = [(2.0, {"S2": 1.0, "S1S2": 3.0}, "P"), (2.0, {"S2": -0.5, "S1S2": 4.5}, "L"), (1.49, {"S2": 1.0, "S1S2": 2.0}, "L"),
              (-1.5, {"S2": -1.0, "S1S2": -2.0}, "W"), (-1.0, {"S2": -1.0, "S1S2": -1.0}, "L"), (1.5, {"S2": 0.0, "S1S2": 3.0}, "L"),
              (-2.0, {"S2": 0.5, "S1S2": -4.5}, "W")]
-    ok = True
+    ok = dok
     for dl, rd, want in cases:
         got = band(dl, rd)
         ok &= got == want

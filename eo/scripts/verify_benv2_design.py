@@ -23,6 +23,14 @@ Every check is paired with a deliberately broken control that must fail it (CLAU
        another parent.
   ZD11 the confirmation overlays (T6's recipe, the date first; added 16:39): pretrain.py 2 steps on CPU, then the scorer on
        4 val patches from that checkpoint. Control: the same checkpoint scored with ben.date=none reads other probabilities.
+  ZD12 design (D), M with O4b's dihedral views (added 2026-12-02): benv2d_m_d8 differs from benv2d_m_t6 in exactly
+       ben.dihedral and from benv2_opt_d8 in exactly the design's keys; its train examples take O4b's view, condition,
+       order and input tokens example by example; without views every design's examples and val prompts are bit-identical
+       to the code that trained and scored them (ben_design.py at 48ac360), and val stays in view 0; a design refuses
+       ben.oversample and ben.order. Controls: benv2d_m_t6 against benv2_opt_d8; the pre-views code on the same base
+       matches O4b's inputs only where view 0 was drawn; the set design accepts both options.
+  ZD13 benv2d_m_d8 through pretrain.py, 2 steps on CPU, then the scorer on 4 val patches: val reads exactly what
+       benv2d_m_t6's config reads. Controls: BEN's rows moved; scored without the date, it reads other probabilities.
 Writes /data/enric/reports/benv2/design/gate/gate.json.
 """
 from __future__ import annotations
@@ -549,19 +557,191 @@ def zd10():
     record("ZD10 control: benv2d_q against another parent (benv2_lora_e12)", diff != {"ben.output"}, f"differs in {sorted(diff)}")
 
 
+# ---------------------------------------------------------------------------------------------------- ZD12, ZD13
+D8_DESIGN = "eo_ben/benv2d_m_d8"
+D8_SET = "eo_ben/benv2_opt_d8"
+D8_ROOT = "/data/enric/data/geobench2_tta/benv2/tok"
+#: the last commit of eo/data/ben_design.py before the views: the code that trained and scored P-Q, P-R, P-M and (C)
+PRE_VIEWS_REV = "48ac360"
+GIT_REPO = Path(os.environ.get("MOR_GIT_REPO", "/home/enric/code/Mixture-of-Recursions-for-Vision"))
+NO_VIEWS = ("eo_ben/benv2d_q", "eo_ben/benv2d_r", "eo_ben/benv2d_m", "eo_ben/benv2d_q_t6", "eo_ben/benv2d_r_t6",
+            "eo_ben/benv2d_m_t6")
+
+
+def _pre_views_module(name: str = "ben_design"):
+    """eo/data/<name>.py at PRE_VIEWS_REV, imported under a name of its own: the reference the views leave unchanged."""
+    import importlib.util
+    src = subprocess.run(["git", "-C", str(GIT_REPO), "show", f"{PRE_VIEWS_REV}:eo/data/{name}.py"],
+                         capture_output=True, text=True, check=True).stdout
+    p = OUT / "zd12" / f"{name}_{PRE_VIEWS_REV}.py"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(src)
+    spec = importlib.util.spec_from_file_location(f"{name}_{PRE_VIEWS_REV}", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pre_views_design(old, old_bd, cfg, role):
+    """The design dataset as the code at PRE_VIEWS_REV built it: its ben_design.py on its own ben_dataset.py (the A4
+    optimisation's options came after it, fork b644ebf), from a run's config."""
+    out = BDZ.output_of(cfg)
+    base = old_bd.from_config(cfg, role, condition="random", max_length=old_bd.MAX_LENGTH_BOUND + 4)
+    cells = old.load_cells((cfg.get("ben") or {}).get("refmap", None) or old.REFMAP_ROOT, n_rows=base.n_rows) \
+        if out == "map" else None
+    return old.BenDesignDataset(base, out, max_length=cfg.max_length, cells=cells)
+
+
+def _diff(a, b):
+    return {k for k in set(a) | set(b) if a.get(k) != b.get(k)}
+
+
+def zd12():
+    """Design (D), M with O4b's dihedral views (added 2026-12-02): the overlay, the inputs example by example against O4b's,
+    every earlier design unchanged against the code that ran it, and a design's refusal of the set design's own options."""
+    from lm_dataset.load_dataset import _build_ben
+    old = _pre_views_module()
+    # (a) the overlay
+    a, m6, o4 = _flat_cfg(D8_DESIGN), _flat_cfg("eo_ben/benv2d_m_t6"), _flat_cfg(D8_SET)
+    d1, d2, d3 = _diff(a, m6), _diff(a, o4), _diff(m6, o4)
+    record("ZD12 overlay benv2d_m_d8", d1 == {"ben.dihedral"} and d2 == {"ben.output", "max_length"},
+           f"against benv2d_m_t6 it differs in {sorted(d1)}; against benv2_opt_d8 in {sorted(d2)}")
+    record("ZD12 control: benv2d_m_t6 (no views) against benv2_opt_d8", d3 != {"ben.output", "max_length"},
+           f"differs in {sorted(d3)}")
+    # (b) the inputs, example by example, against O4b's set examples; (c) the pre-views code on the same base, the control
+    cfg = _compose(D8_DESIGN)
+    ds = _build_ben(cfg, "train")
+    cfg_o = _compose(D8_SET)
+    st = D.from_config(cfg_o, "train", max_length=cfg_o.max_length)
+    m6d = _build_ben(_compose("eo_ben/benv2d_m_t6"), "train")
+    ref = old.BenDesignDataset(ds.base, "mil", max_length=ds.max_length)
+    ok = type(ds).__name__ == "BenDesignDataset" and ds.base.dihedral == D8_ROOT and m6d.base.dihedral is None
+    lab_ok, n, nv, nchg, n_old, n_v0 = True, 0, 0, 0, 0, 0
+    rng = np.random.default_rng(0)
+    for ep in (0, 1, 5):
+        for x in (ds, st, m6d):
+            x.set_epoch(ep)
+        for i in rng.choice(len(ds), 64, replace=False):
+            i = int(i)
+            e, s, c, r = ds[i], st[i], m6d[i], ref[i]
+            k = _n_in(ds, i)
+            v = ds.base.view_for(i)
+            ok = (ok and v == st.view_for(i) and ds.base.inputs_for(i) == st.inputs_for(i)
+                  and torch.equal(e["input_ids"][:k], s["input_ids"][:k])
+                  and torch.equal(e["position_ids"][:k + 1], s["position_ids"][:k + 1])
+                  and torch.equal(e["modality_ids"][:k], s["modality_ids"][:k]))
+            lab_ok = lab_ok and torch.equal(e["labels"], c["labels"]) and torch.equal(e["labels"], r["labels"])
+            n += 1
+            nv += int(v != 0)
+            nchg += int(v != 0 and not torch.equal(e["input_ids"][:k], c["input_ids"][:k]))
+            n_old += int(torch.equal(r["input_ids"][:k], s["input_ids"][:k]))
+            n_v0 += int(v == 0)
+    record("ZD12 M with the views: O4b's inputs", ok and lab_ok and nv > 0 and nchg >= 0.9 * nv,
+           f"{n} train examples over epochs 0, 1, 5: view, condition, order, input ids, positions (the block's start "
+           f"included) and modality ids equal benv2_opt_d8's at every one {ok}; {nv} drew a view other than 0, which changed "
+           f"the input tokens of {nchg}; labels equal benv2d_m_t6's {lab_ok}")
+    record("ZD12 control: the pre-views code on the same base", n_old < n,
+           f"ben_design.py at {PRE_VIEWS_REV} matches O4b's inputs at {n_old} of {n} examples "
+           f"(view 0 drawn at {n_v0}, a view that leaves the tokens unchanged at {nv - nchg})")
+    # (d) without the views, every design's examples and prompts as the code that trained and scored them: this code
+    # (its ben_dataset.py with the optimisation's options) against ben_design.py on ben_dataset.py, both at PRE_VIEWS_REV
+    old_bd = _pre_views_module("ben_dataset")
+    same, checked = True, 0
+    for cname in NO_VIEWS:
+        cfg_n = _compose(cname)
+        for role in ("train", "val"):
+            new = BDZ.from_config(cfg_n, role, max_length=cfg_n.max_length)
+            ref_n = _pre_views_design(old, old_bd, cfg_n, role)
+            for ep in (0, 3):
+                new.set_epoch(ep)
+                ref_n.set_epoch(ep)
+                for i in (0, 1, 17, 999, len(new) - 1):
+                    same = same and _same(new[i], ref_n[i])
+                    checked += 1
+            if role == "val":
+                for i in (0, 5):
+                    for cond in ("S2", "S1S2"):
+                        pa, pb = new.prompt_positions(i, cond), ref_n.prompt_positions(i, cond)
+                        same = (same and torch.equal(new.prompt(i, cond), ref_n.prompt(i, cond))
+                                and ((pa is None and pb is None) or torch.equal(pa, pb)))
+    vd, vm = BDZ.from_config(cfg, "val", max_length=cfg.max_length), BDZ.from_config(_compose("eo_ben/benv2d_m_t6"), "val")
+    val_same = vd.base.dihedral is None and all(torch.equal(vd.prompt(i, c), vm.prompt(i, c)) for i in range(8)
+                                                for c in ("S2", "S1S2"))
+    record("ZD12 without views, every design as before; val in view 0", same and val_same,
+           f"6 overlays x train and val: {checked} examples and the val prompts bit-identical to ben_design.py on "
+           f"ben_dataset.py, both at {PRE_VIEWS_REV} {same}; benv2d_m_d8's val prompts equal benv2d_m_t6's (no views on "
+           f"val) {val_same}")
+    # (e) the set design's own options: a design refuses them, the set accepts them
+    ovs = (["++ben.oversample={method:rfs,tau:0.01}"], ["++ben.order=random"])
+    refused, accepted = [], []
+    for ov in ovs:
+        try:
+            _build_ben(_compose(D8_DESIGN, ov), "train")
+            refused.append(False)
+        except ValueError:
+            refused.append(True)
+        try:
+            c_o = _compose(D8_SET, ov)
+            D.from_config(c_o, "train", max_length=c_o.max_length)
+            accepted.append(True)
+        except Exception as ex:                                   # noqa: BLE001 (reported)
+            accepted.append(f"{type(ex).__name__}: {ex}")
+    record("ZD12 a design refuses ben.oversample and ben.order", all(r is True for r in refused), f"refused {refused}")
+    record("ZD12 control: the set design accepts both", all(x is True for x in accepted), f"accepted {accepted}")
+
+
+def zd13():
+    """benv2d_m_d8 through pretrain.py, 2 steps on CPU (ZD8's helper), then the scorer on 4 val patches from that checkpoint
+    as the RCP cell scores: val reads exactly what benv2d_m_t6's config reads (view 0). Control: the same checkpoint scored
+    with ben.date=none reads other probabilities, so the comparison can fail."""
+    ok, detail, od, moved, stdout = _pretrain2("mil", D8_DESIGN, "zd13")
+    views, dated = f"views {D8_ROOT}" in stdout, "date first" in stdout
+    record("ZD13 pretrain.py, M with the views", ok and views and dated,
+           f"{detail}; the dataset reads the views {views}; the date first {dated}")
+    record("ZD13 control: BEN's rows moved", moved > 1e-4, f"checkpoint-2's 21 BEN rows moved by {moved:.3e}")
+    ck = od / "checkpoint-2"
+    if not ck.is_dir():
+        record("ZD13 scoring M with the views", False, f"no {ck}")
+        return
+    res = {}
+    for name, cname, extra in (("d8", D8_DESIGN, []), ("t6", "eo_ben/benv2d_m_t6", []),
+                               ("nodate", D8_DESIGN, ["--override", "ben.date=none"])):
+        tag = f"zd13_{name}_{time.strftime('%Y%m%d_%H%M%S')}"
+        cmd = [sys.executable, "eo/scripts/eval_ben_design.py", "--config", cname, "--checkpoint", str(ck), "--tag", tag,
+               "--role", "val", "--conditions", "S2,S1S2", "--batch", "4", "--limit", "4", "--init-from", str(PL_BASE),
+               "--out-root", str(OUT / "zd13"), "--device", "cpu"] + extra
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES="", WANDB_MODE="disabled", TOKENIZERS_PARALLELISM="false")
+        r = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=3600)
+        d = OUT / "zd13" / tag / "checkpoint-2" / "val"
+        js = {c: json.loads((d / f"{c}.json").read_text()) for c in ("S2", "S1S2") if (d / f"{c}.json").is_file()}
+        mg = {c: np.load(d / f"{c}.npz")["marginal"] for c in js}
+        res[name] = (r.returncode, js, mg, (r.stdout + r.stderr)[-3000:])
+    (rc, js, mg, log), (rc6, js6, mg6, log6) = res["d8"], res["t6"]
+    ok = (rc == 0 and rc6 == 0 and len(js) == 2 and len(js6) == 2
+          and all(m["date"] == "first" and m["n"] == 4 and math.isfinite(m["marginal_macro_f1_at_0.5"]) for m in js.values())
+          and all(np.isfinite(v).all() for v in mg.values()))
+    diffs = {c: float(np.abs(mg[c] - mg6[c]).max()) for c in mg if c in mg6}
+    record("ZD13 scoring M with the views: val as benv2d_m_t6's", ok and len(diffs) == 2 and all(x == 0.0 for x in diffs.values()),
+           f"exit {rc} / {rc6}; max |P(d8) - P(t6)| per row {diffs}" + ("" if ok else f"\n{log}\n{log6}"))
+    rc0, js0, mg0, log0 = res["nodate"]
+    d0 = {c: float(np.abs(mg0[c] - mg[c]).max()) for c in mg0 if c in mg}
+    record("ZD13 control: scored without the date", rc0 == 0 and len(d0) == 2 and all(x > 1e-6 for x in d0.values()),
+           f"exit {rc0}; max |P(d8) - P(no date)| per row {d0}" + ("" if rc0 == 0 else f"\n{log0}"))
+
+
 CHECKS = {"ZD1": zd1, "ZD2": zd2, "ZD3": zd3, "ZD4": zd4, "ZD5": zd5, "ZD6": zd6, "ZD7": zd7, "ZD8": zd8, "ZD9": zd9,
-          "ZD10": zd10, "ZD11": zd11}
+          "ZD10": zd10, "ZD11": zd11, "ZD12": zd12, "ZD13": zd13}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
-    ap.add_argument("--skip-train", action="store_true", help="skip ZD8 and ZD11 (pretrain.py on CPU)")
+    ap.add_argument("--skip-train", action="store_true", help="skip ZD8, ZD11 and ZD13 (pretrain.py on CPU)")
     ap.add_argument("--out", type=Path, default=OUT)
     a = ap.parse_args()
     names = a.only.split(",") if a.only else list(CHECKS)
     if a.skip_train:
-        names = [n for n in names if n not in ("ZD8", "ZD11")]
+        names = [n for n in names if n not in ("ZD8", "ZD11", "ZD13")]
     t0 = time.time()
     for n in names:
         try:

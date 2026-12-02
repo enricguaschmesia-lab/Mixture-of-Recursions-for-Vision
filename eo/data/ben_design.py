@@ -10,9 +10,13 @@ config key `ben.output` (`.venv`).
 
 INPUTS. Exactly the set design's: the design dataset COMPOSES a BenTokenDataset (ben_dataset.from_config, the same keys) and
 asks it for each example's inputs, `inputs_for(pos)`, keyed on (seed, epoch, row) as ever, so every design sees T1's input
-sets and order example by example (gate ZD2). Only HEAD's surface of BenTokenDataset is used: inputs_for(pos),
-_chunk(src, row), date_chunk(row), classes(row), prompt(pos, condition, input_row), prompt_positions(pos, condition),
-set_epoch(epoch), rows, date, V, seed, epoch, index_frame, condition.
+sets and order example by example (gate ZD2). With `ben.dihedral` (O4b's 8 views, training role only; added 2026-12-02 for
+design (D), M with the views), each example's inputs are read in the view the base draws for it, `view_for(pos)`, so the
+design sees O4b's inputs example by example (gate ZD12); without it `view_for` is 0 and every example is as before. Prompts
+stay in view 0 (val is decoded in view 0, as O4b's). `ben.oversample` and `ben.order` change only the set design's examples,
+so a design refuses them. Only this surface of BenTokenDataset is used: inputs_for(pos), view_for(pos),
+_chunk(src, row, view), date_chunk(row), classes(row), set_epoch(epoch), rows, date, V, seed, epoch, index_frame, condition,
+oversample, order.
 
 THE BLOCKS (after the inputs, where the label block sits; with the date, on the lattice as before):
 
@@ -94,6 +98,8 @@ class BenDesignDataset(Dataset):
             raise ValueError("a design dataset needs a labelled BenTokenDataset (no prompts_only, no teacher)")
         if getattr(base, "source", None) != "benv2":
             raise ValueError("the output designs exist for BEN v2 only")
+        if getattr(base, "oversample", None) or getattr(base, "order", "canonical") != "canonical":
+            raise ValueError("ben.oversample and ben.order change the set design's examples only; a design refuses them")
         self.base, self.output, self.V = base, output, base.V
         self.rows = base.rows
         self.date = base.date
@@ -179,9 +185,9 @@ class BenDesignDataset(Dataset):
             lab[w - self.V.N_CLASSES: w] = torch.tensor(self.answers(row))            # the last 19 cells' label positions
         return lab
 
-    def _chunks(self, pos: int, row: int, srcs: Sequence[str], input_row: Optional[int] = None):
+    def _chunks(self, pos: int, row: int, srcs: Sequence[str], input_row: Optional[int] = None, view: int = 0):
         r_in = row if input_row is None else int(input_row)
-        chunks = [self.base._chunk(s, r_in) for s in srcs]
+        chunks = [self.base._chunk(s, r_in, view) for s in srcs]
         mids = [self.V.MODALITY_TO_ID[self.V.INPUT_MODALITIES[s]] for s in srcs]
         if self.date != "none":
             chunks = [self.base.date_chunk(r_in)] + chunks
@@ -191,7 +197,8 @@ class BenDesignDataset(Dataset):
     def __getitem__(self, pos: int) -> Dict[str, torch.Tensor]:
         row = int(self.rows[pos])
         srcs = self.base.inputs_for(int(pos))
-        chunks, mids = self._chunks(pos, row, srcs)
+        view = self.base.view_for(int(pos))                    # O4b's view draw; 0 without ben.dihedral
+        chunks, mids = self._chunks(pos, row, srcs, view=view)
         block = torch.tensor(self.block_ids(row), dtype=torch.long)
         out = assemble_sequence(chunks=chunks + [block], chunk_modality_ids=mids + [self.V.MODALITY_TO_ID["BEN"]],
                                 chunk_shufflable=[False] * (len(chunks) + 1), max_length=self.max_length,
@@ -257,7 +264,8 @@ def build(cfg, want: str = "train"):
         return None
     ds = from_config(cfg, role, max_length=cfg.max_length)
     print(f"BEN {want} (design {ds.output}): source {ds.source}, layout {ds.V.__name__}, role {role}, {len(ds)} patches, "
-          f"conditions {ds.conditions}, date {ds.date}, max_length {ds.max_length} (required {ds.required_length})")
+          f"conditions {ds.conditions}, date {ds.date}, max_length {ds.max_length} (required {ds.required_length}), "
+          f"views {ds.base.dihedral or 'none'}")
     return ds
 
 
