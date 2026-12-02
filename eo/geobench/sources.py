@@ -207,13 +207,14 @@ def kurosiwo_table() -> pd.DataFrame:
     return _kurosiwo_table().copy()
 
 
-def kurosiwo_sample(idx: int) -> dict:
+def kurosiwo_sample(idx: int, allow_test: bool = False) -> dict:
     """{'pre_1', 'pre_2', 'post': (2, 224, 224) float32 linear sigma0 (VV, VH); 'dem': (1, 224, 224) float32 m;
     'mask': (224, 224) uint8, remapped by KUROSIWO_CLASS_MAPPING; 'invalid': (224, 224) uint8 (1 = valid)} of a train
-    or val sample. A test row is refused: G2 never opens the test split."""
+    or val sample. A test row is refused: G2 never opens the test split. `allow_test` is A2 T1's opt-in alone (the
+    test read Enric approved on 2026-12-01; docs/plans/a2_segmentation.md, Step 7, "T1")."""
     import rasterio
     t = _kurosiwo_table()
-    if t.split.iloc[int(idx)] not in ("train", "val"):
+    if t.split.iloc[int(idx)] not in (("train", "val", "test") if allow_test else ("train", "val")):
         raise PermissionError(f"KuroSiwo row {idx} is {t.split.iloc[int(idx)]}: the test split is never opened")
     row = _kurosiwo_taco().read(int(idx))
     out = {}

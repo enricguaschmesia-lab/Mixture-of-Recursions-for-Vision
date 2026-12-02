@@ -21,7 +21,8 @@
       python eo/scripts/eval_seg.py cachecheck --config eo_seg/r0_pastis1_long --checkpoint <run>/checkpoint-N \\
           --precision bf16 --expect-gpu A100 --out <dir>/z8_bf16.json
 
-All three refuse a test split. The generate record names the config, checkpoint, variant, decoding and git commit;
+All three refuse a test split; generate and cachecheck read one only with --allow-test, which A2 T1's jobs alone pass
+(the test read Enric approved on 2026-12-01; docs/plans/a2_segmentation.md, Step 7, "T1"). The generate record names the config, checkpoint, variant, decoding and git commit;
 score reads it and writes beside it.
 """
 from __future__ import annotations
@@ -62,7 +63,7 @@ def cmd_generate(a) -> None:
     autocast = {"fp32": None, "bf16": torch.bfloat16}[a.precision]
     spec = SD.spec_from_cfg(cfg, "eval")
     spec.variant = a.variant
-    ds = SD.SegDataset(spec, max_length=None, seed=int(cfg.get("seed", 42)))
+    ds = SD.SegDataset(spec, max_length=None, seed=int(cfg.get("seed", 42)), allow_test=a.allow_test)
     views = ds.views.view.values if a.limit is None else ds.views.view.values[: a.limit]
     t0 = time.time()
     out = SEG.generate_views(model, ds, views, a.variant, a.k, a.greedy, a.temperature, a.seed, a.batch, dev,
@@ -72,6 +73,7 @@ def cmd_generate(a) -> None:
            "map_order": spec.map_order, "map_shift": spec.map_shift, "codes_order": "raster",
            "variant": a.variant, "k": a.k, "greedy": a.greedy, "temperature": a.temperature, "seed": a.seed,
            "precision": a.precision, "views": [int(v) for v in views], "seconds": time.time() - t0,
+           "root": str(ds.spec.root) if getattr(ds.spec, "root", None) else None, "allow_test": bool(a.allow_test),
            "gpu": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu", "fork_commit": _commit(),
            "slot_mass_mean": float(out["slot_mass"].mean())}
     SEG.write_codes(Path(a.out), out, rec)
@@ -126,7 +128,7 @@ def cmd_cachecheck(a) -> int:
     model.float()                                        # fp32 weights; bf16 runs under autocast, as training did
     autocast = {"fp32": None, "bf16": torch.bfloat16}[a.precision]
     spec = SD.spec_from_cfg(cfg, "eval")
-    ds = SD.SegDataset(spec, max_length=None, seed=int(cfg.get("seed", 42)))
+    ds = SD.SegDataset(spec, max_length=None, seed=int(cfg.get("seed", 42)), allow_test=a.allow_test)
     views = [int(v) for v in ds.views.view.values[: a.n]]
     pr = [ds.prompt(v) for v in views]
     ids = torch.stack([p[0] for p in pr]).cuda()
@@ -171,6 +173,7 @@ def main():
     g.add_argument("--limit", type=int, default=None)
     g.add_argument("--precision", choices=("fp32", "bf16"), default="fp32")
     g.add_argument("--expect-gpu", default=None)
+    g.add_argument("--allow-test", action="store_true", help="read a test split (A2 T1's jobs only)")
     g.add_argument("--out", required=True)
     s = sub.add_parser("score")
     s.add_argument("--codes", default=None)
@@ -188,6 +191,7 @@ def main():
     c.add_argument("--n", type=int, default=8)
     c.add_argument("--steps", type=int, default=6)
     c.add_argument("--expect-gpu", default=None)
+    c.add_argument("--allow-test", action="store_true", help="read a test split (A2 T1's jobs only)")
     c.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.cmd == "generate":
