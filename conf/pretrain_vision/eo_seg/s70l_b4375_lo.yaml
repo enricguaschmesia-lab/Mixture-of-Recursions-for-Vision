@@ -1,0 +1,14 @@
+# @package _global_
+#
+# A2 Step 7.0l, test T4 (docs/plans/a2_segmentation.md, Step 7, "7.0l", pre-registered 2026-11-29 before any of its
+# numbers): S196's recipe (s70j_b4375 with learning_rate=3e-3 and seed=42 on the command line, the plateau stop) on
+# few labels: the 255 PASTIS training patches outside GeoBenchV2 0.9's pinned 1,200 (seg.in_pinned false; all four tile
+# calendars, 60 / 61 / 71 / 63). An epoch is then 224 examples, 7 steps; the schedule, the eval and save every 37 steps
+# on fold 4 and the plateau rule on those evals are s70j_b4375's. Run from both bases (the single-date one and the
+# temporal pilot's). Differs from s70j_b4375 in exactly seg.in_pinned (gate Z41a, eo/scripts/verify_seg_p7l.py).
+defaults:
+  - s70j_b4375
+  - _self_
+
+seg:
+  in_pinned: false

@@ -1,0 +1,15 @@
+# @package _global_
+#
+# A2 Step 7.0l, test T3 (docs/plans/a2_segmentation.md, Step 7, "7.0l", pre-registered 2026-11-29 before any of its
+# numbers), for EVALUATION only (eo/scripts/eval_seg.py generate on a model trained with s70j_b4375): irregular dates,
+# every other one of PASTIS-7's seven, groups [0, 2, 4, 6], packed on the lattice (input block i at 198 i, BO_MAP at
+# 792; eo/data/seg_dataset.py, DATES). Dates 0, 2 and 4 then sit where dates 3, 4 and 5 sat in training (594, 396 and
+# 198 positions before date 6), so only the date tokens say when each image is from. 201 x 4 + 198 = 1002 tokens.
+# Differs from s70j_b4375 in exactly seg.dates and max_length (gate Z41c, eo/scripts/verify_seg_p7l.py).
+defaults:
+  - s70j_b4375
+  - _self_
+
+seg:
+  dates: [0, 2, 4, 6]
+max_length: 1002

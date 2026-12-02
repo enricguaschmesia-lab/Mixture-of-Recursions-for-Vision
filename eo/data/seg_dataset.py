@@ -48,12 +48,15 @@ CONTROLS (`variant`, for evaluation; eo/eval/seg.py):
   one_date        PASTIS-7: the middle group (j = 3) alone, with its date block
   wrong_early     PASTIS-7 (A2 Step 7.0c): the images of groups 0-2, the dates more than 792 positions before the map,
                   taken from the `wrong` control's deranged view; their date blocks, and groups 3-6, the view's own
+  shuffled_order  PASTIS-7 (A2 Step 7.0l): the 7 groups in an order with no fixed point (keyed on seed, view and
+                  ORDER_KEY), each image with its own date block, on the lattice as ever: position then says
+                  nothing about time, only the date tokens do
 
 DATES (`dates`, A2 Step 7.0c; PASTIS-7 only). A subset of the seven groups, strictly increasing, e.g. (4, 5, 6): the
 latest three. Only those groups are written, each with its date block, in date order, then the map, on the lattice:
 input block i at 198 i and BO_MAP at 198 len(dates), so a run on the latest k dates holds each date at the offset from
 the map it has in PASTIS-7. None (the default) is all seven; all seven given explicitly is normalised to None.
-one_date, shuffled_dates and wrong_early are defined on all seven only.
+one_date, shuffled_dates, wrong_early and shuffled_order are defined on all seven only.
 
 DATE CURRICULUM (`date_curriculum` = n, A2 Step 7.0d; PASTIS-7 training only). The training sequences of draw epoch e
 hold the latest k(e) = min(7, 1 + e // n) groups, each written as DATES writes them (`curriculum_groups`), padded to
@@ -127,13 +130,14 @@ FRAMES = {"pastis": ("p1", "p7"), "cloudsen12": ("single",), "kurosiwo": ("dem_s
 #: KuroSiwo's input blocks in sequence order and their modalities (= eo/geobench/kurosiwo.FRAMES and MODALITY)
 KS_FRAMES = ("dem", "pre_1", "pre_2", "post")
 KS_MODALITY = {"dem": "DEM", "pre_1": "S1GRD", "pre_2": "S1GRD", "post": "S1GRD"}
-VARIANTS = ("full", "prior", "wrong", "shuffled_dates", "one_date", "wrong_lulc", "wrong_early")
+VARIANTS = ("full", "prior", "wrong", "shuffled_dates", "one_date", "wrong_lulc", "wrong_early", "shuffled_order")
 CHAIN_MOD = "LULC"                               # the chained block's modality (A2 Step 4.3)
 INPUT = "S2L2A"
 P7 = [f"p7_{j}" for j in range(7)]
 ONE_DATE_GROUP = 3
 EARLY_GROUPS = (0, 1, 2)                         # wrong_early: the dates 990-1,386 positions before the map (Step 7.0c)
-ALL_SEVEN_ONLY = ("one_date", "shuffled_dates", "wrong_early")
+ALL_SEVEN_ONLY = ("one_date", "shuffled_dates", "wrong_early", "shuffled_order")
+ORDER_KEY = 70                                   # shuffled_order's RNG key beside (DERANGE_SEED, view) (Step 7.0l)
 
 
 def normalise_dates(dates) -> Optional[Tuple[int, ...]]:
@@ -579,6 +583,13 @@ class SegDataset(Dataset):
                 if not (perm == np.arange(len(dates))).any():
                     break
             dates = dates[perm]
+        if variant == "shuffled_order":                 # the groups deranged, each image with its own date (7.0l)
+            rng = np.random.default_rng([DERANGE_SEED, int(view), ORDER_KEY])
+            while True:
+                perm = rng.permutation(len(groups))
+                if not (perm == np.arange(len(groups))).any():
+                    break
+            groups = [groups[int(p)] for p in perm]
         for j in groups:
             chunks.append(self._date_chunk(int(dates[j])))
             mods.append("Date")
