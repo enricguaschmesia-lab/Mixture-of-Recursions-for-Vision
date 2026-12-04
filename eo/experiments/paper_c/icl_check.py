@@ -22,6 +22,8 @@ assembled by the training code's own _assemble (lattice positions: a date block 
     python eo/experiments/paper_c/icl_check.py read --out /data/enric/reports/paper_c/step1/s2
     # S2-desc (descriptive, added after S2's read): the query's S2L2A(q, t) scored after other / copy / self
     python eo/experiments/paper_c/icl_check.py desc --out /data/enric/reports/paper_c/step1/s2
+    # T0 (docs/plans/paper_c_icl.md): S2L2A(q, t) after its own LULC, another place's, nothing, NDVI or S1GRD
+    python eo/experiments/paper_c/icl_check.py t0 [--out /data/enric/reports/paper_c/icl/t0] [--limit N]
 """
 from __future__ import annotations
 
@@ -288,6 +290,163 @@ def cmd_desc(a) -> int:
     return 0
 
 
+# ============================================================================== T0 (docs/plans/paper_c_icl.md)
+# Does the base read its own place's LULC as an input? S2L2A(q, t) scored last, after at most one block of its own
+# date group: nothing, its own LULC, another place's LULC (the control), or its own NDVI or S1GRD (references).
+T0_CONDS = ("none", "own", "other", "ndvi", "s1grd")
+T0_ONE_LOCATION = ("none", "own", "ndvi", "s1grd")
+T0_BAR = -0.05                                            # (R): own - other <= this, its interval below 0
+S2_DRAW = Path("/data/enric/reports/paper_c/step1/s2/draw.json")
+
+
+def t0_layout(cond: str, fmt: str, q: int, a: int, t: int):
+    """Dated: the group's date block first, as the temporal stage writes a group; undated: no date block."""
+    head = [(q, t, DATE)] if fmt == "dated" else []
+    mid = {"none": [], "own": [(q, t, LULC)], "other": [(a, t, LULC)], "ndvi": [(q, t, "NDVI")],
+           "s1grd": [(q, t, "S1GRD")]}[cond]
+    return head + mid + [(q, t, S2)]
+
+
+def gate_g4_t0(temporal, dr: dict, n: int) -> dict:
+    """G4': T0's one-location sequences equal task_sequence's (all five keys). Control: other against own differs."""
+    bad, ctl, checked = [], 0, 0
+    for i in range(n):
+        q, a, t = dr["q"][i], dr["a"][i], dr["t"][i]
+        for fmt in FORMATS:
+            for cond in T0_ONE_LOCATION:
+                lay = t0_layout(cond, fmt, q, a, t)
+                mine = build(temporal, lay)
+                ref = ET.task_sequence(temporal, q, as_blocks(lay)).full
+                checked += 1
+                if set(mine) != set(ref) or any(not torch.equal(mine[k], ref[k]) for k in ref):
+                    bad.append((i, fmt, cond))
+                if cond == "own":
+                    alt = build(temporal, t0_layout("other", fmt, q, a, t))
+                    ctl += any(not torch.equal(alt[k], ref[k]) for k in ref)
+    fired = ctl == 2 * n
+    return {"check": "G4' the builder equals task_sequence on T0's one-location sequences",
+            "status": "PASS" if not bad and fired else "FAIL",
+            "detail": f"{checked - len(bad)}/{checked} sequences equal in all five keys; control (other against "
+                      f"task_sequence's own) differs in {ctl}/{2 * n}", "control_fired": fired, "mismatches": bad[:10]}
+
+
+def gate_g6(items: dict, n: int, fmt: str) -> dict:
+    """G6: the scored tokens are the same S2L2A(q, t) body in every condition. Control: query i's against i+1's."""
+    def tok(x):
+        return x["labels"][x["labels"] != -100]
+    same = sum(all(torch.equal(tok(items[c][i]), tok(items["none"][i])) for c in T0_CONDS) for i in range(n))
+    sizes = {int(tok(items[c][i]).numel()) for c in T0_CONDS for i in range(n)}
+    ctl = sum(not torch.equal(tok(items["none"][i]), tok(items["none"][(i + 1) % n])) for i in range(n))
+    fired = n > 1 and ctl == n
+    return {"check": f"G6 one target in every condition ({fmt})",
+            "status": "PASS" if same == n and sizes == {196} and fired else "FAIL",
+            "detail": f"{same}/{n} queries score the same {sorted(sizes)} tokens in all {len(T0_CONDS)} conditions; "
+                      f"control (the next query's target) differs in {ctl}/{n}", "control_fired": fired}
+
+
+def gate_g5_t0(model, temporal, dr: dict, n: int, res: dict, batch: int, device: str) -> list:
+    """G5': none and own scored here equal score_target on task_sequence's sequences. Control: another location's
+    S2L2A as the target moves the CE."""
+    out = []
+    for fmt in FORMATS:
+        for cond in ("none", "own"):
+            ref_items, ctl_items = [], []
+            for i in range(n):
+                q, a, t = dr["q"][i], dr["a"][i], dr["t"][i]
+                lay = t0_layout(cond, fmt, q, a, t)
+                ref_items.append(ET.scored(ET.task_sequence(temporal, q, as_blocks(lay))))
+                alt = list(lay)
+                alt[-1] = (a, t, S2)
+                ctl_items.append(target_only(build(temporal, alt), alt))
+            ref = ET.score_target(model, ref_items, S2, batch, dtype=None, device=device)["ce"]
+            ctl = ET.score_target(model, ctl_items, S2, batch, dtype=None, device=device)["ce"]
+            d, dc = float(np.abs(res[f"{fmt}/{cond}"]["ce"] - ref).max()), float(np.abs(ctl - ref).mean())
+            out.append({"check": f"G5' the scorer equals score_target on task_sequence ({fmt}, {cond})",
+                        "status": "PASS" if d <= 1e-6 and dc > 0.1 else "FAIL",
+                        "detail": f"max |CE difference| {d:.3g} nats over {n} queries; control (another location's "
+                                  f"S2L2A as the target) moves it by {dc:.3f} on average", "control_fired": dc > 0.1})
+            print(out[-1]["status"], out[-1]["check"], "|", out[-1]["detail"], flush=True)
+    return out
+
+
+def t0_read(res: dict, groups: np.ndarray, smoke: bool) -> dict:
+    """The step plan's rule, on the dated format; everything else reported."""
+    doc = {"rule": "dated format: (R) own - other <= -0.05 nats, its interval below 0; (W) interval below 0, mean "
+                   "above -0.05; (N) the interval reaches 0", "smoke": smoke, "formats": {}}
+    for fmt in FORMATS:
+        c = {k: res[f"{fmt}/{k}"]["ce"] for k in T0_CONDS}
+        d = {"own-other": c["own"] - c["other"], "own-none": c["own"] - c["none"],
+             "other-none": c["other"] - c["none"], "ndvi-none": c["ndvi"] - c["none"],
+             "s1grd-none": c["s1grd"] - c["none"]}
+        iv = {k: interval(v) for k, v in d.items()}
+        p = iv["own-other"]
+        doc["formats"][fmt] = {
+            "mean_ce": {k: float(v.mean()) for k, v in c.items()},
+            "mean_top1": {k: float(res[f"{fmt}/{k}"]["top1"].mean()) for k in T0_CONDS},
+            "query_interval": iv, "group_interval_descriptive": {k: ET.group_ci(v, groups) for k, v in d.items()},
+            "outcome_by_the_rule": "R" if p["hi"] < 0 and p["mean"] <= T0_BAR else ("W" if p["hi"] < 0 else "N")}
+    doc["outcome"] = doc["formats"]["dated"]["outcome_by_the_rule"]
+    return doc
+
+
+def cmd_t0(a) -> int:
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    device, gpu = a.device, "cpu"
+    if device == "cuda":
+        if torch.cuda.device_count() != 1:
+            raise SystemExit("pin exactly one GPU (CUDA_DEVICE_ORDER=PCI_BUS_ID, CUDA_VISIBLE_DEVICES by name)")
+        gpu = torch.cuda.get_device_name(0)
+        if "TITAN V" in gpu or a.expect_gpu not in gpu:
+            raise SystemExit(f"CUDA sees {gpu!r}; this runs on the {a.expect_gpu} only (CLAUDE.md: fp32 stalls the TITAN V)")
+    temporal, _ = ET.dev_temporal(VAL, vocab="nc")
+    queries = np.asarray(temporal.location_ids, dtype=np.int64)
+    raw = S2_DRAW.read_bytes()
+    dr = json.loads(raw)
+    if len(queries) != 544 or dr != draw(queries):
+        raise SystemExit("S2's stored draw is not the draw of these 544 dev locations")
+    n = len(queries) if a.limit is None else int(a.limit)
+    (out / "draw.json").write_bytes(raw)
+    t0 = time.time()
+    gates = [gate_g4_t0(temporal, dr, min(N_G4, n))]
+    print(gates[-1]["status"], gates[-1]["check"], "|", gates[-1]["detail"], flush=True)
+    items = {fmt: {c: [target_only(build(temporal, lay), lay)
+                       for lay in (t0_layout(c, fmt, dr["q"][i], dr["a"][i], dr["t"][i]) for i in range(n))]
+                   for c in T0_CONDS} for fmt in FORMATS}
+    for fmt in FORMATS:
+        gates.append(gate_g6(items[fmt], n, fmt))
+        print(gates[-1]["status"], gates[-1]["check"], "|", gates[-1]["detail"], flush=True)
+    model, loaded = load_model(device)
+    ET.check_layout(model, temporal)
+    print(f"model ready ({time.time() - t0:.0f} s, {gpu}); {n} queries", flush=True)
+    res = {}
+    for fmt in FORMATS:
+        for c in T0_CONDS:
+            t1 = time.time()
+            r = ET.score_target(model, items[fmt][c], S2, a.batch, dtype=None, device=device)
+            res[f"{fmt}/{c}"] = {"ce": r["ce"], "top1": r["top1"]}
+            print(f"{fmt:8s} {c:6s} S2L2A CE {r['ce'].mean():.4f} top-1 {r['top1'].mean():.4f} "
+                  f"({time.time() - t1:.0f} s)", flush=True)
+    gates += gate_g5_t0(model, temporal, dr, n, res, a.batch, device)
+    np.savez(out / "t0_scores.npz", **{f"{k}/{m}": v[m] for k, v in res.items() for m in ("ce", "top1")})
+    ok = all(g["status"] == "PASS" for g in gates)
+    doc = {"model": CHECKPOINT, "config": CONFIG, "loaded": {k: str(v)[:300] for k, v in loaded.items()},
+           "gpu": gpu, "precision": "fp32", "root": str(VAL), "draw": str(S2_DRAW), "n_queries": n, "batch": a.batch,
+           "attn": str(getattr(model.config, "_attn_implementation", "?")),
+           "fork_commit": subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
+                                         capture_output=True, text=True).stdout.strip(),
+           "gates": gates, "gates_pass": ok, "seconds": round(time.time() - t0, 1)}
+    if ok:
+        doc["read"] = t0_read(res, dev_groups(dr["q"][:n]), smoke=a.limit is not None)
+        f = doc["read"]["formats"]
+        print("outcome (dated):", doc["read"]["outcome"], "| undated:", f["undated"]["outcome_by_the_rule"], flush=True)
+        for fmt in FORMATS:
+            print(fmt, {k: round(v["mean"], 4) for k, v in f[fmt]["query_interval"].items()}, flush=True)
+    (out / "t0.json").write_text(json.dumps(doc, indent=1) + "\n")
+    print(json.dumps({"gates_pass": ok, "seconds": doc["seconds"]}), flush=True)
+    return 0 if ok else 1
+
+
 # ============================================================================== the rule
 def interval(x: np.ndarray, seed: int = SEED, draws: int = DRAWS) -> dict:
     """Mean and 95% bootstrap interval over queries (the step plan's)."""
@@ -358,8 +517,14 @@ def main() -> int:
     e.add_argument("--batch", type=int, default=8)
     e.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
     e.add_argument("--expect-gpu", default="GTX TITAN X")
+    z = sub.add_parser("t0", help="flagship 1's T0: does the base read its own place's LULC as an input?")
+    z.add_argument("--out", default="/data/enric/reports/paper_c/icl/t0")
+    z.add_argument("--limit", type=int, default=None, help="the first N queries only (a smoke run)")
+    z.add_argument("--batch", type=int, default=16)
+    z.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
+    z.add_argument("--expect-gpu", default="GTX TITAN X")
     a = ap.parse_args()
-    return {"run": cmd_run, "read": cmd_read, "desc": cmd_desc}[a.cmd](a)
+    return {"run": cmd_run, "read": cmd_read, "desc": cmd_desc, "t0": cmd_t0}[a.cmd](a)
 
 
 if __name__ == "__main__":
