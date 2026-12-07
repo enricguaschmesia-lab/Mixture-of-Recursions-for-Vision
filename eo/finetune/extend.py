@@ -111,6 +111,41 @@ def reset_rows(model, rows, ref: int, n_draw: int, seed: int = 0, noise: float =
 
 
 @torch.no_grad()
+def select_rows(model, ids) -> Dict:
+    """In place: the tied table becomes its rows `ids`, in that order (2026-12-06, Paper C's compact map layout: a
+    compact table is a row selection of a full one, eo/data/map_vocab.MapLayout.full_ids). The tie is kept, one new
+    Parameter for both modules, as extend_vocab keeps it. Refuses ids out of range or repeated. Returns a record."""
+    import hashlib
+    assert_tied(model)
+    emb, _ = embedding_and_head(model)
+    old = emb.weight.data
+    v_old, d = old.shape
+    keep = [int(i) for i in ids]
+    if not keep or min(keep) < 0 or max(keep) >= v_old or len(set(keep)) != len(keep):
+        raise ValueError(f"a selection of {len(keep)} rows from a {v_old}-row table must be distinct ids in "
+                         f"[0, {v_old})")
+    w = old[torch.as_tensor(keep, dtype=torch.long, device=old.device)]
+    new_emb = nn.Embedding(len(keep), d, padding_idx=emb.padding_idx, device=old.device, dtype=old.dtype)
+    new_emb.weight.data.copy_(w)
+    model.model.embed_tokens = new_emb
+    new_head = nn.Linear(d, len(keep), bias=False, device=old.device, dtype=old.dtype)
+    new_head.weight = new_emb.weight               # THE tie, as in extend_vocab
+    model.lm_head = new_head
+    model.config.vocab_size = len(keep)
+    if hasattr(model, "vocab_size"):
+        model.vocab_size = len(keep)
+    assert_tied(model)
+    runs = []
+    for i in keep:
+        if runs and runs[-1][1] == i:
+            runs[-1][1] += 1
+        else:
+            runs.append([i, i + 1])
+    return {"vocab_before": int(v_old), "vocab_after": len(keep), "ranges": runs,
+            "ids_sha256": hashlib.sha256(",".join(map(str, keep)).encode()).hexdigest()}
+
+
+@torch.no_grad()
 def logits_on(model, batch: Dict[str, torch.Tensor], device) -> torch.Tensor:
     """fp32 logits for a TerraMesh batch (no autocast)."""
     out = model(input_ids=batch["input_ids"].to(device),

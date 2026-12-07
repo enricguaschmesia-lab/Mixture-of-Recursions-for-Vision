@@ -29,6 +29,19 @@ DERIVED FROM THE BASE. `for_base(vocab_size)` builds the layout over any tempora
 ⚠ A ONE-WAY DOOR once anything trains on map ids (R0's first fine-tune or R1's mid-training). Rows are
 appended, never inserted: every base id maps to itself (gate Z4, and the extension's identity check).
 
+THE COMPACT LAYOUT (`map_c`, 2026-12-06; Paper C Thread 1, Enric's decision 10 of 2026-12-03). One arm,
+COMPACT_ARM = b4375_224 (the universal map tokenizer), over the nc temporal base only:
+    [0, 81,296)            the base, untouched
+    81,296 + c             b4375_224's code c, c in 0..4,374: THE SAME IDS as in the full layout
+    85,671                 EO_MAP
+    85,672 + t             BO_MAP_<task>, TASKS order       TOTAL_VOCAB_SIZE_C = 85,680
+Every compact id means what one full-layout id means (`full_ids`), so a compact table is a row selection of a full
+one: extend_checkpoint.py --layout map_c draws A2's 80,369 rows and keeps these (gate T2, verify_thread1.py), and a
+model trained at 161,665 compacts by the same selection. The SIZE tells the two apart: `for_total(85,680)` is map_c
+and `for_total(161,665)` the full layout; the module-level names below stay the full layout's, map_c's are LAYOUT_C
+and TOTAL_VOCAB_SIZE_C (registry surface: eo/data/map_vocab_c.py). map_c's `slot` refuses every other arm and alias,
+and its `record()` names it. A second one-way door, guarded by T1, T2 and T10.
+
 Runs in `.venv` and `a2seg`: stdlib, the contract-free vocab modules. Import does no file I/O.
 """
 from __future__ import annotations
@@ -94,6 +107,11 @@ MAP_MODALITY_ID = 10
 MAP = "MAP"
 N_CODES = sum(c for c, _, _ in ARMS.values())        # 80,360
 N_NEW = N_CODES + 1 + len(TASKS)                     # 80,369
+#: The two layouts (THE COMPACT LAYOUT in the module docstring): FULL is the one above (161,665 ids on A2's base);
+#: COMPACT ("map_c", Paper C Thread 1's decision 10) holds COMPACT_ARM alone, 85,680 ids over the nc temporal base.
+FULL, COMPACT = "map", "map_c"
+COMPACT_ARM = "b4375_224"
+N_NEW_C = ALIASES[COMPACT_ARM][1] + 1 + len(TASKS)   # 4,384
 
 
 @dataclass(frozen=True)
@@ -105,6 +123,7 @@ class MapLayout:
     eo_map: int = 0
     bo_map: Dict[str, int] = field(default_factory=dict, compare=False)
     total: int = 0
+    name: str = FULL                                              # FULL (161,665 on A2's base) or COMPACT (85,680)
 
     @property
     def pad_id(self) -> int:
@@ -115,7 +134,12 @@ class MapLayout:
         return self.total - self.base_vocab
 
     def slot(self, arm: str) -> Tuple[int, int]:
-        """(first id, codes) of an arm's slot; an alias takes the first `codes` ids of its parent slot."""
+        """(first id, codes) of an arm's slot; an alias takes the first `codes` ids of its parent slot. The compact
+        layout holds COMPACT_ARM alone and refuses every other arm and alias."""
+        if self.name == COMPACT:
+            if arm not in self.slots:
+                raise KeyError(f"layout {COMPACT} ({self.total} ids) holds arm {COMPACT_ARM} only, not {arm!r}")
+            return self.slots[arm]
         if arm in ALIASES:
             parent, codes = ALIASES[arm][0], ALIASES[arm][1]
             off, size = self.slot(parent)
@@ -156,11 +180,37 @@ class MapLayout:
         return out
 
     def record(self) -> Dict:
-        """What extension.json keeps under `map_vocab`, so a base names the layout it was written for."""
-        return {"base_vocab": self.base_vocab, "base_layout": getattr(self.base, "NAME", "v1"),
-                "slots": {a: list(v) for a, v in self.slots.items()}, "eo_map": self.eo_map,
-                "bo_map": dict(self.bo_map), "total": self.total, "pad_id": self.pad_id,
-                "modality_id": MAP_MODALITY_ID, "arms": {a: list(v) for a, v in ARMS.items()}}
+        """What extension.json keeps under `map_vocab`, so a base names the layout it was written for. The full
+        layout's record is exactly what it was before the compact one existed (A2's extension.json files hold it,
+        and verify_init compares them); the compact one's names itself and the full layout's rows it selects."""
+        rec = {"base_vocab": self.base_vocab, "base_layout": getattr(self.base, "NAME", "v1"),
+               "slots": {a: list(v) for a, v in self.slots.items()}, "eo_map": self.eo_map,
+               "bo_map": dict(self.bo_map), "total": self.total, "pad_id": self.pad_id,
+               "modality_id": MAP_MODALITY_ID, "arms": {a: list(v) for a, v in ARMS.items()}}
+        if self.name == COMPACT:
+            rec = {"name": COMPACT, **rec, "arms": {COMPACT_ARM: list(spec(COMPACT_ARM))},
+                   "selects": {"from_total": self.full().total, "ranges": _ranges(self.full_ids())}}
+        return rec
+
+    def full(self) -> "MapLayout":
+        """The full layout over this layout's base."""
+        return build(self.base_vocab, self.base)
+
+    def full_ids(self) -> List[int]:
+        """For each id of this layout, in order, the id with the same meaning in the full layout over the same base:
+        the identity for the full layout; for the compact one, the base's ids, COMPACT_ARM's codes (the same ids),
+        EO_MAP and each BO_MAP_<task>. So a compact table is this row selection of a full one."""
+        full = self.full()
+        if self.name == FULL:
+            return list(range(self.total))
+        off, n = self.slots[COMPACT_ARM]
+        if full.slot(COMPACT_ARM) != (off, n):
+            raise ValueError(f"{COMPACT_ARM}'s codes sit at {(off, n)} here and {full.slot(COMPACT_ARM)} in the full layout")
+        out = list(range(self.base_vocab)) + list(range(off, off + n)) + [full.eo_map]
+        out += [full.bo_map[t] for t in sorted(self.bo_map, key=self.bo_map.get)]
+        if len(out) != self.total:
+            raise ValueError(f"the selection has {len(out)} rows for a {self.total}-id layout")
+        return out
 
 
 def build(base_vocab: int, base: ModuleType) -> MapLayout:
@@ -174,14 +224,46 @@ def build(base_vocab: int, base: ModuleType) -> MapLayout:
                      total=eo_map + 1 + len(TASKS))
 
 
-def for_base(vocab_size: int) -> MapLayout:
-    """The map layout over a temporal base of this size (81,296 nc or 87,664 v1). Refuses any other size."""
-    return build(int(vocab_size), _tvnc.for_vocab_size(int(vocab_size)))
+def build_c(base_vocab: int, base: ModuleType) -> MapLayout:
+    """The compact layout (map_c): COMPACT_ARM's codes at the ids the full layout gives them (the first ids after the
+    base), then EO_MAP and BO_MAP_<task> in TASKS order. Over the nc temporal base only."""
+    if getattr(base, "NAME", None) != "nc" or int(base_vocab) != int(base.TOTAL_VOCAB_SIZE):
+        raise ValueError(f"layout {COMPACT} exists over the nc temporal base ({_tvnc.TOTAL_VOCAB_SIZE} ids) only, not "
+                         f"over a {base_vocab}-id {getattr(base, 'NAME', 'v1')} base")
+    off, codes = build(base_vocab, base).slot(COMPACT_ARM)
+    eo_map = off + codes
+    bo_map = {t: eo_map + 1 + i for i, t in enumerate(TASKS)}
+    return MapLayout(base_vocab=int(base_vocab), base=base, slots={COMPACT_ARM: (off, codes)}, eo_map=eo_map,
+                     bo_map=bo_map, total=eo_map + 1 + len(TASKS), name=COMPACT)
+
+
+def for_base(vocab_size: int, layout: str = FULL) -> MapLayout:
+    """The map layout over a temporal base of this size (81,296 nc or 87,664 v1). Refuses any other size. `layout`
+    COMPACT is map_c, over the nc base only."""
+    if layout not in (FULL, COMPACT):
+        raise ValueError(f"map layout {layout!r}: {FULL} or {COMPACT}")
+    make = build if layout == FULL else build_c
+    return make(int(vocab_size), _tvnc.for_vocab_size(int(vocab_size)))
 
 
 def for_total(total: int) -> MapLayout:
-    """The map layout whose TOTAL is this (a fine-tuned checkpoint's vocab size)."""
+    """The map layout whose TOTAL is this (a fine-tuned checkpoint's vocab size). The size tells the two apart: 85,680
+    is the compact layout, and any other total the full layout over the base it leaves (161,665 over nc, 168,033 over
+    v1; a size that leaves no known base is refused)."""
+    if int(total) == _tvnc.TOTAL_VOCAB_SIZE + N_NEW_C:
+        return for_base(_tvnc.TOTAL_VOCAB_SIZE, COMPACT)
     return for_base(int(total) - N_NEW)
+
+
+def _ranges(ids: Sequence[int]) -> List[List[int]]:
+    """Consecutive runs of ids as [first, stop) pairs."""
+    out: List[List[int]] = []
+    for i in ids:
+        if out and out[-1][1] == int(i):
+            out[-1][1] += 1
+        else:
+            out.append([int(i), int(i) + 1])
+    return out
 
 
 def layout_problems(lay: MapLayout) -> List[str]:
@@ -200,7 +282,14 @@ def layout_problems(lay: MapLayout) -> List[str]:
         out.append("map ids are not the contiguous block right after the base's last id")
     if lay.pad_id >= lay.base_vocab:
         out.append(f"PAD {lay.pad_id} is not a base id")
-    if [s for _, s in lay.slots.values()] != [c for c, _, _ in ARMS.values()]:
+    if lay.name not in (FULL, COMPACT):
+        out.append(f"layout name {lay.name!r} is neither {FULL} nor {COMPACT}")
+    elif lay.name == COMPACT:
+        if list(lay.slots) != [COMPACT_ARM] or lay.slots[COMPACT_ARM][1] != spec(COMPACT_ARM)[0]:
+            out.append(f"the compact layout's one slot is not {COMPACT_ARM}'s {spec(COMPACT_ARM)[0]} codes")
+        elif lay.slots[COMPACT_ARM] != lay.full().slot(COMPACT_ARM):
+            out.append(f"{COMPACT_ARM}'s codes are not at the ids the full layout gives them")
+    elif [s for _, s in lay.slots.values()] != [c for c, _, _ in ARMS.values()]:
         out.append("a slot's size is not its arm's codebook")
     return out
 
@@ -231,6 +320,16 @@ assert for_base(87_664).total == 87_664 + N_NEW, "the v1 temporal base (T360-T) 
 assert not set(ALIASES) & set(ARMS), "a follow-up alias shadows a Step 4.0 arm"
 assert all(LAYOUT.slot(_a) == (LAYOUT.slots[ALIASES[_a][0]][0], ALIASES[_a][1]) for _a in ALIASES), "an alias does not fit its slot"
 del _arm, _o, _s
+
+# --- Paper C's compact layout (map_c) over the same base. Its registry surface is eo/data/map_vocab_c.py, which
+# lm_dataset/modality_registry resolves for dataset `geobench_seg` when the model has TOTAL_VOCAB_SIZE_C ids.
+LAYOUT_C = for_base(_tvnc.TOTAL_VOCAB_SIZE, COMPACT)
+TOTAL_VOCAB_SIZE_C = LAYOUT_C.total                   # 85,680
+assert N_NEW_C == 4_384 and TOTAL_VOCAB_SIZE_C == 85_680, "4,375 codes + EO_MAP + 8 task tokens"
+assert not layout_problems(LAYOUT_C), layout_problems(LAYOUT_C)
+assert LAYOUT_C.slot(COMPACT_ARM) == LAYOUT.slot(COMPACT_ARM), "map_c moved b4375_224's codes"
+assert for_total(TOTAL_VOCAB_SIZE_C) == LAYOUT_C and for_total(TOTAL_VOCAB_SIZE) == LAYOUT, "for_total tells them apart"
+assert LAYOUT_C.full_ids()[LAYOUT_C.eo_map:] == [LAYOUT.eo_map] + [LAYOUT.bo_map[t] for t in TASKS], "map_c's EO/BO_MAP"
 
 
 def get_modality(name: str) -> ModalityInfo:

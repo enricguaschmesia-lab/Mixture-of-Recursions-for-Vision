@@ -82,8 +82,14 @@ _EO_POS = V.N_CLASSES                        # EO_BEN's column in the 20-way res
 
 
 def layout_of(model):
-    """BEN's id layout for this model, from its vocabulary size: ben_vocab or ben_vocab_nc."""
-    return _VNC.for_vocab_size(int(model.config.vocab_size))
+    """BEN's id layout for this model, from its vocabulary size: ben_vocab or ben_vocab_nc. A model on the compact map
+    layout (85,680: Paper C Thread 1's M arms, eo/data/map_vocab_c.py) keeps the nc temporal base's 81,296 ids
+    unchanged, BEN's among them, so its BEN ids are ben_vocab_nc's."""
+    from eo.data import map_vocab as MV
+    v = int(model.config.vocab_size)
+    if v == MV.TOTAL_VOCAB_SIZE_C:
+        return _VNC
+    return _VNC.for_vocab_size(v)
 
 
 def _check_prompts(prompts: torch.Tensor, bv) -> None:

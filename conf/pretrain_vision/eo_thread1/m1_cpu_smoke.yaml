@@ -1,0 +1,45 @@
+# @package _global_
+#
+# Paper C Thread 1, gate T12 (eo/scripts/verify_thread1.py): M1's wiring through pretrain.py on a CPU, 2 updates.
+# M1 (eo_thread1/m1) at small micro-batches: one of M1's own (up to 16,728 tokens) takes minutes on a workstation CPU
+# and does not fit a 12 GB card at fp32. What changes, for this smoke only:
+#   * thread1.tokens_cap 1,700: a task micro-batch holds 1 (PASTIS-7, KuroSiwo), 4 (CloudSen12, BEN with two inputs)
+#     or 8 (BEN with one) examples, and the exposures are cut to about a tenth so the tasks fit M1's 2,222 updates;
+#   * the replay: one location (four dates) or one scene a micro-batch; thread1.replay.record null, since that is not
+#     N6's data any more;
+#   * fp32, no loader workers, no evals, no W&B; it stops after 2 updates under M1's LR schedule (num_train_steps 2,222)
+#     and saves after each.
+# Unchanged: the base and its init (pretrain_init continue, BEN's rows reset), the task configs, the schedule's rules,
+# the loss per micro-batch and the per-stream losses.
+
+defaults:
+  - m1
+  - _self_
+
+thread1:
+  tokens_cap: 1700
+  replay:
+    record: null
+  tasks:
+    ben:
+      exposure: 24000
+    pastis:
+      exposure: 2842
+    cloudsen12:
+      exposure: 20000
+    kurosiwo:
+      exposure: 10000
+
+temporal:
+  stages:
+    - {dates: 4, locations: 1, epochs: null}
+  scenes_per_microbatch: 1
+
+precision: fp32
+dataloader_num_workers: 0
+stop_steps: 2
+save_steps: 1
+eval_on_start: false
+eval_steps: 2222
+logging_steps: 1
+wandb: false

@@ -50,6 +50,11 @@ MULTIMODAL_DATASETS = {
     "terramesh_map": {
         "root_dir": TERRAMESH_TOK_ROOT,
     },
+    # Paper C Thread 1's M arms: N6's temporal stream as replay, and four tasks' specialist examples, one stream per
+    # micro-batch (eo/data/thread1_mix.py). Its roots are the temporal stage's and the specialists' own.
+    "thread1_mix": {
+        "root_dir": None,
+    },
 }
 
 
@@ -209,6 +214,9 @@ def load_eval_dataset_from_config(cfg):
     if dataset_name == ["terramesh_map"]:
         from eo.data.map_mix_dataset import build_eval as build_map_eval
         return build_map_eval(cfg)
+    if dataset_name == ["thread1_mix"]:
+        from eo.data.thread1_mix import build_eval as build_thread1_eval
+        return build_thread1_eval(cfg)
     if len(dataset_name) != 1 or dataset_name[0] != "terramesh_multimodal":
         return None
     mm_cfg = cfg.get("multimodal", {})
@@ -248,6 +256,9 @@ def load_dataset_from_config(cfg):
         if ds_name == "terramesh_map":
             from eo.data.map_mix_dataset import build_train as build_map_train
             return build_map_train(cfg)
+        if ds_name == "thread1_mix":
+            from eo.data.thread1_mix import build_train as build_thread1_train
+            return build_thread1_train(cfg)
 
         active_modalities = list(mm_cfg.get("active_modalities", ["tok_rgb@256"]))
         modality_order = mm_cfg.get("modality_order", "fixed")

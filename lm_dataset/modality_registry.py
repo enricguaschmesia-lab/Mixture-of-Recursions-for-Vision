@@ -56,6 +56,9 @@ _REGISTRY_BY_DATASET: Dict[str, str] = {
     # A2's R1 (2026-11-22): TerraMesh train scenes with each ssl4eos12 row's LULC as a map block, in the same map
     # layout over A2's base (eo/data/map_mix_dataset.py).
     "terramesh_map": "eo_map",
+    # Paper C Thread 1's M arms (eo/data/thread1_mix.py): replay, BEN and the maps in one table, the compact map layout
+    # (85,680, eo/data/map_vocab_c.py), whose base keeps the temporal and BEN ids unchanged.
+    "thread1_mix": "eo_map",
 }
 
 CLEVR_REGISTRY = "lm_dataset.multimodal_vocab_shared_caption_scene_desc"
@@ -136,6 +139,14 @@ def get_registry(cfg) -> ModuleType:
         return importlib.import_module("eo.data.temporal_vocab_nc")
     if kind == "eo_ben" and vocab_layout(cfg) == "nc":
         return importlib.import_module("eo.data.ben_vocab_nc")
+    if kind == "eo_map":
+        # Two map layouts over one base, told apart by the model's SIZE (eo/data/map_vocab.py, THE COMPACT LAYOUT):
+        # 85,680 ids is Paper C's compact layout, map_c; any other size keeps A2's full layout, as before.
+        mc = cfg.get("model_config") if hasattr(cfg, "get") else None
+        size = mc.get("vocab_size") if mc is not None and hasattr(mc, "get") else None
+        compact = importlib.import_module("eo.data.map_vocab").TOTAL_VOCAB_SIZE_C
+        if size is not None and str(size) != "???" and int(size) == compact:
+            return importlib.import_module("eo.data.map_vocab_c")
     return importlib.import_module(_MODULE_BY_KIND[kind])
 
 
@@ -150,6 +161,20 @@ def get_id_to_modality(cfg) -> Dict[int, str]:
     return dict(get_registry(cfg).ID_TO_MODALITY)
 
 
+def accepted_vocab_sizes(cfg) -> tuple:
+    """The model sizes a run's registry accepts: its TOTAL_VOCAB_SIZE, and for BEN on nc (ben_vocab_nc) also Paper C's
+    compact map table (85,680, eo/data/map_vocab.py map_c). That table's first 81,296 rows are the nc temporal table
+    BEN's ids live in, unchanged, and BEN never reads the map rows after them: Thread 1's M arms train BEN there, and
+    BEN's reads and fine-tunes of them (M1+L) run at that size. No other registry gains a size."""
+    import importlib
+
+    R = get_registry(cfg)
+    sizes = (int(R.TOTAL_VOCAB_SIZE),)
+    if registry_kind(cfg) == "eo_ben" and getattr(R, "NAME", None) == "nc":
+        sizes += (int(importlib.import_module("eo.data.map_vocab").TOTAL_VOCAB_SIZE_C),)
+    return sizes
+
+
 def assert_vocab_size(cfg) -> Optional[int]:
     """Fail at startup if `model_config.vocab_size` disagrees with the registry.
 
@@ -162,7 +187,8 @@ def assert_vocab_size(cfg) -> Optional[int]:
         converges, and silently carries dead parameters; the loss baseline
         ln(V) no longer matches the vocabulary actually in use.
 
-    Returns the expected size, or None when the check does not apply (not a
+    Returns the expected size (or the configured one when the registry accepts
+    it beside its own: accepted_vocab_sizes), or None when the check does not apply (not a
     multimodal run, or no explicit model_config.vocab_size -- e.g. the
     use_pretrained_weights path, which takes vocab_size from the checkpoint).
     """
@@ -174,6 +200,8 @@ def assert_vocab_size(cfg) -> Optional[int]:
 
     expected = int(get_registry(cfg).TOTAL_VOCAB_SIZE)
     configured = int(model_config["vocab_size"])
+    if configured != expected and configured in accepted_vocab_sizes(cfg):
+        return configured                          # BEN in the compact map table (accepted_vocab_sizes)
     if configured != expected:
         raise ValueError(
             f"model_config.vocab_size={configured} disagrees with the "

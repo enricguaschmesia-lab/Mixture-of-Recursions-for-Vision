@@ -110,11 +110,12 @@ def layout_for_model(model):
     stage's 81,296 (its date rows appended after nc's, eo/data/temporal_vocab_nc.py,
     2026-11-17), else v1. A v1 model may be wider (the temporal stage appends rows after
     v1's), so any other width keeps v1, as before 2026-11-15. A2's map layout over the nc temporal base (161,665,
-    eo/data/map_vocab.py; R1's model, 2026-11-22) reads nc too: its first 81,188 rows are nc's."""
+    eo/data/map_vocab.py; R1's model, 2026-11-22) reads nc too: its first 81,188 rows are nc's. So does Paper C's
+    compact map layout (85,680, map_vocab.TOTAL_VOCAB_SIZE_C, 2026-12-06), over the same base."""
     from eo.data import eo_vocab, eo_vocab_nc, map_vocab, temporal_vocab_nc
     n = int(model.config.vocab_size)
     return eo_vocab_nc if n in (eo_vocab_nc.TOTAL_VOCAB_SIZE, temporal_vocab_nc.TOTAL_VOCAB_SIZE,
-                                map_vocab.TOTAL_VOCAB_SIZE) else eo_vocab
+                                map_vocab.TOTAL_VOCAB_SIZE, map_vocab.TOTAL_VOCAB_SIZE_C) else eo_vocab
 
 
 def check_layout(model, ds) -> None:

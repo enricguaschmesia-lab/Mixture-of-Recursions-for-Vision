@@ -327,12 +327,16 @@ def load_rgb_rows(path: Path, expect_sha256: Optional[str] = None) -> Dict[str, 
 # So read_block() converts the block and refuses "???" by name; never read it with `.get`.
 
 BLOCK_KEYS = ("conversion", "variant", "freeze_body", "from_stage1")
-OPTIONAL_KEYS = ("lora",)
+OPTIONAL_KEYS = ("lora", "reset")
 LORA_KEYS = ("r", "alpha")
+#: `pretrain_init.reset` (Paper C Thread 1, 2026-12-06): rows of a `continue` base reset after the load, as a BEN
+#: fine-tune resets them (eo/finetune/extend.reset_rows with ben_vocab_nc.RESET). Absent or null: nothing is reset.
+RESETS = ("ben",)
 RECORD = "pretrain_init.json"          # written by pretrain.py into the run directory
 #: The fields that must agree between a run's record and its config on --resume, and
-#: between stage 1's record and stage 2's config at the handoff.
-RECORD_IDENTITY = ("conversion_weights_sha256", "variant", "freeze_body", "from_stage1", "lora")
+#: between stage 1's record and stage 2's config at the handoff. A record written before `reset`
+#: existed reads it as None, which is what a config without it gives.
+RECORD_IDENTITY = ("conversion_weights_sha256", "variant", "freeze_body", "from_stage1", "lora", "reset")
 _OC_ENV = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*)(?:,([^}]*))?\}")
 
 
@@ -383,6 +387,13 @@ def read_block(block, env: Optional[Mapping[str, str]] = None) -> Dict:
         raise ValueError(f"pretrain_init: variant {CONTINUE} continues the whole model from an extended "
                          f"base: freeze_body false, from_stage1 null, no lora (got freeze_body "
                          f"{out['freeze_body']}, from_stage1 {out['from_stage1']!r}, lora {out['lora']})")
+    out["reset"] = block.get("reset", None)
+    if out["reset"] == "???":
+        raise ValueError("pretrain_init.reset is ??? : give one of RESETS, or null")
+    if out["reset"] is not None and out["reset"] not in RESETS:
+        raise ValueError(f"pretrain_init.reset must be null or one of {list(RESETS)}, got {out['reset']!r}")
+    if out["reset"] is not None and out["variant"] != CONTINUE:
+        raise ValueError(f"pretrain_init.reset resets rows of an extended base: variant {CONTINUE} only")
     out["conversion"] = Path(str(out["conversion"]))
     out["from_stage1"] = None if out["from_stage1"] is None else Path(str(out["from_stage1"]))
     return out
@@ -423,7 +434,8 @@ def verify_init(plan: Dict, vocab_size: int, check_hash: bool = True) -> Dict:
     from eo.finetune.init import verify_extension
     # A2's R1 (2026-11-22): a MAP-extended base (extend_checkpoint.py --layout map) under a model at the map layout's
     # total (161,665 on A2's base). Its extension.json must record the map layout exactly as eo/data/map_vocab.py builds
-    # it over that base now, so a base written for another slot layout, or over another base, is refused.
+    # it over that base now, so a base written for another slot layout, or over another base, is refused. The size names
+    # the layout (2026-12-06): 85,680 is Paper C's compact map_c, whose base must record map_c (--layout map_c).
     from eo.data import map_vocab as MV
     try:
         lay = MV.for_total(vocab_size)
@@ -431,10 +443,10 @@ def verify_init(plan: Dict, vocab_size: int, check_hash: bool = True) -> Dict:
         lay = None
     if lay is not None:
         doc = verify_extension(plan["conversion"], vocab_size, check_hash=check_hash)
-        if doc.get("layout") != "map" or doc.get("map_vocab") != lay.record():
+        if doc.get("layout") != lay.name or doc.get("map_vocab") != lay.record():
             raise RuntimeError(f"{plan['conversion'] / 'extension.json'}: layout {doc.get('layout')!r} does not record "
-                               f"the map rows of eo/data/map_vocab.py over a {lay.base_vocab}-id base as they are now; "
-                               f"rebuild the base with extend_checkpoint.py --layout map")
+                               f"the map rows of eo/data/map_vocab.py's {lay.name} layout over a {lay.base_vocab}-id "
+                               f"base as they are now; rebuild the base with extend_checkpoint.py --layout {lay.name}")
         return doc
     try:
         TV = TVL.for_vocab_size(vocab_size)
@@ -462,7 +474,7 @@ def record_identity(plan: Dict, doc: Dict) -> Dict:
     return {"conversion_weights_sha256": doc["weights_sha256"], "variant": plan["variant"],
             "freeze_body": plan["freeze_body"],
             "from_stage1": None if plan["from_stage1"] is None else str(plan["from_stage1"]),
-            "lora": plan["lora"]}
+            "lora": plan["lora"], "reset": plan.get("reset")}
 
 
 def check_arm(cfg) -> None:
@@ -611,6 +623,13 @@ def pretrain_init(model, cfg) -> Dict:
     if off:
         raise RuntimeError(f"after loading {src}: {len(off)} tensors differ from the file "
                            f"(model dtype {sd[off[0]].dtype}, file {state[off[0]].dtype}), e.g. {off[0]}")
+    reset = None
+    if plan.get("reset") == "ben":
+        # BEN's 21 rows, which the nc temporal base reserves and never trains, reset as a BEN fine-tune resets them
+        # (eo/finetune/init.init_from), here before the optimizer exists. Recorded with the rows' hash.
+        from eo.data import ben_vocab_nc
+        from eo.finetune.extend import reset_rows
+        reset = reset_rows(model, **dict(ben_vocab_nc.RESET))
     lora = None
     if plan["freeze_body"]:
         trainable = freeze_body(model)
@@ -622,7 +641,7 @@ def pretrain_init(model, cfg) -> Dict:
             p.requires_grad_(True)
         trainable = int(sum(p.numel() for p in model.parameters()))
     return {"conversion": str(plan["conversion"]), **record_identity(plan, doc), "lora_report": lora,
-            "loaded_from": str(src), "load": load, "handoff": handoff,
+            "reset_report": reset, "loaded_from": str(src), "load": load, "handoff": handoff,
             "source": source_record(plan["variant"], doc),
             "trainable_params": trainable,
             "total_params": int(sum(p.numel() for p in model.parameters()))}

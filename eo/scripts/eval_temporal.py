@@ -56,6 +56,11 @@ step 0: candidates, tasks, kits and the readings). `--model source` scores the c
 extended from (81,188 ids, from its extension.json, hash checked) on layouts without date blocks. `report`
 pairs every task, kit task and bar with its baseline, with itself at step 0 and without its date blocks.
 
+PAPER C'S M ARMS (Thread 1, 2026-12-06): 85,680 ids, the nc stage's 81,296 then the compact map table's rows
+(eo/data/map_vocab_c.py). `run --temporal-config eo_thread1/<arm>` builds and reads them on the nc layouts;
+`report --base-temporal-config eo_terramesh/arm_b10cltrxnct_vanilla` pairs them with the nc base's reading, which
+is otherwise refused for its other config. Gate: verify_thread1.py T10t.
+
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$(.venv/bin/python -m eo.train.gpu titanx) \\
       .venv/bin/python -X faulthandler -u eo/scripts/eval_temporal.py run --tag t360t_base --readings repro
     .venv/bin/python eo/scripts/eval_temporal.py report --tag t360t_base
@@ -703,7 +708,7 @@ def cmd_run(a) -> int:
             sys.exit(f"T360 has no date rows: {dated[:3]}")
         model, cfg = G.build_model(T360_ARM, T360_CKPT, device=device)
         loaded = {"checkpoint": T360_CKPT, "arm_config": T360_ARM}
-        want_vocab = 87_556
+        want_vocab = (87_556,)
     elif a.model == "source":
         # The nc base's own source checkpoint (B10cL-tr-x10-NC at 81,188 ids), as extension.json names it: the
         # base without time, for layouts without date blocks only. Loaded strictly, its hash checked.
@@ -725,12 +730,15 @@ def cmd_run(a) -> int:
         loaded = {"checkpoint": src, "arm_config": arm, "weights_sha256": got, "load": strict_load(model, Path(src))}
         assert_tied(model)
         model.to(device).eval()
-        want_vocab = 81_188
+        want_vocab = (81_188,)
     else:
+        from eo.data import map_vocab as MV
         model, cfg, loaded = build_temporal(a.temporal_config, a.checkpoint, device=device)
-        want_vocab = 87_664 if vocab == "v1" else 81_296
-    if int(model.config.vocab_size) != want_vocab or next(model.parameters()).dtype != torch.float32:
-        sys.exit(f"{a.model} at {want_vocab:,} ids with fp32 parameters expected")
+        # On nc: the stage's 81,296 ids, or a map layout over that stage (A2's 161,665; Paper C's compact 85,680),
+        # whose first 81,296 rows are the stage's, date rows included (teacher_forced.layout_for_model).
+        want_vocab = (87_664,) if vocab == "v1" else (81_296, MV.TOTAL_VOCAB_SIZE, MV.TOTAL_VOCAB_SIZE_C)
+    if int(model.config.vocab_size) not in want_vocab or next(model.parameters()).dtype != torch.float32:
+        sys.exit(f"{a.model} at {' or '.join(f'{v:,}' for v in want_vocab)} ids with fp32 parameters expected")
     temporal, index = ET.dev_temporal(VAL, vocab=vocab)
     ET.check_layout(model, temporal)
     locs, groups, names = ET.step0_locations(index)
@@ -953,17 +961,24 @@ def cmd_report_nc(a, doc: Dict) -> int:
     is_base = out.resolve() == base_dir.resolve()
     base_units = units if is_base else (load_units(base_dir) if (base_dir / "units").is_dir() else {})
     run = json.loads((out / "run.json").read_text())
+    brun = None
     if base_units and not is_base:
         brun = json.loads((base_dir / "run.json").read_text())
+        # Paper C's M arms (85,680 ids, eo_thread1/<arm>) pair with the nc base's reading only when
+        # --base-temporal-config names the config that reading was scored under (2026-12-06).
+        want = dict(run, temporal_config=getattr(a, "base_temporal_config", None) or run.get("temporal_config"))
         for key in ("precision", "layouts", "temporal_config", "n_locations"):
-            if brun.get(key) != run.get(key):
-                sys.exit(f"the base's reading has {key}={brun.get(key)!r}, this one {run.get(key)!r}: not paired")
+            if brun.get(key) != want.get(key):
+                sys.exit(f"the base's reading has {key}={brun.get(key)!r}, this one wants {want.get(key)!r}: not "
+                         f"paired" + (" (--base-temporal-config names the base's)" if key == "temporal_config" else ""))
     index = load_temporal_index(VAL)
     locs_all, groups_all, _ = ET.step0_locations(index)
     L = doc["layouts"]
     rep: Dict = {"tag": a.tag, "checkpoint": a.checkpoint, "run": run,
                  "layouts": doc["tag"], "layouts_sha256": doc["sha256"], "n_units": len(units),
                  "base_reading": str(base_dir), "base_units": len(base_units)}
+    if brun is not None and brun.get("temporal_config") != run.get("temporal_config"):
+        rep["base_temporal_config"] = brun.get("temporal_config")
     for which, us in (("this reading's", units), ("the base's", base_units)):
         stale = [k for k, u in us.items() if u["spec"]["layout"] not in L
                  or u["spec"]["entry_sha256"] != ET.canonical_sha(L[u["spec"]["layout"]])]
@@ -1328,6 +1343,10 @@ def main() -> int:
     sub.choices["report"].add_argument("--base-root", type=Path, default=None,
                                        help="nc: where the extended base's reading (the file's baselines.read_on) "
                                             "lies; default --out-root")
+    sub.choices["report"].add_argument("--base-temporal-config", default=None,
+                                       help="nc: the config the base's reading was scored under, named when this "
+                                            "reading's differs (Paper C's M arms, eo_thread1/<arm> at 85,680 ids); "
+                                            "default this reading's own")
     rp = sub.choices["run"]
     rp.add_argument("--readings", required=True)
     rp.add_argument("--only", default="", help="comma-separated substrings of unit keys (development)")

@@ -1,0 +1,55 @@
+# @package _global_
+#
+# Paper C Thread 1, arm M1 (docs/plans/paper_c_thread1.md, "The mixture"): one model trained on N6's temporal stream as
+# replay and on four tasks at once, BEN v2, PASTIS-7, CloudSen12 and KuroSiwo, each task's examples its specialist's
+# (eo/data/thread1_mix.py). It starts from N6's stable save, checkpoint-20720, extended to the compact map layout
+# (85,680 ids, extend_checkpoint.py --layout map_c), with BEN's 21 rows reset as BEN's fine-tunes reset them, and trains
+# every parameter. N6's arm is inherited, so the replay is N6's own data, checked against N6's record.
+#
+# 2,222 updates of 16 micro-batches, each at most 16,728 tokens and from one stream; one weight per micro-batch
+# (training.loss_per_microbatch). A fresh AdamW warms up over 111 updates to 3e-4, holds to update 1,800 (the stable
+# save) and decays linearly over the last 422. Saves and evals every 200 updates.
+#
+# Each task sees its specialist's examples once (exposure), in micro-batches of its own; with task_slots null their
+# 18,402 micro-batches are spread over the run, 8 or 9 an update, and replay takes the rest, half single-date and half
+# four-date. On another site, pass the specialists' roots in thread1.tasks.<task>.overrides.
+# Gate: eo/scripts/verify_thread1.py (T3-T9, T11, T12).
+defaults:
+  - /eo_terramesh/arm_b10cltrxnct_vanilla
+  - _self_
+
+dataset: thread1_mix
+model_config:
+  vocab_size: 85680             # map_c (eo/data/map_vocab_c.py)
+thread1:
+  updates: 2222
+  tokens_cap: 16728             # 6 x 2,788, N6's largest four-date micro-batch
+  task_slots: null
+  train_tasks: true
+  as_replay: []
+  replay:
+    first_epoch: 28             # checkpoint-20720 = 28 epochs of 740 steps
+    record: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/temporal/vanilla10cltrxnct_n6_20261204_100011/temporal_data.json
+  tasks:
+    ben: {config: eo_ben/benv2_opt_d8, exposure: 240000, overrides: []}         # 12 epochs of 20,000
+    pastis: {config: eo_seg/s70j_b4375, exposure: 28416, overrides: []}         # 24 epochs of 1,184
+    cloudsen12: {config: eo_seg/s70j3_c12_b4375, exposure: 200000, overrides: []}   # 50 epochs of 4,000
+    kurosiwo: {config: eo_seg/umt_kurosiwo, exposure: 108000, overrides: []}   # 27 epochs of 4,000
+training:
+  loss_per_microbatch: true
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/paper_c/base/b10cltrxnct_n6_ext_map_c_ckpt20720
+  variant: continue
+  freeze_body: false
+  from_stage1: null
+  reset: ben
+learning_rate: 0.0003
+num_train_steps: 2222
+stop_steps: 2222
+num_warmup_steps: 111
+lr_scheduler_kwargs:
+  num_decay_steps: 422
+save_steps: 200
+eval_steps: 200
+eval_on_start: true
+wandb_project: mor-eo-paperc-thread1

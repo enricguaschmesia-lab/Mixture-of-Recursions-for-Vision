@@ -20,8 +20,14 @@ layout's: T360-T's at 87,664 ids, the nc stage's (BASES) at 81,296, scored with 
 eo_terramesh/arm_b10ctrxnc_vanilla` (its 4,416 rows without Coords). Modality ids are v1's on both layouts, so
 NAMES holds; Coords is simply absent from an nc reading.
 
+ACROSS TABLES (Paper C Thread 1, 2026-12-06). An M arm reads 85,680 ids: the nc stage's 81,296 and the compact map
+table's rows after them. C1.2's forgetting rule pairs M1 with M0, one table size. N6 final's A1 reading (81,296) is
+named only beside it, explicitly: --base DIR --across-tables lets the table size alone differ (recorded as `tables`);
+every other field and the scored tokens must still be equal. BASES has no 85,680 entry, so such a reading without
+--base is refused, and --across-tables without --base too.
+
     python eo/experiments/temporal/forgetting_compare.py --reading <forgetting-root>/<tag>/<checkpoint> [--base DIR]
-           [--out OUT.json]
+           [--across-tables] [--out OUT.json]
 """
 from __future__ import annotations
 
@@ -69,8 +75,9 @@ def boot(S, N):
     return np.concatenate(est)
 
 
-def compare(doc_c, tok_c, doc_b, tok_b):
-    for k in ("precision", "n_rows", "token_set", "arm_config", "vocab"):
+def compare(doc_c, tok_c, doc_b, tok_b, across_tables=False):
+    """`across_tables`: the table size (vocab) may differ, nothing else (module docstring, ACROSS TABLES)."""
+    for k in ("precision", "n_rows", "token_set", "arm_config") + (() if across_tables else ("vocab",)):
         if doc_c.get(k) != doc_b.get(k):
             raise SystemExit(f"refused: {k} {doc_c.get(k)!r} against the base's {doc_b.get(k)!r}")
     if not np.array_equal(tok_c["rows"], tok_b["rows"]):
@@ -81,6 +88,8 @@ def compare(doc_c, tok_c, doc_b, tok_b):
     B = boot(S, N)
     out = {"precision": doc_c["precision"], "n_rows": int(doc_c["n_rows"]), "draws": DRAWS,
            "margin": {"all": MARGIN_ALL, "any_modality": MARGIN_MOD}, "groups": {}}
+    if across_tables:
+        out["tables"] = [doc_c.get("vocab"), doc_b.get("vocab")]
     exact = {0: (doc_c["ce_all_body_tokens"], doc_b["ce_all_body_tokens"])}
     for mid, nm in NAMES.items():
         if nm in doc_c["per_modality"]:
@@ -117,7 +126,11 @@ def main():
     ap.add_argument("--base", type=Path, default=None, help="default: BASES by the reading's vocab (T360-T's at 87,664)")
     ap.add_argument("--out", type=Path, default=None)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--across-tables", action="store_true",
+                    help="with --base only: let the table size alone differ (an 85,680 M arm against N6 final)")
     a = ap.parse_args()
+    if a.across_tables and a.base is None:
+        raise SystemExit("--across-tables names its base: pass --base")
     if a.base is None:
         vocab = json.loads((a.reading / "forgetting.json").read_text())["vocab"] if a.reading else 87_664
         if vocab not in BASES:
@@ -140,7 +153,7 @@ def main():
         print(f"self-test {'passed' if ok0 and ok1 else 'FAILED'}")
         return 0 if ok0 and ok1 else 1
     doc_c, tok_c = load(a.reading)
-    rep = compare(doc_c, tok_c, doc_b, tok_b)
+    rep = compare(doc_c, tok_c, doc_b, tok_b, across_tables=a.across_tables)
     rep.update(reading=str(a.reading), base=str(a.base), checkpoint=doc_c.get("checkpoint"))
     show(rep, f"forgetting of {a.reading} against {a.base}:")
     if a.out:

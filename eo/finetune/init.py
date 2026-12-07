@@ -191,6 +191,12 @@ def write_continued(checkpoint: Path, base: Path, out: Path, admission: Optional
         adm = json.loads(Path(admission).read_text())
         doc["admission"] = {"record": str(Path(admission).resolve()), "sha256": _sha256(Path(admission)),
                             **{k: v for k, v in adm.items() if isinstance(v, (int, float, str, bool))}}
+    dj = run_dir / "temporal_data.json"
+    if dj.is_file():
+        # the run's data record (pretrain.py writes it for a dataset with data_settings), kept since 2026-12-06: what
+        # the run trained on, which check_reset_skip reads (Paper C Thread 1's M arms). Optional: older records lack it.
+        doc["data"] = json.loads(dj.read_text())
+        doc["data_sha256"] = _sha256(dj)
     (tmp / CONTINUED).write_text(json.dumps(doc, indent=2) + "\n")
     verify_continued(tmp, vocab, check_hash=True)
     tmp.rename(out)
@@ -230,7 +236,8 @@ def frozen_rows(cfg) -> int:
 
 def trainable_rows(cfg) -> Optional[int]:
     """How many rows after frozen_rows train under LoRA and head; None = every row after them. BEN on nc: its 21
-    (ben_vocab_nc.TRAIN_ROWS), the 87 date rows after them frozen as the split's tail (eo/finetune/lora.py)."""
+    (ben_vocab_nc.TRAIN_ROWS), every row after them frozen as the split's tail (eo/finetune/lora.py): the 87 date rows,
+    and in the compact map table (85,680) the map rows too. So the trainable rows are BEN's by id, whatever follows."""
     if cfg.get("dataset") == "geobench_seg":
         return None
     rows = getattr(_ben_registry(cfg), "TRAIN_ROWS", None)
@@ -241,19 +248,70 @@ def trainable_rows(cfg) -> Optional[int]:
     return int(rows[1]) - int(rows[0])
 
 
+RESET_KEY = "reset"       # finetune.reset (default true); false skips BEN's reset (check_reset_skip, 2026-12-06)
+
+
+def _reset_key(cfg) -> bool:
+    v = (cfg.get("finetune") or {}).get(RESET_KEY, True)
+    if not isinstance(v, bool):
+        raise ValueError(f"finetune.{RESET_KEY} must be true or false, got {v!r}")
+    return v
+
+
 def reset_spec(cfg) -> Optional[Dict]:
     """The rows a fine-tune resets before it starts (extend.reset_rows), or None: BEN on nc resets its 21 rows,
-    which the temporal base reserves and never trains (ben_vocab_nc.RESET)."""
+    which the temporal base reserves and never trains (ben_vocab_nc.RESET). `finetune.reset: false` resets nothing;
+    check_reset_skip says where that is allowed."""
     if cfg.get("dataset") == "geobench_seg":
         return None
     spec = getattr(_ben_registry(cfg), "RESET", None)
-    return None if spec is None else dict(spec)
+    return None if spec is None or not _reset_key(cfg) else dict(spec)
+
+
+def check_reset_skip(cfg, base_doc: Dict) -> Optional[Dict]:
+    """None unless `finetune.reset` is false; then the skip's record, or a refusal with the reason.
+
+    Skipping BEN's reset keeps BEN's rows as the base has them, so it is allowed only where a run trained them: BEN on
+    nc (a registry with RESET), from a continued base (write_continued) whose run reset BEN's rows at its start
+    (pretrain_init reset "ben") and then trained BEN (its data record: dataset thread1_mix, tasks trained, BEN among
+    them and not served as replay). That is Paper C Thread 1's M1+L on M1 or M1-K. M0 (replay only), N6's packaged base
+    and every extension base are refused: their BEN rows were never trained."""
+    if _reset_key(cfg):
+        return None
+    if cfg.get("dataset") == "geobench_seg" or getattr(_ben_registry(cfg), "RESET", None) is None:
+        raise ValueError(f"finetune.{RESET_KEY} false skips BEN's reset on nc; this run resets nothing anyway")
+    if base_doc.get("kind") != "continued":
+        raise RuntimeError(f"finetune.{RESET_KEY} false: the base is an extension (or its record has no kind), whose "
+                           f"BEN rows no run has trained")
+    pi = base_doc.get("pretrain_init") or {}
+    if pi.get("reset") != "ben":
+        raise RuntimeError(f"finetune.{RESET_KEY} false: the base's run did not reset BEN's rows at its start "
+                           f"(pretrain_init reset {pi.get('reset')!r}), so they are not rows it trained")
+    data = base_doc.get("data") or {}
+    t1 = data.get("thread1") or {}
+    trained = (data.get("dataset") == "thread1_mix" and t1.get("train_tasks") is True
+               and "ben" in (t1.get("tasks") or {}) and "ben" not in (t1.get("as_replay") or []))
+    if not trained:
+        raise RuntimeError(f"finetune.{RESET_KEY} false: the base's data record does not train BEN (dataset "
+                           f"{data.get('dataset')!r}, train_tasks {t1.get('train_tasks')!r}, as_replay "
+                           f"{t1.get('as_replay')!r}, tasks {sorted(t1.get('tasks') or {})})")
+    return {"skipped": True, "why": f"finetune.{RESET_KEY} false: the base's run trained BEN's rows",
+            "base_run": base_doc.get("run"), "base_step": base_doc.get("step"),
+            "base_data_sha256": base_doc.get("data_sha256")}
 
 
 def expected_vocab(cfg) -> int:
     if cfg.get("dataset") == "geobench_seg":
-        from eo.data import map_vocab as MV
-        return MV.TOTAL_VOCAB_SIZE
+        # the map registry the model's size names (lm_dataset/modality_registry): A2's full layout, 161,665, or Paper C's
+        # compact map_c at 85,680 (eo/data/map_vocab_c.py); any other size reads the full one's and is refused
+        from lm_dataset.modality_registry import get_registry
+        return int(get_registry(cfg).TOTAL_VOCAB_SIZE)
+    # BEN: its registry's table, or a size the registry accepts beside it (BEN on nc in the compact map table, 85,680:
+    # modality_registry.accepted_vocab_sizes), when the config builds the model at that size
+    from lm_dataset.modality_registry import accepted_vocab_sizes
+    n = (cfg.get("model_config") or {}).get("vocab_size")
+    if n is not None and str(n) != "???" and int(n) in accepted_vocab_sizes(cfg):
+        return int(n)
     return int(_ben_registry(cfg).TOTAL_VOCAB_SIZE)
 
 
@@ -324,6 +382,9 @@ def init_from(model, cfg) -> Dict:
     report = {"init_from": str(init_dir), "extension_source": ext["source_checkpoint"],
               "weights_sha256": ext["weights_sha256"], "load": load,
               "regime": str(ft.regime), "init_kind": ext.get("kind", "extension")}
+    skip = check_reset_skip(cfg, ext)              # finetune.reset false: allowed, recorded, or refused
+    if skip is not None:
+        report["reset"] = skip
     spec = reset_spec(cfg)
     if spec is not None:
         # BEN on an nc temporal base (A4 Step 4): its reserved rows, reset as the extension wrote them, before
@@ -365,9 +426,10 @@ def build_finetuned(config_name: str, checkpoint: Optional[str], device: str = "
     model, cfg = build_model(config_name, None, device="cpu", overrides=overrides)
     ft = cfg.finetune
     if checkpoint is None:
-        verify_extension(Path(str(ft.init_from)), int(model.config.vocab_size))
+        doc = verify_extension(Path(str(ft.init_from)), int(model.config.vocab_size))
         strict_load(model, Path(str(ft.init_from)))
         X.assert_tied(model)
+        check_reset_skip(cfg, doc)
         spec = reset_spec(cfg)
         if spec is not None:
             X.reset_rows(model, **spec)

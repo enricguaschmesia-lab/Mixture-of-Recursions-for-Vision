@@ -14,7 +14,11 @@ before nc's PAD (81,187). `--layout map` (A2 Step 3.1, 2026-11-19) appends A2's 
 (eo/data/map_vocab.py: three arms' slots, EO_MAP, eight BO_MAP_<task>; 80,369 rows) to a TEMPORAL base, its
 layout derived from the checkpoint's own vocab size (81,296 -> 161,665), built from the base's arm with
 `--override model_config.vocab_size=<base size>`. Its identity covers every base id, and its control 1 inserts
-the rows before the base's LAST id (gate Z4's control). `--device cpu` runs without a card: the check compares
+the rows before the base's LAST id (gate Z4's control). `--layout map_c` (2026-12-06, Paper C Thread 1, decision 10)
+builds the compact map layout over the nc temporal base (81,296 -> 85,680; map_vocab.py, THE COMPACT LAYOUT): it draws
+`map`'s 80,369 rows with the same seed, then keeps map_c's 4,384 of them (extend.select_rows over full_ids), so on the
+device A2 used the result equals A2's base's row selection exactly (gate T2, eo/scripts/verify_thread1.py); identity
+and controls as for `map`. `--device cpu` runs without a card: the check compares
 before and after on one device, so it holds on either, and a T360 pass takes minutes.
 
 `extend()` is the same, callable (2026-11-09): eo/scripts/verify_temporal.py's Y15 extends a miniature
@@ -64,8 +68,9 @@ LAYOUTS = {"ben": (BV.TOTAL_VOCAB_SIZE, "ben_vocab",
            "temporal_nc": (TVNC.TOTAL_VOCAB_SIZE, "temporal_vocab", TVNC.layout_record())}
 #: layout -> the pretraining vocabulary it extends: the source checkpoint's size and its PAD (control 1)
 SOURCES = {"ben": EV, "temporal": EV, "temporal_nc": EVNC}
-#: Layouts derived from the checkpoint's own vocab size (the map rows go after ANY temporal base's last id).
-DERIVED = ("map",)
+#: Layouts derived from the checkpoint's own vocab size (the map rows go after ANY temporal base's last id). map_c
+#: (2026-12-06, Paper C's compact layout) draws the full layout's rows as `map` does, then keeps its own of them.
+DERIVED = (MV.FULL, MV.COMPACT)
 
 
 def sha256(path: Path) -> str:
@@ -142,9 +147,9 @@ def extend(arm_config: str, checkpoint: Path, out: Path, *, seed: int = 0, layou
         # refuses a size it does not know). Control 1 inserts them before that last id.
         v_old = int(before.shape[-1])
         try:
-            lay = MV.for_base(v_old)
+            lay = MV.for_base(v_old, layout)
         except ValueError as e:
-            raise ExtensionRefused(f"--layout map: {e}")
+            raise ExtensionRefused(f"--layout {layout}: {e}")
         v_total, layout_key, layout_record = lay.total, "map_vocab", lay.record()
         ctrl_at = v_old - 1
     else:
@@ -179,7 +184,15 @@ def extend(arm_config: str, checkpoint: Path, out: Path, *, seed: int = 0, layou
     torch.cuda.empty_cache()
 
     # The real extension.
-    rec = X.extend_vocab(model, n_new, seed=seed)
+    if layout == MV.COMPACT:
+        # A2's draw (the full layout's 80,369 rows, the same seed), then map_c's rows of it: the compact table is
+        # exactly a row selection of the full extension built on the same device (gate T2, verify_thread1.py).
+        drawn = X.extend_vocab(model, lay.full().n_new, seed=seed)
+        sel = X.select_rows(model, lay.full_ids())
+        rec = {**drawn, "vocab_after": sel["vocab_after"], "n_new": sel["vocab_after"] - drawn["vocab_before"],
+               "drawn": {"n_new": drawn["n_new"], "vocab_after": drawn["vocab_after"]}, "selected": sel}
+    else:
+        rec = X.extend_vocab(model, n_new, seed=seed)
     after = per_row_logits(model, batch, device)
     assert after.shape[-1] == v_total
     rep = X.identity_report(before, after, batch["attention_mask"], v_old)

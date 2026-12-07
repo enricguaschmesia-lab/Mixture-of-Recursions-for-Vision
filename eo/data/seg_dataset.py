@@ -95,6 +95,9 @@ arm) nested 2 x 2 under it (map_order "nested"):
   paths are unchanged.
 Arms: Step 4.0's three (map_vocab.ARMS) or a follow-up alias (map_vocab.ALIASES), whose codes take its parent slot's
 first ids.
+THE MAP LAYOUT (`map_layout`, 2026-12-06) comes from the model's size (spec_from_cfg: map_vocab.for_total): 161,665 is
+A2's full layout, the default; 85,680 is Paper C's compact map_c, which takes arm b4375_224 alone (its codes at the
+same ids) and writes EO_MAP at 85,671 and BO_MAP_<task> at 85,672 + t. Every other key and draw is the same.
 
 ⚠ A TEST SPLIT IS REFUSED unless `allow_test=True` (Step 6's protocol runs only). Never score it in Steps 3-5.
 
@@ -230,6 +233,7 @@ class SegSpec:
     s2_crop: int = 224
     dates: Optional[Tuple[int, ...]] = None      # DATES (A2 Step 7.0c): PASTIS-7's groups kept; None = all seven
     date_curriculum: Optional[int] = None        # DATE CURRICULUM (A2 Step 7.0d): epochs per date count; train only
+    map_layout: str = MV.FULL                    # map_vocab's layout: FULL (161,665) or COMPACT (map_c, 85,680; b4375_224)
 
     def __post_init__(self):
         self.dates = normalise_dates(self.dates)
@@ -317,7 +321,7 @@ class SegDataset(Dataset):
                  allow_test: bool = False):
         spec.validate(allow_test)
         self.spec, self.seed, self.batch = spec, int(seed), max(int(batch), 1)
-        self.lay = MV.for_base(spec.base_vocab)
+        self.lay = MV.for_base(spec.base_vocab, spec.map_layout)
         self.V = self.lay.base
         if getattr(self.V, "NAME", None) != "nc":
             raise ValueError(f"A2's sequences are on the nc layout; base {spec.base_vocab} is "
@@ -700,9 +704,10 @@ def spec_from_cfg(cfg, want: str) -> Optional[SegSpec]:
     split = sc.get("train_split", "train") if want == "train" else sc.get("eval_split", "val")
     if split is None:
         return None
+    lay = MV.for_total(int(cfg.model_config.vocab_size))   # the model's size names the map layout (map_vocab.for_total)
     return SegSpec(task=str(sc["task"]), arm=str(sc["arm"]), frames=str(sc.get("frames", "p1")), split=str(split),
-                   in_pinned=sc.get("in_pinned", None) if want == "train" else None,
-                   root=Path(str(sc.get("root", ROOT))), base_vocab=int(cfg.model_config.vocab_size) - MV.N_NEW,
+                   in_pinned=sc.get("in_pinned", None) if want == "train" else None, map_layout=lay.name,
+                   root=Path(str(sc.get("root", ROOT))), base_vocab=lay.base_vocab,
                    map_shift=int(sc.get("map_shift", 0) or 0), map_order=str(sc.get("map_order", "raster") or "raster"),
                    chain=(str(sc["chain"]) if sc.get("chain") else None), s2_crop=int(sc.get("s2_crop", 224) or 224),
                    dates=(tuple(int(x) for x in sc["dates"]) if sc.get("dates") is not None else None),

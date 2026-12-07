@@ -1,0 +1,11 @@
+# @package _global_
+#
+# Paper C Thread 1, arm M1-K (docs/plans/paper_c_thread1.md): every task but KuroSiwo. M1's schedule is kept, and
+# KuroSiwo's micro-batches become replay, half single-date and half four-date. It still evaluates KuroSiwo's val set.
+# Differs from m1 in exactly thread1.as_replay (gate T11).
+defaults:
+  - m1
+  - _self_
+
+thread1:
+  as_replay: [kurosiwo]

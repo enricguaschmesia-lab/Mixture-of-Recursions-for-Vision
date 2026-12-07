@@ -1,0 +1,11 @@
+# @package _global_
+#
+# Paper C Thread 1, arm M0 (docs/plans/paper_c_thread1.md): M1's stage with replay only, 8 single-date and 8 four-date
+# micro-batches in every update, N6's own composition. It still evaluates the four tasks' val sets. Differs from m1 in
+# exactly thread1.train_tasks (gate T11).
+defaults:
+  - m1
+  - _self_
+
+thread1:
+  train_tasks: false

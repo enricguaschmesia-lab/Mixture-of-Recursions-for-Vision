@@ -225,6 +225,19 @@ class EOTrainer(PerModalityLossMixin, Trainer):
         super().__init__(*args, **kwargs)
         self.cfg = cfg
         self.init_per_modality(cfg)
+        # Paper C Thread 1 (2026-12-06): `training.loss_per_microbatch` gives each micro-batch of an update one weight.
+        # With model_accepts_loss_kwargs False, HF passes no num_items_in_batch to the model, whose loss is then the
+        # micro-batch's mean over its labelled tokens, and training_step divides it by the accumulation steps. HF's
+        # default weighs every labelled token of the update alike. Absent or false: HF's default, as before.
+        self.loss_per_microbatch = bool(((cfg.get("training") or {}) if cfg is not None else {})
+                                        .get("loss_per_microbatch", False))
+        if self.loss_per_microbatch:
+            if self.compute_loss_func is not None:
+                raise ValueError("training.loss_per_microbatch with a compute_loss_func: HF would not divide by "
+                                 "the accumulation steps")
+            self.model_accepts_loss_kwargs = False
+        from eo.train.stream_losses import StreamLosses
+        self._streams = StreamLosses.from_cfg(cfg, self.args.device)    # Thread 1's per-stream training loss
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         # ⚠ Pop modality_ids before the forward. The model tolerates it today
@@ -232,6 +245,9 @@ class EOTrainer(PerModalityLossMixin, Trainer):
         # ignores unknown keys -- which is luck, not a contract.
         modality_ids = inputs.pop("modality_ids", None)
         labels = inputs.get("labels", None)
+        stream = None
+        if self._streams is not None and not return_outputs:
+            stream = self._streams.classifier.classify(inputs["input_ids"])
 
         loss, outputs = super().compute_loss(
             model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
@@ -239,11 +255,25 @@ class EOTrainer(PerModalityLossMixin, Trainer):
         self._accumulate_per_modality(
             self._per_modality_ce(outputs, labels, modality_ids), evaluating=return_outputs
         )
+        if stream is not None:
+            self._streams.add(stream, self._streams.microbatch_mean(
+                loss, labels, None if self.loss_per_microbatch else num_items_in_batch))
         return (loss, outputs) if return_outputs else loss
+
+    def log(self, logs, start_time=None):
+        """The per-stream drain (eo/train/stream_losses.py), on training log lines only, as the per-modality one."""
+        if self._streams is not None and isinstance(logs, dict) and "loss" in logs and not any(
+                k.startswith("eval_") for k in logs):
+            logs.update(self._streams.drain(self._nested_gather))
+        return super().log(logs, start_time)
 
 
 class MoRTrainer(PerModalityLossMixin, Trainer):
     def __init__(self, *args, cfg=None, **kwargs):
+        if cfg is not None and (cfg.get("training") or {}).get("loss_per_microbatch", False):
+            # The router's balancing and z losses divide by num_items_in_batch (model/mor_model), which a
+            # per-micro-batch loss withholds: EOTrainer only.
+            raise ValueError("training.loss_per_microbatch is for the vanilla arm (EOTrainer), not MoR")
         super().__init__(*args, **kwargs)
         self.sam_tr_loss = torch.tensor(0.0).to(self.args.device)  # for logging sampling_loss from MoR
         self.sam_tr_acc = torch.tensor(0.0).to(self.args.device)  # for logging sampling_acc from MoR

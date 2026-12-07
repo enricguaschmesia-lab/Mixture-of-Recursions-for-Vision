@@ -135,7 +135,8 @@ class CheckResult:
 #: temporal stage (A1: whole four-date locations and Major TOM scenes, in micro-batches), and A2's
 #: segmentation fine-tunes (GEO-Bench-2 inputs -> RGB map tokens, eo/data/seg_dataset.py).
 EO_DATASETS = ("terramesh_multimodal", "ben_multimodal", "terramesh_temporal", "geobench_seg",
-               "terramesh_map")             # A2's R1: train scenes with their LULC as map tokens (map_mix_dataset)
+               "terramesh_map",             # A2's R1: train scenes with their LULC as map tokens (map_mix_dataset)
+               "thread1_mix")               # Paper C Thread 1: N6's replay and four tasks (eo/data/thread1_mix.py)
 #: Fine-tunes that must start from an extended checkpoint (finetune.init_from): BEN and A2's segmentation.
 FINETUNE_DATASETS = ("ben_multimodal", "geobench_seg")
 
@@ -218,6 +219,10 @@ def check_multi_gpu(ctx: PreflightContext) -> CheckResult:
         return CheckResult("multi-gpu", False, f"--gpus {n} on an R1 run",
                            "R1's micro-batch dataset is gated on one process only (verify_seg_r1.py Z15); "
                            "its run fits one A100.")
+    if cfg.get("dataset") == "thread1_mix":
+        return CheckResult("multi-gpu", False, f"--gpus {n} on a Thread 1 run",
+                           "The Thread 1 mixture's schedule is per update and gated on one process only "
+                           "(verify_thread1.py); its run fits one A100.")
     return CheckResult("multi-gpu", True, f"{n} GPUs, torchrun DDP on one node")
 
 
@@ -779,11 +784,12 @@ def check_temporal_index(ctx: PreflightContext) -> CheckResult:
     of exactly those arrays): train's when `split: train`, and val's through `token_set`, which holds
     the eval sets (and a development run's training data). Val's dev/test split must match val's root
     (`val_dev_location_ids`, as the eval set is built), and the train root must not be val's.
+    A Thread 1 run (thread1_mix) reads the same roots for its replay and N6's eval sets.
     """
     if ctx.config_path is None or not ctx.config_path.is_file():
         return CheckResult("temporal index", True, "skipped (config missing; check_config reports it)")
     cfg = _load_config(ctx.config_path, ctx.overrides)
-    if cfg.get("dataset") != "terramesh_temporal":
+    if cfg.get("dataset") not in ("terramesh_temporal", "thread1_mix"):
         return CheckResult("temporal index", True, "n/a (not a temporal run)")
     from eo.data.temporal_dataset import val_dev_location_ids, val_test_location_ids
     from eo.data.temporal_index import load_temporal_index
@@ -967,6 +973,85 @@ def check_map_data(ctx: PreflightContext) -> CheckResult:
     return CheckResult("map data", True, detail)
 
 
+def check_thread1_data(ctx: PreflightContext) -> CheckResult:
+    """A Thread 1 run's data (Paper C, eo/data/thread1_mix.py), before a pod starts.
+
+    The builder refuses all of this too, but only after the model is built, on the pod. Its own rules are called:
+      * thread1_mix.plan: the thread1 block; the run (per-device batches of 1, num_train_steps within thread1.updates,
+        the vanilla arm, the compact map layout); the replay's temporal block (temporal_dataset.validate_config) and,
+        when thread1.replay.record names one, N6's record, which the replay's settings must equal; every task's
+        specialist dataset, its stream and the schedule;
+      * the eval sets: N6's two temporal sets split into whole micro-batches (temporal_dataset.microbatches), and every
+        task names its eval split (ben.eval_role, seg.eval_split);
+      * on --resume, the data the run directory's record holds (temporal_data.json) equals this config's, and
+        eo/train/branch.py's check_resume holds: a copied checkpoint without branch.py's record, or a branch whose start
+        no longer hashes to its branch.json, is refused. Schedule keys (stop_steps, num_train_steps, the LR) stay free.
+    """
+    if ctx.config_path is None or not ctx.config_path.is_file():
+        return CheckResult("thread1 data", True, "skipped (config missing; check_config reports it)")
+    cfg = _load_config(ctx.config_path, ctx.overrides)
+    if cfg.get("dataset") != "thread1_mix":
+        return CheckResult("thread1 data", True, "n/a (not a Thread 1 run)")
+    from omegaconf import OmegaConf
+    from eo.data import seg_dataset as SD
+    from eo.data import temporal_dataset as TD
+    from eo.data import thread1_mix as TM
+    from eo.data.temporal_split import load_temporal_split
+    from eo.train import branch as BR
+    try:
+        p = TM.plan(OmegaConf.create(cfg))
+        rcfg = TD.validate_config(p.replay_cfg)
+        ref = (cfg.get("multimodal") or {}).get("eval_split")
+        if ref is None:
+            raise ValueError("multimodal.eval_split is null: N6's single-date eval set is the held-out split")
+        rows = _eval_row_count(ref, ctx.env.get("TERRAMESH_TOK_ROOT"))
+        if rows is None:
+            raise ValueError(f"eval split {ref!r} unreadable (check_eval_split says why)")
+        ev = (TD.microbatches(rows, rcfg.eval_scenes_per_microbatch, "held-out rows"),
+              TD.microbatches(len(load_temporal_split()["dev"]["locations"]), rcfg.eval_locations_per_microbatch,
+                              "dev locations"))
+        for entry in p.tc.tasks:
+            tcfg = TM.task_config(entry, p.seed, p.vocab)
+            if entry.name == "ben":
+                if (tcfg.get("ben") or {}).get("eval_role", None) is None:
+                    raise ValueError(f"{entry.config} has no ben.eval_role")
+            elif SD.spec_from_cfg(tcfg, "eval") is None:
+                raise ValueError(f"{entry.config} has no seg.eval_split")
+    except (ValueError, TypeError, KeyError, RuntimeError, FileNotFoundError) as e:
+        return CheckResult("thread1 data", False, str(e).splitlines()[0],
+                           "The dataset would refuse this on the pod, after the model is built "
+                           "(eo/data/thread1_mix.py).")
+    s = p.schedule
+    detail = (f"{s.updates} updates of {s.microbatches} micro-batches (<= {p.tc.tokens_cap} tokens); tasks "
+              f"{list(p.tc.trained())}, as replay {list(p.tc.as_replay)}; task slots {int(s.task_slots.min())}-"
+              f"{int(s.task_slots.max())} an update; replay from N6's epoch {p.tc.first_epoch}"
+              f"{', its record matched' if p.tc.replay_record else ', no record named'}; temporal eval {ev[0]} + "
+              f"{ev[1]} micro-batches; schedule {s.sha256()[:12]}")
+    if ctx.resuming:
+        rec = ctx.run_dir / TD.DATA_RECORD
+        if not rec.is_file():
+            return CheckResult("thread1 data", False, f"resuming, but {rec} is missing",
+                               "pretrain.py writes it at launch, and eo/train/branch.py a branch's: this directory "
+                               "is not a Thread 1 run's.")
+        try:
+            changes = TD.data_record_changes(json.loads(rec.read_text()), p.settings)
+        except ValueError as e:
+            return CheckResult("thread1 data", False, f"{rec} unreadable: {e}")
+        if changes:
+            return CheckResult("thread1 data", False, f"{rec.name} records other data: {'; '.join(changes[:4])}",
+                               "A resume may not change the data: changed data is a branch (eo/train/branch.py) "
+                               "or a new run. Schedule keys (stop_steps, num_train_steps, learning_rate) are free.")
+        try:
+            doc = BR.check_resume(ctx.run_dir, p.settings, True)
+        except (RuntimeError, ValueError, KeyError, OSError) as e:
+            return CheckResult("thread1 data", False, str(e).splitlines()[0],
+                               "A run continues in its own directory; a branch is made with eo/train/branch.py, "
+                               "never by copying a checkpoint.")
+        detail += f"; resume: the data {rec.name} records" + (
+            f", a branch of {Path(doc['source_run']).name}/{doc['source_checkpoint']}" if doc else "")
+    return CheckResult("thread1 data", True, detail)
+
+
 def check_ben_data(ctx: PreflightContext) -> CheckResult:
     """A BEN fine-tune's data exists, is labelled, and was tokenized for every row it reads.
 
@@ -1118,7 +1203,7 @@ def check_init_from(ctx: PreflightContext) -> CheckResult:
         return CheckResult("init from", False, "--resume of a fine-tune is not supported",
                            "A fine-tune is short; rerun it. A resume would re-run init_from "
                            "and then load the run's checkpoint over it.")
-    from eo.finetune.init import verify_extension
+    from eo.finetune.init import check_reset_skip, verify_extension
     vocab = (cfg.get("model_config") or {}).get("vocab_size")
     if vocab is None:
         return CheckResult("init from", False, "the config has no model_config.vocab_size")
@@ -1128,6 +1213,12 @@ def check_init_from(ctx: PreflightContext) -> CheckResult:
         return CheckResult("init from", False, str(e).splitlines()[0],
                            "A fine-tune starts from an extended base (extend_checkpoint.py, extension.json) or a "
                            "packaged continued base (package_continued.py, continued.json).")
+    try:        # finetune.reset false (Paper C Thread 1's M1+L): only on a base whose run trained BEN's rows
+        check_reset_skip(cfg, doc)
+    except (RuntimeError, ValueError) as e:
+        return CheckResult("init from", False, str(e).splitlines()[0],
+                           "Skip BEN's reset only from a packaged base of a run that reset and trained BEN's rows "
+                           "(M1 or M1-K); every other base resets them.")
     if doc.get("kind") == "continued":       # A2 Step 5.2: a training checkpoint of a `continue` run (init.py)
         return CheckResult("init from", True,
                            f"{Path(str(init)).name}: continued base, {doc['run']} step {doc['step']}, from the base "
@@ -1188,7 +1279,8 @@ def check_pretrain_init(ctx: PreflightContext) -> CheckResult:
             hint = ("continue: pretrain_init.conversion names an extended base written by "
                     "extend_checkpoint.py --layout temporal (v1, 87,664 ids) or --layout temporal_nc (the "
                     "Coords-free layout, 81,296) or --layout map (A2's map rows over the nc temporal base, 161,665: "
-                    "R1), the model's own, with its extension.json, copied with a SHA-256 "
+                    "R1) or --layout map_c (Paper C's compact map rows, 85,680: Thread 1), the model's own, with its "
+                    "extension.json, copied with a SHA-256 "
                     "check and never rebuilt (its hash depends on the device that computed its new rows).")
         else:
             hint = ("Stage 1: launch arm_b10c{v,s,l,ls}_stage1 as it is. Stage 2: pass "
@@ -1792,6 +1884,7 @@ CHECKS: List[Callable[[PreflightContext], CheckResult]] = [
     check_temporal_index,
     check_temporal_data,
     check_map_data,
+    check_thread1_data,
     check_ben_data,
     check_init_from,
     check_rl,

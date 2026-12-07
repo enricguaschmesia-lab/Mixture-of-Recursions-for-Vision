@@ -14,6 +14,8 @@ A FROZEN TAIL (A4 Step 4, 2026-11-30). On an nc temporal base, BEN's 21 rows sit
 reserved by temporal_vocab_nc), before the 87 date rows. `n_new` then names how many rows after `n_old` train, and
 the rows after them go into a third, frozen Parameter (`SplitEmbedding.tail`), so the date rows neither train nor
 decay. Without `n_new` (BEN v1, A2's maps) there is no tail, and the split, its keys and its forward are as before.
+The trainable rows are an id range, [n_old, n_old + n_new), and the tail is every row after it, whatever the table's
+size: in Paper C's compact map table (85,680, 2026-12-06) it holds the date rows and the 4,384 map rows after them.
 
 ⚠ WHY THE NEW ROWS ARE A SEPARATE PARAMETER. Masking the gradient of the old rows does
 not freeze them under AdamW: decoupled weight decay shrinks every row of a parameter in
