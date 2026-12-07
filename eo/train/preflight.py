@@ -1572,6 +1572,205 @@ def check_resume_checkpoint(ctx: PreflightContext) -> CheckResult:
                        f"{world} GPU(s), per-device {saved_per})")
 
 
+def check_rl(ctx: PreflightContext) -> CheckResult:
+    """Paper C flagship 2 (2026-12-04, eo/rl/trainer.py): an RL run's inputs. n/a unless rl.enable.
+
+    An RL run is a BEN fine-tune that starts from a fine-tuned save (finetune.continue_from). Its counts file
+    (eo/scripts/rl_counts.py) was decoded from exactly that save's weights, at the run's K, holding out the run's
+    train-dev file, and covers every training row; both files hash to what the config names (rl.counts_sha256,
+    rl.train_dev_sha256). No evaluation runs during training (ben.eval_role null), the LR is constant after the warm-up
+    (no decay steps), and control B names the RL run whose weights it takes. A resume is refused by `init from`.
+    """
+    if ctx.config_path is None or not ctx.config_path.is_file():
+        return CheckResult("RL", True, "skipped (no config)")
+    cfg = _load_config(ctx.config_path, ctx.overrides)
+    rl = cfg.get("rl") or {}
+    if not rl.get("enable"):
+        return CheckResult("RL", True, "n/a (not an RL run)")
+    if (rl.get("task") or "ben") == "maps":
+        return _check_rl_maps(cfg, rl)
+    import math as _math
+    import numpy as _np
+    from eo.data.ben_dataset import BENV2_ROOT, load_index_v2, load_train_dev
+    from eo.finetune.init import _weights
+    from eo.rl import reward as RW
+    hint = "docs/plans/paper_c_rl.md §3.5: the overlay names the counts and train-dev files and their SHA-256"
+    problems = []
+    if cfg.get("dataset") != "ben_multimodal" or (rl.get("task") or "ben") != "ben":
+        problems.append(f"RL is built for BEN v2 (dataset {cfg.get('dataset')}, task {rl.get('task')})")
+    bcfg = cfg.get("ben") or {}
+    if (bcfg.get("source") or "v1") != "benv2":
+        problems.append("RL is built for BEN v2 (ben.source benv2)")
+    if bcfg.get("eval_role"):
+        problems.append(f"ben.eval_role {bcfg.get('eval_role')}: an RL run evaluates nothing during training")
+    if int((cfg.get("lr_scheduler_kwargs") or {}).get("num_decay_steps", 0) or 0):
+        problems.append("the LR decays: RL's LR is constant after the warm-up (lr_scheduler_kwargs.num_decay_steps 0)")
+    if cfg.get("gradient_checkpointing"):
+        problems.append("gradient_checkpointing turns off the KV cache the shared prompt pass needs")
+    if cfg.get("precision") != "fp32":
+        problems.append(f"precision {cfg.get('precision')}: RL trains at fp32 (gate RL5: at bf16 the sampler's and the "
+                        f"trainer's log-prob of a sample differ by about 0.03 nats)")
+    if rl.get("control") not in (None, "B", "perm"):
+        problems.append(f"rl.control {rl.get('control')!r}: one of null, B, perm (control A is a fine-tune)")
+    if rl.get("control") == "B" and not Path(str(rl.get("control_b_from"))).is_file():
+        problems.append(f"control B's RL run record {rl.get('control_b_from')} is missing")
+    # R2's KL guard (eo/rl/rloo.KLGuard): a positive limit in nats, or null (off); control B runs with it off, because it
+    # is read at the selected save's update. Every save is a candidate, so none is rotated away.
+    guard, gwin = rl.get("kl_guard", None), rl.get("kl_guard_window", 10)
+    try:
+        guard_ok = guard is None or (_math.isfinite(float(guard)) and float(guard) > 0)
+    except (TypeError, ValueError):
+        guard_ok = False
+    if not guard_ok:
+        problems.append(f"rl.kl_guard {guard!r}: a positive number of nats, or null (off)")
+    if not (isinstance(gwin, int) and not isinstance(gwin, bool) and gwin >= 1):
+        problems.append(f"rl.kl_guard_window {gwin!r}: a whole number of updates >= 1")
+    if rl.get("control") == "B" and guard is not None:
+        problems.append("control B runs with the KL guard off (rl.kl_guard: null): it is read at the selected save's update")
+    if cfg.get("save_total_limit") is not None:
+        problems.append(f"save_total_limit {cfg.get('save_total_limit')}: an RL run keeps every save (each is a candidate)")
+    cont = (cfg.get("finetune") or {}).get("continue_from")
+    start_sha = None
+    if cont in (None, "???") or not Path(str(cont)).is_dir():
+        problems.append(f"finetune.continue_from {cont}: the start save must exist")
+    else:
+        start_sha = RW.sha256_file(_weights(Path(str(cont))))
+    td, counts = bcfg.get("train_dev"), rl.get("counts")
+    td_sha = None
+    if not td or not Path(str(td)).is_file():
+        problems.append(f"ben.train_dev {td} is missing")
+    else:
+        td_sha = RW.sha256_file(str(td))
+        if rl.get("train_dev_sha256") in (None, "???"):
+            problems.append("rl.train_dev_sha256 is not given: the run names the train-dev file's SHA-256")
+        elif rl.get("train_dev_sha256") != td_sha:
+            problems.append(f"ben.train_dev hashes to {td_sha[:12]}, the config names {str(rl.get('train_dev_sha256'))[:12]}")
+    if counts in (None, "???") or not Path(str(counts)).is_file():
+        problems.append(f"rl.counts {counts} is missing (eo/scripts/rl_counts.py)")
+    elif rl.get("counts_sha256") in (None, "???"):
+        problems.append("rl.counts_sha256 is not given: the run names the counts file's SHA-256")
+    elif RW.sha256_file(str(counts)) != rl.get("counts_sha256"):
+        problems.append("rl.counts does not hash to rl.counts_sha256")
+    if not problems:
+        try:
+            idx = load_index_v2(Path(str(bcfg.get("root") or BENV2_ROOT)))
+            role = _np.flatnonzero(idx[bcfg.get("train_role") or "train"].to_numpy(bool))
+            held = load_train_dev(str(td))
+            rows = _np.setdiff1d(role, held)
+            rec = RW.check_counts_file(str(counts), start_sha256=start_sha, held_out_rows=held, train_rows=rows,
+                                       k=int(rl.get("k", 8)))
+        except (OSError, RuntimeError, ValueError, KeyError) as e:
+            problems.append(str(e).splitlines()[0])
+    if problems:
+        return CheckResult("RL", False, "; ".join(problems[:3]), hint)
+    return CheckResult("RL", True, f"control {rl.get('control')}, K {rl.get('k')}, beta {rl.get('beta')}, KL guard "
+                                   f"{rl.get('kl_guard', None)} over {rl.get('kl_guard_window', 10)} updates; start "
+                                   f"{Path(str(cont)).parent.name}/{Path(str(cont)).name} ({start_sha[:10]}); counts "
+                                   f"{Path(str(counts)).name} ({rec.get('n')} decisions); {len(rows)} training rows")
+
+
+def _check_rl_maps(cfg, rl) -> CheckResult:
+    """Paper C flagship 2, M1 (2026-12-05, eo/rl/map_trainer.py): an RL run on PASTIS-7's maps. Its data is the fine-tune's
+    pinned training patches (raster maps on arm b4375_224) with no evaluation during training; it starts from a fine-tuned
+    save; its counts file (eo/scripts/rl_maps.py) was decoded from exactly that save's weights at the run's K and hashes to
+    rl.counts_sha256; without rl.samples it covers every pinned patch; rl.samples, if set, hashes to rl.samples_sha256.
+    The precision is bf16 or fp32 (gate RL17's rule); the LR is constant after the warm-up; control B names its RL run and
+    runs without the KL guard; the frozen tokenizer and the training labels are where the run will read them."""
+    import math as _math
+    import os as _os
+    import numpy as _np
+    from eo.finetune.init import _weights
+    from eo.rl import reward as RW
+    hint = "docs/plans/paper_c_rl.md §5, M1's implementation: the overlay names the counts file and its SHA-256"
+    problems = []
+    sc = cfg.get("seg") or {}
+    if cfg.get("dataset") != "geobench_seg":
+        problems.append(f"RL on maps trains on geobench_seg, not {cfg.get('dataset')}")
+    if (sc.get("task"), sc.get("frames"), sc.get("arm"), sc.get("train_split")) != ("pastis", "p7", "b4375_224", "train") \
+            or (sc.get("map_order") or "raster") != "raster" or sc.get("in_pinned") is not True:
+        problems.append("RL on maps is PASTIS-7's pinned training patches, raster maps on arm b4375_224")
+    if sc.get("eval_split") is not None:
+        problems.append(f"seg.eval_split {sc.get('eval_split')}: an RL run evaluates nothing during training")
+    if (cfg.get("plateau_stop") or {}).get("enable"):
+        problems.append("plateau_stop.enable: an RL run has no eval set, and its LR is constant after the warm-up")
+    if int((cfg.get("lr_scheduler_kwargs") or {}).get("num_decay_steps", 0) or 0):
+        problems.append("the LR decays: RL's LR is constant after the warm-up (lr_scheduler_kwargs.num_decay_steps 0)")
+    if cfg.get("gradient_checkpointing"):
+        problems.append("gradient_checkpointing turns off the KV cache the shared prompt pass needs")
+    if cfg.get("precision") not in ("fp32", "bf16"):
+        problems.append(f"precision {cfg.get('precision')}: maps' RL trains at bf16 or fp32 (gate RL17's rule)")
+    if rl.get("control") not in (None, "B", "perm"):
+        problems.append(f"rl.control {rl.get('control')!r}: one of null, B, perm (control A is a fine-tune)")
+    if rl.get("control") == "B" and not Path(str(rl.get("control_b_from"))).is_file():
+        problems.append(f"control B's RL run record {rl.get('control_b_from')} is missing")
+    guard, gwin = rl.get("kl_guard", None), rl.get("kl_guard_window", 10)
+    try:
+        guard_ok = guard is None or (_math.isfinite(float(guard)) and float(guard) > 0)
+    except (TypeError, ValueError):
+        guard_ok = False
+    if not guard_ok:
+        problems.append(f"rl.kl_guard {guard!r}: a positive number of nats, or null (off)")
+    if not (isinstance(gwin, int) and not isinstance(gwin, bool) and gwin >= 1):
+        problems.append(f"rl.kl_guard_window {gwin!r}: a whole number of updates >= 1")
+    if rl.get("control") == "B" and guard is not None:
+        problems.append("control B runs with the KL guard off (rl.kl_guard: null)")
+    if cfg.get("save_total_limit") is not None:
+        problems.append(f"save_total_limit {cfg.get('save_total_limit')}: an RL run keeps every save")
+    cont = (cfg.get("finetune") or {}).get("continue_from")
+    start_sha = None
+    if cont in (None, "???") or not Path(str(cont)).is_dir():
+        problems.append(f"finetune.continue_from {cont}: the start save must exist")
+    else:
+        start_sha = RW.sha256_file(_weights(Path(str(cont))))
+    counts = rl.get("counts")
+    if counts in (None, "???") or not Path(str(counts)).is_file():
+        problems.append(f"rl.counts {counts} is missing (eo/scripts/rl_maps.py)")
+    elif rl.get("counts_sha256") in (None, "???"):
+        problems.append("rl.counts_sha256 is not given: the run names the counts file's SHA-256")
+    elif RW.sha256_file(str(counts)) != rl.get("counts_sha256"):
+        problems.append("rl.counts does not hash to rl.counts_sha256")
+    samples = rl.get("samples")
+    if samples:
+        if not Path(str(samples)).is_file():
+            problems.append(f"rl.samples {samples} is missing")
+        elif rl.get("samples_sha256") in (None, "???") or RW.sha256_file(str(samples)) != rl.get("samples_sha256"):
+            problems.append("rl.samples does not hash to rl.samples_sha256")
+    troot = rl.get("tokenizer_root")
+    if troot and not (Path(str(troot)) / "diag_B_b224_4375_long" / "SHA256SUMS").is_file():
+        problems.append(f"rl.tokenizer_root {troot}: no frozen tokenizer directory diag_B_b224_4375_long there")
+    if not troot:
+        from eo.maps import frozen as _F
+        if not (_F.FROZEN / _F.ALL["b4375_224"] / "SHA256SUMS").is_file():
+            problems.append(f"the frozen tokenizer is not under {_F.FROZEN}: set rl.tokenizer_root")
+    from eo.maps import sets as _sets
+    if not _sets.MANIFEST.is_file():
+        problems.append(f"the training labels' manifest {_sets.MANIFEST} is missing (A2_MAPS_ROOT names a copy)")
+    rec, n_pin = {}, None
+    if not problems:
+        try:
+            import pandas as _pd
+            v = _pd.read_parquet(Path(str(sc.get("root"))) / "pastis" / "tok" / "views.parquet")
+            pin = _np.unique(v[(v.split == "train") & (v.in_pinned == True)].sample_idx.values)   # noqa: E712
+            n_pin = len(pin)
+            rec = RW.check_map_counts_file(str(counts), start_sha256=start_sha, k=int(rl.get("k", 8)), n_classes=20,
+                                           sample_idx=None if samples else pin)
+            if samples:
+                from eo.rl.maps import load_samples
+                miss = _np.setdiff1d(load_samples(str(samples)), pin)
+                if miss.size:
+                    raise RuntimeError(f"rl.samples: {miss.size} patches are not pinned training patches")
+        except (OSError, RuntimeError, ValueError, KeyError) as e:
+            problems.append(str(e).splitlines()[0])
+    if problems:
+        return CheckResult("RL", False, "; ".join(problems[:3]), hint)
+    return CheckResult("RL", True, f"maps: control {rl.get('control')}, K {rl.get('k')}, beta {rl.get('beta')}, KL guard "
+                                   f"{guard} over {gwin} updates, precision {cfg.get('precision')}; start "
+                                   f"{Path(str(cont)).parent.name}/{Path(str(cont)).name} ({start_sha[:10]}); counts "
+                                   f"{Path(str(counts)).name} ({rec.get('n')} decisions); patches "
+                                   f"{'rl.samples ' + Path(str(samples)).name if samples else f'all {n_pin} pinned'}; "
+                                   f"labels {_os.environ.get('A2_MAPS_ROOT') or 'default root'}")
+
+
 #: Evaluated in order. Environment checks come first so a misconfigured shell
 #: fails before torch is imported and CUDA is initialized.
 CHECKS: List[Callable[[PreflightContext], CheckResult]] = [
@@ -1595,6 +1794,7 @@ CHECKS: List[Callable[[PreflightContext], CheckResult]] = [
     check_map_data,
     check_ben_data,
     check_init_from,
+    check_rl,
     check_pretrain_init,
     check_compute_target,
     check_depth_table,
