@@ -95,6 +95,8 @@ def main():
 
     model, cfg = build_finetuned(a.config, ck, device=dev,
                                  overrides=[f"finetune.init_from={a.init_from}"] + list(a.override))
+    from eo.generate import uncached as UN
+    model = UN.for_decoding(model)       # M6: a MoR model decodes through UncachedMoR; any other model is unchanged
     # gen_s2=None: as before, this script reads only the real inputs (an L10 config's generated S2 dir is not opened)
     probe_ds = from_config(cfg, a.role, condition=CONDITIONS[0], gen_s2=None)
     idx = probe_ds.index_frame           # read once; each condition's dataset below reuses it
@@ -128,6 +130,12 @@ def main():
         why = refusal(cc, CACHE_TOL[a.autocast])
         if why:
             sys.exit(why)
+        if isinstance(model, UN.UncachedMoR):
+            # the uncached decode against ONE teacher-forced forward over the decoded sequence (UN.prefix_gate)
+            g = UN.prefix_gate(model, probe, ppos(probe.shape[0]), list(probe_ds.V.CLASS_IDS), 3, autocast=ac)
+            if not g["within"]:
+                sys.exit(f"MoR prefix gate: max |dlogit| {g['max_abs_logit_diff']:.3e} > {g['tol']:.3e}")
+            cc["mor_prefix_gate"] = {k: g[k] for k in ("max_abs_logit_diff", "tol", "within")}
 
         t0 = time.time()
         acc = {k: [] for k in ("greedy", "marginal", "sample_freq", "slot_mass")}

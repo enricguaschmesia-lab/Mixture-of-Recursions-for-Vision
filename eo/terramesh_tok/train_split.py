@@ -34,6 +34,8 @@ import subprocess
 import tarfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
@@ -254,6 +256,36 @@ def _get_range(url: str, lo: int, hi: int, tries: int = 6) -> bytes:
     raise AssertionError("unreachable")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Surface a 3xx as an HTTPError, so its Location can be read instead of followed."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _resolve(url: str, hops: int = 5) -> str:
+    """Where a Hugging Face resolve URL redirects to: a CDN URL signed for about an hour (51 min,
+    measured 2026-12-03). One HEAD request per hop; redirects within the same host are followed,
+    and the first one to another host is returned. A URL that does not redirect is returned as is.
+
+    HF counts every call to a resolve URL against a quota (anonymous: 3,000 per 5 min, its
+    `ratelimit-policy` header, read 2026-12-03). A ranged download that sent every chunk through
+    the resolve URL spent one call per 32 MB chunk, ~193,000 for the train split."""
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(hops):
+        try:
+            with opener.open(urllib.request.Request(url, method="HEAD"), timeout=60):
+                return url
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location") if e.code in (301, 302, 303, 307, 308) else None
+            if not loc:
+                raise
+            new = urllib.parse.urljoin(url, loc)
+            if urllib.parse.urlsplit(new).netloc != urllib.parse.urlsplit(url).netloc:
+                return new
+            url = new
+    raise IOError(f"more than {hops} redirects within one host: {url}")
+
+
 def _fetch(url: str, dest: Path, size: int, sha: str, tries: int = 6,
            conns: int = 1, chunk: int = 32 << 20) -> str:
     """Download url to dest, verifying size and sha256 on the fly. Returns the sha256.
@@ -261,7 +293,9 @@ def _fetch(url: str, dest: Path, size: int, sha: str, tries: int = 6,
     conns > 1 splits the file into `chunk`-sized HTTP Range requests, `conns` at a time. RCP's
     link to HF is throttled PER CONNECTION (measured 2026-10-25: ~6-17 MB/s each; 16 ranged
     connections 160 MB/s). Chunks are written and hashed in order through a window of
-    2 x conns, so nothing is re-read and memory stays bounded."""
+    2 x conns, so nothing is re-read and memory stays bounded. Each attempt resolves the URL
+    once (`_resolve`) and sends its chunks to the CDN URL it redirects to, so a retry after the
+    signature expires resolves afresh."""
     if dest.exists() and dest.stat().st_size == size and sha256_file(dest) == sha:
         return sha
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -271,17 +305,18 @@ def _fetch(url: str, dest: Path, size: int, sha: str, tries: int = 6,
         from itertools import islice
         for k in range(tries):
             try:
+                src = _resolve(url)
                 h = hashlib.sha256()
                 ranges = iter([(o, min(o + chunk, size) - 1) for o in range(0, size, chunk)])
                 with ThreadPoolExecutor(conns) as ex, open(part, "wb") as fh:
-                    window = deque(ex.submit(_get_range, url, lo, hi) for lo, hi in islice(ranges, 2 * conns))
+                    window = deque(ex.submit(_get_range, src, lo, hi) for lo, hi in islice(ranges, 2 * conns))
                     while window:
                         data = window.popleft().result()
                         fh.write(data)
                         h.update(data)
                         nxt = next(ranges, None)
                         if nxt is not None:
-                            window.append(ex.submit(_get_range, url, *nxt))
+                            window.append(ex.submit(_get_range, src, *nxt))
                 if part.stat().st_size != size or h.hexdigest() != sha:
                     raise IOError(f"{dest.name}: got {part.stat().st_size} B sha {h.hexdigest()[:12]}, "
                                   f"want {size} B sha {sha[:12]}")

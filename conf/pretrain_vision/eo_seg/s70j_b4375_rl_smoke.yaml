@@ -1,0 +1,21 @@
+# @package _global_
+#
+# Paper C flagship 2, M1's RL18 (docs/plans/paper_c_rl.md §5, "M1's implementation" item 3): the learning check on maps.
+# 32 pinned training patches (rl.samples, eo/scripts/rl_maps.py patches), 30 updates at M2's LR 9e-5, beta 0.05, K = 8,
+# batch 32 (8 x 4 accumulation): each update is one epoch of the 32, each patch in the view its epoch draws. A warm-up of
+# 2 updates, then constant; one save at the end; the KL guard off (as RL12). The counts are M0's train decode (rl.counts at
+# launch: 482 patches x K = 8 at view 0 from the same start; rl_maps.py counts-m0). Its control passes rl.control=perm. The
+# precision is gate RL17's decision (precision=bf16 at launch only if RL17 passed at bf16 on the A100). Differs from
+# s70j_b4375_rl in rl.kl_guard, rl.samples, rl.samples_sha256, the schedule and save_steps.
+defaults:
+  - s70j_b4375_rl
+  - _self_
+
+rl:
+  kl_guard: null
+  samples: /data/enric/reports/paper_c/rl/m1/rl18_patches.npz
+  samples_sha256: 7a09509aefb6d6c3ec51a83fd1ac9e16cdc1b5ebeaaa2b403cd1c4eac676c6d6
+num_train_steps: 30
+stop_steps: 30
+num_warmup_steps: 2
+save_steps: 30

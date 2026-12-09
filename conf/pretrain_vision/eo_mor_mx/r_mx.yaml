@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM R-mx — the random router on the mixture, seed 42 (docs/plans/mor_task_mixture.md: the cell's seed gap, B0 Step 6's
+# measurement, C3's random router). The diff from a_mx IN FULL: mor.rand_router true (no balancing term is computed).
+# Keep its full checkpoints at 990 and 1980 (optimizer, scheduler, RNG) for C3's transplants.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  rand_router: true

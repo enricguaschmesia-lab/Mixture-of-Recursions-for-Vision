@@ -1,0 +1,52 @@
+# @package _global_
+#
+# Paper C flagship 2, M2: RL on PASTIS-7's mIoU (docs/plans/paper_c_rl.md §3, §5 M1 and M2; 2026-12-05). Online RLOO
+# (eo/rl/map_trainer.MapRLTrainer, which pretrain.py selects under rl.enable with rl.task maps) from a p7j196 save (A2's
+# PASTIS-7 fine-tune on arm b4375_224, LoRA r16), on its 1,200 pinned training patches, each in the view the fine-tune's
+# key draws. K = 8 at temperature 1; the per-sample reward of eo/rl/reward.map_reward (choice 1, §9 item 10) at a window of
+# the last 1,200 decisions' counts; beta 0.05 against the start; sigma over 50 updates. An epoch is 1,184 inputs (37
+# updates of 32); 4 epochs = 148 updates (not 150: M1's implementation item 1), a warm-up of 7 (5%), then constant; a save
+# at each epoch's end; no evaluation during training (val is read only by M3's reads). Launch (one GPU; the start's run
+# seed is the run's seed):
+#   bash eo/scripts/train_eo.sh --arm rlm42 --config eo_seg/s70j_b4375_rl --gpu a100 --init-from <map-extended base> \
+#        finetune.continue_from=<p7j196 seed 42's checkpoint-925> rl.counts=<counts npz> rl.counts_sha256=<its sha256> \
+#        rl.kl_guard=<§9 item 11> [precision=bf16 only if gate RL17 passed at bf16 on the A100]
+# Differs from s70j_b4375 in: seg.eval_split, plateau_stop, finetune.continue_from, rl, precision, the LR and schedule,
+# save_steps, eval_on_start and the W&B project.
+defaults:
+  - s70j_b4375
+  - _self_
+
+seg:
+  eval_split: null                # no evaluation during training: val is read only by M3's reads
+plateau_stop:
+  enable: false                   # it needs an eval set; RL's LR is constant after the warm-up
+finetune:
+  continue_from: ???              # the start save: p7j196 seed 42's checkpoint-925 (seed 43's checkpoint-851)
+rl:
+  enable: true
+  task: maps
+  k: 8
+  beta: 0.05                      # BEN's
+  sigma_window: 50
+  control: null                   # null (RL), B (equal weights), perm (RL18's control); A is s70j_b4375_rl_ctlA
+  control_b_from: null            # control B: the RL run's rl_updates.jsonl
+  kl_guard: ???                   # open (§9 item 11): a map's KL sums 196 steps, so BEN's 1 nat a sample does not carry over
+  kl_guard_window: 10
+  counts: ???                     # eo/scripts/rl_maps.py counts: the start's K = 8 decode of the 1,200 in their epoch-0 views
+  counts_sha256: ???
+  samples: null                   # null: every pinned training patch (RL18's smoke names 32)
+  samples_sha256: null
+  tokenizer_root: null            # the frozen map tokenizer's root; null = eo.maps.frozen.FROZEN (lts4: the pushed copy)
+
+precision: fp32                   # gate RL17 decides (M1's implementation item 3): bf16 only if RL17 passed at bf16 on the
+                                  # A100; fp32 runs with full fp32 matmuls (the trainer refuses TF32)
+learning_rate: 9.0e-5             # 0.03 x the fine-tune's 3e-3 (§5 M2, §9 item 10: Enric, 5 Dec)
+num_train_steps: 148              # 4 epochs of 37 updates
+stop_steps: 148
+num_warmup_steps: 7               # 5%
+lr_scheduler_kwargs:
+  num_decay_steps: 0              # constant after the warm-up
+save_steps: 37                    # each epoch's end
+eval_on_start: false
+wandb_project: mor-eo-paperc-rl

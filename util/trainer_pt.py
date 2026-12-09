@@ -270,11 +270,32 @@ class EOTrainer(PerModalityLossMixin, Trainer):
 
 class MoRTrainer(PerModalityLossMixin, Trainer):
     def __init__(self, *args, cfg=None, **kwargs):
-        if cfg is not None and (cfg.get("training") or {}).get("loss_per_microbatch", False):
-            # The router's balancing and z losses divide by num_items_in_batch (model/mor_model), which a
-            # per-micro-batch loss withholds: EOTrainer only.
-            raise ValueError("training.loss_per_microbatch is for the vanilla arm (EOTrainer), not MoR")
+        # MoR task mixture (P0 M3, 2026-12-07; docs plan mor_task_mixture): `training.loss_per_microbatch` on a MoR run.
+        # Until then refused here, because the router's balancing and z terms divide by num_items_in_batch, which a
+        # per-micro-batch loss withholds. The token-choice layer now leaves both terms unscaled under that key (its
+        # eo_loss_per_microbatch, read from the same cfg), the model receives no num_items_in_batch, and training_step
+        # divides each micro-batch's total by the accumulation steps: each micro-batch weighs (mean CE + 0.1 B + 0.001 Z)/M.
+        # Expert-choice, the compute target and a compute_loss_func stay refused.
+        self.loss_per_microbatch = bool(cfg is not None and (cfg.get("training") or {}).get("loss_per_microbatch", False))
+        if self.loss_per_microbatch:
+            problems = []
+            if cfg.mor.get("type") != "token":
+                problems.append(f"mor.type {cfg.mor.get('type')!r} (token-choice only)")
+            if cfg.mor.token.get("balancing") not in ("loss",) and not cfg.mor.get("rand_router", False):
+                problems.append(f"mor.token.balancing {cfg.mor.token.get('balancing')!r} (loss only)")
+            if kwargs.get("compute_loss_func", None) is not None:
+                problems.append("a compute_loss_func (HF would not divide by the accumulation steps)")
+            if problems:
+                raise ValueError("training.loss_per_microbatch on a MoR run: " + "; ".join(problems))
         super().__init__(*args, **kwargs)
+        if self.loss_per_microbatch:
+            self.model_accepts_loss_kwargs = False
+            layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == "token"]
+            if not layers or not all(getattr(m, "eo_loss_per_microbatch", False) for m in layers):
+                raise ValueError("training.loss_per_microbatch: the model's MoR layer was not built with it "
+                                 "(its balancing and z terms would keep the per-token scaling)")
+        from eo.train.stream_losses import StreamLosses
+        self._streams = StreamLosses.from_cfg(cfg, self.args.device)    # Thread 1's per-stream training loss
         self.sam_tr_loss = torch.tensor(0.0).to(self.args.device)  # for logging sampling_loss from MoR
         self.sam_tr_acc = torch.tensor(0.0).to(self.args.device)  # for logging sampling_acc from MoR
         self.sam_tr_topk_acc = torch.tensor(0.0).to(self.args.device)  # for logging sampling_topk_acc from MoR
@@ -295,6 +316,14 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         self._eo_depth_setup()
         self._ct_setup()
         self._dt_setup()
+        self._mx_prepass_setup()
+
+    def log(self, logs, start_time=None):
+        """The per-stream drain (eo/train/stream_losses.py) on training log lines, as EOTrainer's (MoR task mixture)."""
+        if getattr(self, "_streams", None) is not None and isinstance(logs, dict) and "loss" in logs and not any(
+                k.startswith("eval_") for k in logs):
+            logs.update(self._streams.drain(self._nested_gather))
+        return super().log(logs, start_time)
 
     # ---- EO: per-update depth shares by modality (wave 1, 2026-11-11; Paper B plan, B1) ----------------------
     # B0 found that a learned router's allocation at one checkpoint is one draw (a tied modality swings whole
@@ -311,6 +340,25 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
     def _eo_depth_setup(self):
         self._eo_depth = None
         cfg = self.cfg
+        if (cfg.get("dataset") == "thread1_mix" and cfg.mor.get("enable", False)
+                and cfg.mor.get("type") == "token"):
+            # MoR task mixture (P0 M2, 2026-12-07): the same counts per (stream, class), the class key and the stream
+            # eo/routing/mx_classes.py's (label frame; stream read from each micro-batch's content). The layer counts
+            # n_streams x n_classes combined classes (stream-major); the line's "counts" is that flat list, and the
+            # header names "streams" and "stream_classes" so a reader reshapes it (n_streams, n_classes, Nr).
+            from eo.routing import mx_classes as MX
+            layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == "token"]
+            if len(layers) != 1:
+                raise ValueError(f"per-update depth shares need one token-choice MoR layer, found {len(layers)}")
+            self._eo_depth = {
+                "layer": layers[0],
+                "classes": [f"{s}/{c}" for s in MX.STREAMS for c in MX.CLASSES],
+                "streams": list(MX.STREAMS), "stream_classes": list(MX.CLASSES),
+                "mix": MX.MixKey(int(cfg.model_config.vocab_size)),
+                "n_rec": int(cfg.recursive.num_recursion), "acc": None, "soft": None, "started": False,
+                "delim": None, "pad": None,
+            }
+            return
         if not (cfg.get("dataset") == "terramesh_multimodal" and cfg.mor.get("enable", False)
                 and cfg.mor.get("type") == "token"):
             return
@@ -375,6 +423,13 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                     "frame": "label_mod: position t counted under the class of the token it predicts (t+1); "
                              "delim = a real token predicting BO/EO or padding; pad = padding; last position not counted",
                     "start_global_step": int(self.state.global_step) - 1, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
+                if d.get("mix") is not None:
+                    hdr["streams"], hdr["stream_classes"] = d["streams"], d["stream_classes"]
+                    hdr["frame"] += ("; MoR task mixture (eo/routing/mx_classes.py): classes are stream/class, stream-major, "
+                                     "reshape counts to (len(streams), len(stream_classes), num_recursion)")
+                    if getattr(self, "_mx", None) is not None:
+                        hdr["balancing_scope"] = "update: f_i from the update's router-only pre-pass (P0 M8); "\
+                                                 "prepass_mismatch = positions whose forward top-1 differed from it"
                 if soft is not None:
                     hdr["soft"] = ("per class, the sum over its counted positions of the router's soft expected depth "
                                    "sum_d d*p_d; divide by the class's counts for its mean (B1, 2026-11-15)")
@@ -393,7 +448,121 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             if ct is not None and ct["last"] is not None:
                 row["ct"] = ct["last"]
                 ct["last"] = None
+            mx = getattr(self, "_mx", None)
+            if mx is not None and mx["last"] is not None:      # P0 M8: the update's pre-pass, checked
+                row.update(mx["last"])
+                mx["last"] = None
             f.write(_json.dumps(row) + "\n")
+
+    # ---- EO: the update-level balancing load (MoR task mixture, P0 M8, 2026-12-07) -----------------------------------
+    # mor.token.balancing_scope "update": before an update's micro-batches train, a router-only pass over all of them
+    # (embedding, layer 0, the router; no gradient; stopped at the router as eo/routing/telemetry.capture_router does)
+    # counts the top-1 depth of every position, padding included as the layer's own bincount does. The MoR layer then
+    # takes its balancing f_i from that count (eo_update_counts) with each micro-batch's own mean probabilities, and
+    # compares its own top-1 with the pre-pass's position by position (eo_expect_top1 -> eo_top1_mismatch). The update's
+    # mismatch total goes into its depth_shares.jsonl line ("prepass_mismatch"); above MX_MISMATCH_MAX of the update's
+    # positions the run stops, since the count would then not be the forwards' load. One process only. Gate MX8.
+    MX_MISMATCH_MAX = 1e-3
+
+    def _mx_prepass_setup(self):
+        self._mx = None
+        cfg = self.cfg
+        scope = str(cfg.mor.token.get("balancing_scope", "micro_batch") or "micro_batch")
+        if scope == "micro_batch":
+            return
+        if scope != "update":
+            raise ValueError(f"mor.token.balancing_scope {scope!r}: micro_batch or update")
+        if self.args.world_size > 1:
+            raise ValueError("mor.token.balancing_scope update is gated on one process only")
+        layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == "token" and hasattr(m, "mor_router")]
+        if len(layers) != 1:
+            raise ValueError(f"mor.token.balancing_scope update needs one learned token-choice router, found {len(layers)}")
+        tok = cfg.mor.token
+        if tok.get("router_func", "softmax") != "softmax" or tok.get("balancing") != "loss" or float(cfg.mor.get("temp", 1.0)) != 1.0:
+            raise ValueError("mor.token.balancing_scope update mirrors softmax routing at temp 1 with balancing: loss")
+        if int(tok.get("bal_warmup_step", 0) or 0) > 0:
+            raise ValueError("mor.token.balancing_scope update with bal_warmup_step > 0")
+        self._mx = {"layer": layers[0], "queue": [], "mismatch": 0, "positions": 0, "last": None}
+
+    def _mx_prepass(self, model, batch_samples, n_skip: int):
+        """Count the update's top-1 load before its forwards (see above). `n_skip`: micro-batches HF will skip (resume)."""
+        mx = self._mx
+        layer = mx["layer"]
+        n_skip = int(max(n_skip, 0))
+        if n_skip >= len(batch_samples):
+            return
+        if n_skip:
+            raise RuntimeError(f"balancing_scope update: a resume that skips {n_skip} of an update's {len(batch_samples)} "
+                               "micro-batches (checkpoints are whole updates)")
+        if mx["queue"]:
+            raise RuntimeError(f"balancing_scope update: {len(mx['queue'])} pre-pass top-1s left from the last update")
+        import torch.nn.functional as F
+        from eo.routing.telemetry import _RouterDone
+        alpha = float(layer.cfg.mor.token.get("alpha", 1.0))
+        cap = {}
+
+        def hook(_m, _inputs, w):
+            probs = F.softmax(w, dim=-1) * alpha
+            cap["d"] = torch.topk(probs, 1, dim=-1, sorted=False).indices.squeeze(-1)
+            raise _RouterDone
+
+        handle = layer.mor_router.register_forward_hook(hook)
+        step0 = layer.training_step
+        counts = None
+        try:
+            with torch.no_grad():
+                for inputs in batch_samples:
+                    inp = {k: v for k, v in self._prepare_inputs(dict(inputs)).items()
+                           if k not in ("modality_ids", "labels")}
+                    cap.clear()
+                    try:
+                        with self.compute_loss_context_manager():
+                            model(**inp)
+                    except _RouterDone:
+                        pass
+                    if "d" not in cap:
+                        raise RuntimeError("balancing_scope update: the pre-pass never reached the router")
+                    d = cap["d"]
+                    mx["queue"].append(d)
+                    c = torch.bincount(d.reshape(-1), minlength=layer.num_recursion)
+                    counts = c if counts is None else counts + c
+        finally:
+            handle.remove()
+            layer.training_step = step0
+        layer.eo_update_counts = counts
+        mx["positions"] = int(counts.sum())
+        mx["mismatch_t"] = None
+
+    def _mx_before_forward(self):
+        mx = self._mx
+        if not mx["queue"]:
+            raise RuntimeError("balancing_scope update: a training forward with no pre-pass top-1 left for it")
+        mx["layer"].eo_expect_top1 = mx["queue"].pop(0)
+        mx["layer"].eo_top1_mismatch = None
+
+    def _mx_after_forward(self):
+        mx, layer = self._mx, self._mx["layer"]
+        layer.eo_expect_top1 = None
+        m, layer.eo_top1_mismatch = layer.eo_top1_mismatch, None
+        if m is None:
+            raise RuntimeError("balancing_scope update: the MoR layer compared no top-1 on a training forward")
+        mx["mismatch_t"] = m if mx.get("mismatch_t") is None else mx["mismatch_t"] + m
+
+    def _mx_end_update(self):
+        """After an update's optimizer step: its mismatch total, checked, and the counts cleared."""
+        mx = self._mx
+        if mx is None or mx["layer"].eo_update_counts is None:
+            return
+        if mx["queue"]:
+            raise RuntimeError(f"balancing_scope update: {len(mx['queue'])} pre-pass top-1s never met their forward")
+        mism = int(mx["mismatch_t"]) if mx.get("mismatch_t") is not None else 0
+        mx["last"] = {"prepass_mismatch": mism, "prepass_positions": mx["positions"],
+                      "update_counts": mx["layer"].eo_update_counts.tolist()}
+        mx["layer"].eo_update_counts = None
+        mx["mismatch_t"] = None
+        if mism > self.MX_MISMATCH_MAX * max(mx["positions"], 1):
+            raise RuntimeError(f"balancing_scope update: the forwards' top-1 differed from the pre-pass at {mism} of "
+                               f"{mx['positions']} positions (> {self.MX_MISMATCH_MAX:.0e}): the load is not the forwards'")
 
     # ---- EO: training under a fixed depth table (B1 Step 8, 2026-11-18; eo/train/depth_table.py) ---------------------
     # mor.token.depth_table: the MoR layer takes each position's depth from a per-modality table in place of the random
@@ -434,7 +603,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             dt["eval_idx"] += 1
             seed = DT.draw_seed(dt["seed"], "eval", dt["eval_idx"], dt["rank"])
         layer = dt["layer"]
-        layer.eo_table_slot, layer.eo_table_seed = DT.slot_key(modality_ids), seed
+        layer.eo_table_slot, layer.eo_table_seed = DT.slot_key_for(dt["table"], inputs, modality_ids), seed
         try:
             return model(**inputs)
         finally:
@@ -1076,6 +1245,8 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 update_step += 1
                 num_batches = args.gradient_accumulation_steps if update_step != (total_updates - 1) else remainder
                 batch_samples, num_items_in_batch = self.get_batch_samples(epoch_iterator, num_batches, args.device)
+                if getattr(self, "_mx", None) is not None:      # P0 M8: the update's load, before its forwards
+                    self._mx_prepass(model, batch_samples, steps_trained_in_current_epoch)
                 for i, inputs in enumerate(batch_samples):
                     step += 1
                     do_sync_step = (step + 1) % args.gradient_accumulation_steps == 0 or (step + 1) == steps_in_epoch
@@ -1466,14 +1637,23 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             self.update_metric(sampling_acc, key="sam_tr_acc")
             self.update_metric(sampling_topk_acc, key="sam_tr_topk_acc")
         
+        # P0 (MoR task mixture): under loss_per_microbatch each micro-batch's router terms are unscaled, so their logs
+        # take the update's mean, as the loss's (the cell's terms were already scaled by num_items_in_batch)
+        _per_mb = self.args.gradient_accumulation_steps if getattr(self, "loss_per_microbatch", False) else 1
         if self.cfg.mor.type == "token":
-            self.update_metric(balancing_loss, key="bal_tr_loss")
+            self.update_metric(balancing_loss if balancing_loss is None or _per_mb == 1 else balancing_loss / _per_mb,
+                               key="bal_tr_loss")
             self.update_metric(balancing_ratio, key="bal_tr_ratio")
         
-        self.update_metric(router_z_loss, key="router_z_loss")
+        self.update_metric(router_z_loss if router_z_loss is None or _per_mb == 1 else router_z_loss / _per_mb,
+                           key="router_z_loss")
 
         self._accumulate_per_modality(per_modality_loss, evaluating=False)
 
+        if getattr(self, "loss_per_microbatch", False):
+            # P0 (MoR task mixture): the logged loss is the update's mean of micro-batch mean CEs, as EOTrainer's;
+            # without this the log read 16x (the gradient was right: total_loss is divided above)
+            return (loss / self.args.gradient_accumulation_steps).detach()
         return loss.detach()
     
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
@@ -1496,10 +1676,23 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         # EO per-update depth shares: training forwards only (never an eval's), see _eo_depth_setup.
         eo_depth = self._eo_depth if (getattr(self, "_eo_depth", None) is not None and not return_outputs
                                       and model.training and modality_ids is not None) else None
+        # MoR task mixture: the micro-batch's stream (per-stream losses, P0 M4) and, under balancing_scope update, the
+        # pre-pass's top-1 for this forward (P0 M8). Training forwards only.
+        train_fwd = bool(model.training and not return_outputs)
+        stream = None
+        if getattr(self, "_streams", None) is not None and train_fwd:
+            stream = self._streams.classifier.classify(inputs["input_ids"])
+        mx = getattr(self, "_mx", None) if train_fwd else None
+        if mx is not None:
+            self._mx_before_forward()
         if eo_depth is not None:
             layer = eo_depth["layer"]
             layer.eo_n_classes = len(eo_depth["classes"])
-            layer.eo_position_class = self._eo_position_class(modality_ids, inputs["attention_mask"])
+            if eo_depth.get("mix") is not None:
+                _, layer.eo_position_class = eo_depth["mix"].stream_class(inputs["input_ids"], modality_ids,
+                                                                          inputs["attention_mask"])
+            else:
+                layer.eo_position_class = self._eo_position_class(modality_ids, inputs["attention_mask"])
             layer.eo_depth_counts = layer.eo_soft_by_class = layer.eo_soft_depth = layer.eo_router_entropy = None
             try:
                 outputs = self._dt_forward(model, inputs, modality_ids, True)
@@ -1532,6 +1725,8 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         else:
             outputs = self._dt_forward(model, inputs, modality_ids,
                                        bool(model.training and not return_outputs))
+        if mx is not None:
+            self._mx_after_forward()
 
         # Save past state if it exists
         # TODO: this needs to be fixed and made cleaner later.
@@ -1580,6 +1775,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             router_z_loss *= self.accelerator.num_processes
             
         per_modality_loss = self._per_modality_ce(outputs, labels_for_per_modality, modality_ids)
+        if stream is not None:      # the micro-batch's mean CE, as EOTrainer logs it (eo/train/stream_losses.py)
+            self._streams.add(stream, self._streams.microbatch_mean(
+                loss, labels_for_per_modality, None if self.loss_per_microbatch else num_items_in_batch))
 
         # ⚠ return_outputs is HF's contract, and it used to be ignored here.
         # Trainer.prediction_step does `loss, outputs = self.compute_loss(...,
@@ -1603,6 +1801,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             balancing_loss, balancing_ratio, router_z_loss, per_modality_loss)
 
     def _maybe_log_save_evaluate(self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time):
+        self._mx_end_update()           # P0 M8: the update's pre-pass checked and cleared, before its line is written
         self._eo_depth_flush()          # once per update: the depth shares of the update that just ended
         if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
             if is_torch_xla_available():

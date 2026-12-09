@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM A-mx with the UPDATE-LEVEL balancing load (P0 M8; D1, Enric 2026-12-05: "Smoke both variants"). The diff from a_mx
+# IN FULL: mor.token.balancing_scope update. Before each update's 16 forwards a router-only pre-pass counts every
+# position's top-1 depth over the whole update (padding included), and each micro-batch's balancing term takes f from
+# that count with its own mean probabilities (model/mor_model/token_choice_router.py, util/trainer_pt.py). P2 smokes it
+# beside a_mx; P2's pick rule decides which goes to the A100s. Gate: verify_mor_mx.py MX8.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  token:
+    balancing_scope: update

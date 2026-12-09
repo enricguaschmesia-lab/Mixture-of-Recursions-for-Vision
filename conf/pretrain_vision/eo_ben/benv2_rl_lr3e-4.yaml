@@ -1,0 +1,8 @@
+# @package _global_
+#
+# Paper C flagship 2, RL at LR 3.0e-4: R2's grid (docs/plans/paper_c_rl.md R2). Differs from benv2_rl in exactly learning_rate.
+defaults:
+  - benv2_rl
+  - _self_
+
+learning_rate: 3.0e-4

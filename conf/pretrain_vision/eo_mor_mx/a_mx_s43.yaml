@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM A-mx, seed 43 (docs/plans/mor_task_mixture.md). The diff from a_mx IN FULL: seed 43, and thread1.replay.record null.
+# The seed moves the init, the replay's draws and every task's order and views, as arm A's seed 43 did in the cell.
+# N6's temporal_data.json records seed 42, so the replay is not checked against it here; gate MX4 checks instead that
+# this run's replay settings equal N6's record in every key but the seed.
+defaults:
+  - a_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

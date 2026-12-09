@@ -1,0 +1,39 @@
+# @package _global_
+#
+# Gate MX4/MX2/MX8's smoke (eo/scripts/verify_mor_mx.py): an arm of the mixture through pretrain.py on a small card or
+# the CPU, 2 updates. Compose it AFTER the arm (`--config-name eo_mor_mx/<arm>` plus the overrides the gate passes), or
+# use it as a defaults entry. What changes, for the smoke only, as eo_thread1/m1_cpu_smoke changes M1:
+#   * thread1.tokens_cap 2,788 (one replay sequence of the longest kind, 1 PASTIS-7 example, 7 CloudSen12, 2 KuroSiwo,
+#     13 or 6 BEN): a 16,728-token micro-batch needs ~5 GiB for its fp32 logits alone at 85,680 ids, more than a
+#     12 GB card holds with the rest; the exposures are cut to a tenth so the tasks still fit;
+#   * the replay at one location (four dates) or one scene a micro-batch;
+#   * no loader workers, no evals, no W&B; it stops after 2 updates under the arm's LR schedule and saves after each.
+# Unchanged: the model, router, router losses, precision, the schedule's rules, the per-micro-batch loss.
+defaults:
+  - a_mx
+  - _self_
+
+thread1:
+  tokens_cap: 2788
+  replay:
+    record: null                # not N6's data any more (one location or scene a micro-batch)
+  tasks:
+    ben:
+      exposure: 24000
+    pastis:
+      exposure: 2842
+    cloudsen12:
+      exposure: 20000
+    kurosiwo:
+      exposure: 10800
+temporal:
+  stages:
+    - {dates: 4, locations: 1, epochs: null}
+  scenes_per_microbatch: 1
+dataloader_num_workers: 0
+stop_steps: 2
+save_steps: 1
+eval_on_start: false
+eval_steps: 3300
+logging_steps: 1
+wandb: false

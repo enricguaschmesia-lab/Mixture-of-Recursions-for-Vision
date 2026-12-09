@@ -1,0 +1,16 @@
+# @package _global_
+#
+# ARM V5-mx — the 5-layer vanilla on the mixture, seed 42 (the cell's B10c-5L-tr-NC: five layers at width 576 are the
+# 1 + 3 + 1 block's unique layers). The diff from a_mx IN FULL: model_config.num_hidden_layers 5, mor.enable false,
+# recursive.enable false, exactly the diff between arm_a10cb3trnc_mor and arm_b10c5trnc_vanilla. Trains under EOTrainer
+# with the same per-micro-batch loss.
+defaults:
+  - a_mx
+  - _self_
+
+model_config:
+  num_hidden_layers: 5
+mor:
+  enable: false
+recursive:
+  enable: false

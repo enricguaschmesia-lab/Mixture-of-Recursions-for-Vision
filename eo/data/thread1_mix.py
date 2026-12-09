@@ -596,8 +596,15 @@ def _check_run(cfg, tc: Thread1Config) -> Tuple[int, int, int]:
     steps = int(cfg.get("num_train_steps"))
     if steps > tc.updates:
         raise ValueError(f"num_train_steps {steps} > thread1.updates {tc.updates}: HF would serve the mixture again")
-    if (cfg.get("mor") or {}).get("enable") or (cfg.get("recursive") or {}).get("enable"):
-        raise ValueError("the Thread 1 mixture trains the vanilla arm (its per-micro-batch loss and N6's arm)")
+    # MoR task mixture (P0, 2026-12-07; docs plan mor_task_mixture): a token-choice MoR arm trains on the mixture too, since
+    # MoRTrainer and the token-choice layer honour training.loss_per_microbatch (gate verify_mor_mx.py MX3). Expert-choice
+    # and a recursive model without a router stay refused.
+    mor, rec = (cfg.get("mor") or {}), (cfg.get("recursive") or {})
+    if mor.get("enable") and (mor.get("type") != "token" or not rec.get("enable")):
+        raise ValueError("the Thread 1 mixture trains the vanilla arm or a token-choice MoR (mor.type token, recursive)")
+    if rec.get("enable") and not mor.get("enable"):
+        raise ValueError("the Thread 1 mixture trains the vanilla arm or a token-choice MoR, not a recursive model without "
+                         "a router")
     if (cfg.get("training") or {}).get("loss_per_microbatch", False) is not True:
         raise ValueError("the Thread 1 mixture weighs each micro-batch once: training.loss_per_microbatch must be true "
                          "(under HF's default every labelled token weighs alike, and BEN gets 0.26% of the gradient)")

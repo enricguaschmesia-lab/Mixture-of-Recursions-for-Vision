@@ -1,0 +1,22 @@
+# @package _global_
+#
+# Paper C flagship 2, R1's RL12 (docs/plans/paper_c_rl.md R1): the learning check. 64 RL training inputs (rl12_rows.npy;
+# ben.train_dev holds out every other training row), 50 updates at LR 3e-4 (the grid's top), beta 0.05, a warm-up of
+# 2 updates (5%), one save at the end. The counts are R2's (rl.counts at launch: the window holds R2's 18,000 inputs'
+# first decisions; preflight checks the counts held out only rows this run holds out too). Its control passes
+# rl.control=perm. Differs from benv2_rl in ben.train_dev, rl.train_dev_sha256, rl.kl_guard (off: RL12 ran before R2's
+# guard, and its KL reached 1.29 by design), the LR and the schedule.
+defaults:
+  - benv2_rl
+  - _self_
+
+ben:
+  train_dev: /data/enric/reports/paper_c/rl/rl12/rl12_holdout_rows.npy
+rl:
+  train_dev_sha256: f03fbecee6d0b2dd70715de9d29a63e1196759d93efff749adeb837263e1cace
+  kl_guard: null
+learning_rate: 3.0e-4
+num_train_steps: 50
+stop_steps: 50
+num_warmup_steps: 2
+save_steps: 50

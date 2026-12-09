@@ -20,6 +20,13 @@ hidden states of our decoder instead of a ViT's.
             the 224 canvas (PixelWiseModel's rescale)
   loss      pixel CE at native resolution: the 224 logits pooled to the native grid by eo/maps/decode.to_native (the
             render's adjoint; PASTIS 224 -> 128, CloudSen12's 224-px crops are native), void ignored on PASTIS.
+            `seg_head.loss` (Paper C flagship 2, A1; docs/plans/paper_c_rl.md §5): "ce" (the default, A2's Route C) or
+            "ce_lovasz", the CE plus the Lovász-softmax loss at weight 1 (eo/finetune/lovasz.py: Berman et al.'s
+            lovasz_softmax_flat, classes present, the micro-batch's non-void native pixels flattened), on the same
+            pooled logits, in fp32. The trainer's eval_loss is the same objective; at each eval SegHeadTrainer also
+            logs the views' pixel CE (eval_pixel_ce) and, for ce_lovasz, the Lovász term (eval_lovasz).
+  PASTIS-7  (A1 = A2's B2) the seven dated blocks, then the last date's S2 block again at Route A's map position; the
+            head reads that copy (copy_start 1,408; eo/data/seg_head_dataset.py).
 
 What trains: the recipe's LoRA adapters (eo/finetune/lora.py) at the run's learning_rate, and the head at seg_head.lr
 (SegHeadTrainer's second parameter group). The map rows are frozen: Route C writes no map token.
@@ -43,6 +50,7 @@ import torch.nn.functional as F
 from torch import nn
 
 LAYERS = (7, 14, 21, 29)
+LOSSES = ("ce", "ce_lovasz")      # seg_head.loss (A1)
 CHANNELS = (512, 256, 128, 64)
 COPY_START = 199                  # the second copy's first image token: [BO s1..s196 EO] is 0..197, its BO is 198
 GRID = 14
@@ -204,8 +212,11 @@ class SegHeadModel(nn.Module):
 
     def __init__(self, lm: nn.Module, n_classes: int, ignore: Optional[int], native: int,
                  layers: Sequence[int] = LAYERS, copy_start: int = COPY_START, channels: Sequence[int] = CHANNELS,
-                 dropout: float = 0.1, grid: int = GRID, canvas: int = CANVAS):
+                 dropout: float = 0.1, grid: int = GRID, canvas: int = CANVAS, loss: str = "ce"):
         super().__init__()
+        if loss not in LOSSES:
+            raise ValueError(f"seg_head.loss {loss!r}: one of {LOSSES}")
+        self.loss_kind = loss
         self.lm = lm
         self.config = lm.config                       # HF's Trainer reads model.config in places
         self.n_classes, self.ignore, self.native = int(n_classes), ignore, int(native)
@@ -215,6 +226,7 @@ class SegHeadModel(nn.Module):
             raise ValueError(f"layers {self.layers}: four hidden-state indices in 0..{n_layers}")
         self.head = UNetHead(int(lm.config.hidden_size), self.n_classes, channels, dropout, grid, canvas)
         self.eval_cm: Optional[torch.Tensor] = None
+        self.eval_terms: Optional[Dict[str, list]] = None     # per eval micro-batch: the pixel CE and the Lovász term
 
     def features(self, input_ids, attention_mask=None, position_ids=None) -> List[torch.Tensor]:
         out = self.lm.model(input_ids=input_ids, attention_mask=attention_mask, position_ids=position_ids,
@@ -237,10 +249,20 @@ class SegHeadModel(nn.Module):
         loss = None
         if seg_labels is not None:
             with torch.autocast(device_type=nat.device.type, enabled=False):
-                loss = F.cross_entropy(nat, seg_labels.long(),
-                                       ignore_index=self.ignore if self.ignore is not None else -100)
+                ce = F.cross_entropy(nat, seg_labels.long(),
+                                     ignore_index=self.ignore if self.ignore is not None else -100)
+                lov = None
+                if self.loss_kind == "ce_lovasz":
+                    from eo.finetune.lovasz import lovasz_softmax
+                    lov = lovasz_softmax(nat.float(), seg_labels, self.ignore)
+                loss = ce if lov is None else ce + lov
             if not self.training:                    # eval: the views' confusion matrix, read by SegHeadTrainer
                 self._accumulate(nat.detach(), seg_labels)
+                if self.eval_terms is None:
+                    self.eval_terms = {"ce": [], "lovasz": []}
+                self.eval_terms["ce"].append(float(ce.detach()))
+                if lov is not None:
+                    self.eval_terms["lovasz"].append(float(lov.detach()))
         return SegHeadOutput(loss=loss, logits=nat)
 
     @torch.no_grad()
@@ -280,13 +302,13 @@ def wrap_model(model: nn.Module, cfg, finetune_report: Optional[Dict] = None) ->
     t = P.TASKS[task]
     wrapped = SegHeadModel(model, t.n_classes, t.ignore, crop_native(task), layers=list(sh.get("layers", LAYERS)),
                            copy_start=int(sh.get("copy_start", COPY_START)), channels=list(sh.get("channels", CHANNELS)),
-                           dropout=float(sh.get("dropout", 0.1)))
+                           dropout=float(sh.get("dropout", 0.1)), loss=str(sh.get("loss", "ce") or "ce"))
     head_n = int(sum(p.numel() for p in wrapped.head.parameters()))
     lm_n = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
     rep = {"route": "C", "task": task, "n_classes": t.n_classes, "ignore": t.ignore,
            "native": crop_native(task), "layers": wrapped.layers, "copy_start": wrapped.copy_start,
            "channels": list(sh.get("channels", CHANNELS)), "dropout": float(sh.get("dropout", 0.1)),
-           "head_lr": float(sh.lr), "head_params": head_n, "lm_trainable_params": lm_n,
+           "head_lr": float(sh.lr), "loss": wrapped.loss_kind, "head_params": head_n, "lm_trainable_params": lm_n,
            "map_rows": "frozen", "trainable_params": head_n + lm_n}
     if finetune_report is not None:
         finetune_report["seg_head"] = rep
@@ -330,13 +352,21 @@ class SegHeadTrainer(_Base):
     def evaluate(self, *args, **kwargs):
         m = self.model
         m.eval_cm = None
+        m.eval_terms = None
         metrics = super().evaluate(*args, **kwargs)
         if m.eval_cm is not None:
             cm = m.eval_cm.double().numpy()
             from eo.eval.seg_routes import miou_of
             v = miou_of(cm, m.ignore)
             metrics["eval_miou_views"] = v
-            self.log({"eval_miou_views": v, "eval_pixel_acc_views": float(cm.trace() / max(cm.sum(), 1))})
+            extra = {"eval_miou_views": v, "eval_pixel_acc_views": float(cm.trace() / max(cm.sum(), 1))}
+            t = m.eval_terms or {}
+            if t.get("ce"):                          # the mean over eval micro-batches, as HF's eval_loss
+                extra["eval_pixel_ce"] = float(sum(t["ce"]) / len(t["ce"]))
+            if t.get("lovasz"):
+                extra["eval_lovasz"] = float(sum(t["lovasz"]) / len(t["lovasz"]))
+            metrics.update(extra)
+            self.log(extra)
         return metrics
 
 

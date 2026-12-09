@@ -510,8 +510,37 @@ def from_config(cfg, role: str, condition: str = "random", **kw) -> BenTokenData
             args["oversample"] = OmegaConf.to_container(ov) if OmegaConf.is_config(ov) else dict(ov)
         if bcfg.get("dihedral", None):
             args["dihedral"] = bcfg.get("dihedral")
+    # Paper C flagship 2 (2026-12-04, docs/plans/paper_c_rl.md R2): `ben.train_dev`, a row file. Its rows leave the
+    # training role, and the role "train_dev" serves them, as a held-out role (view 0, no oversampling). Unset, as in
+    # every earlier overlay, nothing here runs (gate RL11, eo/scripts/verify_rl.py).
+    td = bcfg.get("train_dev", None)
+    tr_role = bcfg.get("train_role", None) or "train"
+    if role == TRAIN_DEV_ROLE and not td:
+        raise ValueError("role train_dev needs ben.train_dev")
+    if td and role in (tr_role, TRAIN_DEV_ROLE) and "rows" not in kw:
+        if kw.get("index", None) is None:
+            kw["index"] = load_index(root, source)
+        role_rows = np.flatnonzero(kw["index"][tr_role].to_numpy(bool))
+        dev = load_train_dev(td)
+        if not np.isin(dev, role_rows).all():
+            raise ValueError(f"{td}: {int((~np.isin(dev, role_rows)).sum())} train-dev rows are not in role {tr_role}")
+        kw["rows"] = dev if role == TRAIN_DEV_ROLE else np.setdiff1d(role_rows, dev)
     args.update(kw)
     return BenTokenDataset(root=root, role=role, condition=condition, vocab=get_registry(cfg), source=source, **args)
+
+
+TRAIN_DEV_ROLE = "train_dev"
+
+
+def load_train_dev(path) -> np.ndarray:
+    """A train-dev row file (Paper C flagship 2): a 1-D .npy of sorted, unique index rows (it may be empty)."""
+    rows = np.load(str(path))
+    if rows.ndim != 1 or (rows.size and rows.dtype.kind not in "iu"):
+        raise ValueError(f"{path}: train-dev rows must be a 1-D integer array, got {rows.dtype} {rows.shape}")
+    rows = rows.astype(np.int64)
+    if rows.size and (np.diff(rows) <= 0).any():
+        raise ValueError(f"{path}: train-dev rows must be sorted and unique")
+    return rows
 
 
 class BenMixDataset(Dataset):

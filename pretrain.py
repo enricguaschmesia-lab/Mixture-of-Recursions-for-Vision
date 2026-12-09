@@ -107,6 +107,10 @@ def main(cfg: DictConfig):
 
     print("Loading dataset...")
     train_dataset = load_dataset_from_config(cfg)
+    if (cfg.get("rl") or {}).get("samples"):
+        # Paper C flagship 2, M1's RL18: a fixed set of training patches, before the epoch callback reads the epoch size
+        from eo.rl.maps import restrict_samples
+        restrict_samples(train_dataset, str(cfg.rl.samples), sha256=cfg.rl.get("samples_sha256", None))
     # Held-out evaluation split (Phase 3 D3.1/D3.2). None unless the EO config
     # names one via multimodal.eval_split, so the CLEVR path is untouched.
     eval_dataset = load_eval_dataset_from_config(cfg)
@@ -335,6 +339,10 @@ def main(cfg: DictConfig):
         trainer_cls = EOTrainer
         if (cfg.get("seg_head") or {}).get("enable"):
             from eo.finetune.seg_head import SegHeadTrainer as trainer_cls    # A2 Route C: the head's own LR group
+        if (cfg.get("rl") or {}).get("enable"):
+            from eo.rl.trainer import RLTrainer as trainer_cls    # Paper C flagship 2: online RLOO (docs: paper_c_rl)
+            if str(cfg.rl.get("task", "ben") or "ben") == "maps":
+                from eo.rl.map_trainer import MapRLTrainer as trainer_cls    # M1: the map reward (paper_c_rl §5)
         loss_kw = {}
         if ((cfg.get("ben") or {}).get("output", None) or "set") == "mil":
             # A4's P-M (docs/plans/a4_ben_v2_design.md): a pooled loss over aligned cells; every other run keeps HF's own

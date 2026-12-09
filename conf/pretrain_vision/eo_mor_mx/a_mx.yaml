@@ -1,0 +1,50 @@
+# @package _global_
+#
+# ARM A-mx — arm A's MoR recipe (eo_terramesh/arm_a10cb3trnc_mor: learned token-choice router on the 1 + 3 + 1
+# middle-cycle cell, balancing 0.1, z-loss 0.001, 3,300 updates, LR 3e-3 WSD, fp16) trained FROM SCRATCH on Paper C
+# Thread 1's task mixture (eo/data/thread1_mix.py: N6's replay, BEN v2, PASTIS-7, CloudSen12, KuroSiwo), seed 42.
+# Plan: docs/plans/mor_task_mixture.md (Part 2; P0's definitions, 2026-12-07). Gate: eo/scripts/verify_mor_mx.py.
+#
+# Composition: arm A's chain, then M1's (which brings N6's arm and the mixture), then this file, which puts arm A's
+# model, router and schedule back. MX4 asserts that the composed config differs from arm A's ONLY in the data keys:
+#   dataset thread1_mix, the thread1 / temporal blocks (N6's replay), multimodal.vocab nc, model_config.vocab_size
+#   85,680 (map_c), max_length 2,788, per-device batches 1 and total_batch_size 16 (one index = one micro-batch of at
+#   most 16,728 tokens, one stream), dataloader_prefetch_factor, fixed_eval_steps, training.loss_per_microbatch (each
+#   micro-batch weighs (mean CE + 0.1 B + 0.001 Z) / 16, P0 M3), pretrain_init null (from scratch), wandb_project.
+# The mixture over 3,300 updates: thread1.updates 3300 (exposures unchanged: 18,402 task micro-batches, 5 or 6 of each
+# update's 16 slots) and the replay from N6's draw epoch 0 (a run from step 0 reads N6's stream from its start).
+#
+#   P2 (workstation smoke) and P3/the waves (one lts4 A100) launch through eo/scripts/train_eo.sh, on Enric's go.
+
+defaults:
+  - /eo_terramesh/arm_a10cb3trnc_mor
+  - /eo_thread1/m1
+  - _self_
+
+# --- arm A's model, router, schedule and precision (M1's chain set N6's) -------------------------------------------
+model_config:
+  num_hidden_layers: 11
+  vocab_size: 85680             # map_c (eo/data/map_vocab_c.py)
+mor:
+  enable: true
+recursive:
+  enable: true
+learning_rate: 0.003
+num_train_steps: 3300
+stop_steps: 3300
+num_warmup_steps: 165
+lr_scheduler_kwargs:
+  num_decay_steps: 330
+save_steps: 330
+eval_steps: 165
+precision: fp16
+pretrain_init: null             # from scratch: no N6 start
+
+# --- the mixture over 3,300 updates ------------------------------------------------------------------------------------
+thread1:
+  updates: 3300
+  replay:
+    first_epoch: 0
+training:
+  loss_per_microbatch: true
+wandb_project: mor-eo-mormx

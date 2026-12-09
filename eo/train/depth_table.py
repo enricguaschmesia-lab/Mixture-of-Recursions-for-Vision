@@ -33,6 +33,13 @@ evaluation draws the same depths, and two tables at one seed share their uniform
 are paired draws). A position's depth is the first d with u < CDF_row[d].
 
 Gate W37 in eo/scripts/verify_phase3.py; preflight checks the block (`read_block`, `config_problems`). Runs in `.venv`.
+
+THE MIXTURE'S FRAME (MoR task mixture, P0 M5, 2026-12-07; docs plan mor_task_mixture). On dataset `thread1_mix` the
+rows are the mixture cell's nine slots (eo/routing/mx_classes.SLOTS: S2L2A, S1, DEM, NDVI, LULC, BEN, PASTIS,
+CLOUDSEN12, KUROSIWO). The image rows apply to that modality in every stream, BEN's to its class tokens, each map row to
+its task's codes, by the label frame; dates, task tokens, delimiters and padding take depth Nr. The key needs the input
+ids (a map code's task is its row's task token): `slot_key_for`. The table record (`identity`) of a mixture table also
+names its frame, so a cell checkpoint never resumes under a mixture table or the reverse. The cell's frame is unchanged.
 """
 from __future__ import annotations
 
@@ -69,6 +76,21 @@ def _plain(blk):
     return blk
 
 
+MIX_FRAME = "mixture"
+
+
+def frame_of(cfg) -> str:
+    """"cell" (the five slots, terramesh_multimodal) or "mixture" (the nine, thread1_mix)."""
+    return MIX_FRAME if _get(cfg, "dataset") == "thread1_mix" else "cell"
+
+
+def slots_of(frame: str):
+    if frame == MIX_FRAME:
+        from eo.routing import mx_classes as MX
+        return MX.SLOTS
+    return SLOTS
+
+
 def read_block(cfg) -> Optional[Dict]:
     """The table's settings, or None when `mor.token.depth_table` is absent. Raises ValueError.
 
@@ -88,15 +110,17 @@ def read_block(cfg) -> Optional[Dict]:
     n = int(_get(_get(cfg, "recursive") or {}, "num_recursion") or 0)
     if n < 2:
         raise ValueError(f"recursive.num_recursion {n}: a depth table needs at least two depths")
+    frame = frame_of(cfg)
+    slots = slots_of(frame)
     rows = _plain(blk["rows"])
     if not isinstance(rows, dict):
-        raise ValueError(f"mor.token.depth_table.rows must map the slots {list(SLOTS)} to rows")
-    extra, missing = sorted(set(rows) - set(SLOTS)), [s for s in SLOTS if s not in rows]
+        raise ValueError(f"mor.token.depth_table.rows must map the slots {list(slots)} to rows")
+    extra, missing = sorted(set(rows) - set(slots)), [s for s in slots if s not in rows]
     if extra or missing:
-        raise ValueError(f"mor.token.depth_table.rows must hold exactly the slots {list(SLOTS)} "
+        raise ValueError(f"mor.token.depth_table.rows must hold exactly the slots {list(slots)} "
                          f"(S1 covers S1GRD and S1RTC): unknown {extra}, missing {missing}")
     out_rows = {}
-    for s in SLOTS:
+    for s in slots:
         r = _plain(rows[s])
         if not isinstance(r, (list, tuple)) or len(r) != n:
             raise ValueError(f"mor.token.depth_table.rows.{s} must list {n} probabilities (depths 1..{n}), got {r!r}")
@@ -113,7 +137,10 @@ def read_block(cfg) -> Optional[Dict]:
     seed = blk["seed"]
     if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed < 2 ** 31:
         raise ValueError(f"mor.token.depth_table.seed {seed!r} must be an integer in [0, 2**31)")
-    return {"rows": out_rows, "gate": str(blk["gate"]), "seed": int(seed), "n": n}
+    out = {"rows": out_rows, "gate": str(blk["gate"]), "seed": int(seed), "n": n}
+    if frame == MIX_FRAME:          # the cell's dict stays exactly as it was
+        out["frame"], out["slots"] = frame, tuple(slots)
+    return out
 
 
 def config_problems(cfg, n_gpus: int = 1) -> list:
@@ -121,8 +148,10 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
     mor = _get(cfg, "mor") or {}
     tok = _get(mor, "token") or {}
     p = []
-    if _get(cfg, "dataset") != "terramesh_multimodal":
-        p.append(f"dataset {_get(cfg, 'dataset')!r}: the slots come from EO modality ids (terramesh_multimodal only)")
+    mixture = frame_of(cfg) == MIX_FRAME
+    if _get(cfg, "dataset") != "terramesh_multimodal" and not mixture:
+        p.append(f"dataset {_get(cfg, 'dataset')!r}: the slots come from EO modality ids (terramesh_multimodal, or "
+                 f"thread1_mix in the mixture's frame)")
     if not _get(mor, "enable") or _get(mor, "type") != "token":
         p.append("a token-choice MoR (mor.enable true, mor.type token)")
     if not _get(mor, "rand_router"):
@@ -130,6 +159,14 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
                  "its own choice to make")
     if int(_get(tok, "bal_warmup_step", 0) or 0) > 0:
         p.append("mor.token.bal_warmup_step > 0: it routes every token to the deepest depth and restarts on resume")
+    if mixture:
+        mc = _get(cfg, "model_config") or {}
+        try:
+            from eo.routing import mx_classes as MX
+            MX.MixKey(int(_get(mc, "vocab_size")))
+        except Exception as e:              # noqa: BLE001 - reported as a problem
+            p.append(f"the mixture's class key: {str(e).splitlines()[0]}")
+        return p
     active = list(_get(_get(cfg, "multimodal") or {}, "active_modalities") or [])
     if not active:
         p.append("multimodal.active_modalities is empty: the table needs the run's modalities")
@@ -142,7 +179,7 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
 
 def cdf(table: Dict) -> torch.Tensor:
     """(len(SLOTS), n) float64 cumulative rows, the last column exactly 1."""
-    c = torch.tensor([table["rows"][s] for s in SLOTS], dtype=torch.float64).cumsum(-1)
+    c = torch.tensor([table["rows"][s] for s in table.get("slots", SLOTS)], dtype=torch.float64).cumsum(-1)
     c[:, -1] = 1.0
     return c
 
@@ -165,6 +202,24 @@ def slot_key(modality_ids: torch.Tensor) -> torch.Tensor:
     out = torch.full_like(mids, -1)
     out[:, :-1] = pred
     return out
+
+
+_MIX_KEYS: Dict[int, object] = {}
+
+
+def slot_key_for(table: Dict, inputs, modality_ids: torch.Tensor) -> torch.Tensor:
+    """The slot key in the table's frame: the cell's `slot_key(modality_ids)`, or the mixture's
+    (eo/routing/mx_classes.MixKey.table_slot_key), which needs the batch's input_ids and attention_mask."""
+    if table.get("frame", "cell") != MIX_FRAME:
+        return slot_key(modality_ids)
+    from eo.routing import mx_classes as MX
+    ids = inputs["input_ids"]
+    V = int(table.get("vocab_size", 0)) or None
+    key = _MIX_KEYS.get(V)
+    if key is None:
+        from eo.data import map_vocab as MV
+        key = _MIX_KEYS.setdefault(V, MX.MixKey(V or MV.TOTAL_VOCAB_SIZE_C))
+    return key.table_slot_key(ids, modality_ids, inputs["attention_mask"])
 
 
 def draw_seed(seed: int, *parts) -> int:
@@ -191,8 +246,11 @@ TRANSPLANT = "transplant.json"
 
 def identity(table: Dict) -> Dict:
     """What defines a table run's draws: its rows, gate and seed (a resume that changes any of them is refused)."""
-    return {"rows": {s: [float(v) for v in table["rows"][s]] for s in SLOTS}, "gate": table["gate"],
-            "seed": int(table["seed"])}
+    out = {"rows": {s: [float(v) for v in table["rows"][s]] for s in table.get("slots", SLOTS)}, "gate": table["gate"],
+           "seed": int(table["seed"])}
+    if table.get("frame", "cell") == MIX_FRAME:
+        out["frame"] = MIX_FRAME
+    return out
 
 
 def write_record(ckpt_dir, table: Dict, global_step: int, origin: str) -> None:

@@ -57,6 +57,8 @@ def sample(model, prompts, target, *, temperature, top_p, seed, position_ids=Non
     `position_ids` (B, L): the prompt's positions; generated tokens follow at +1 each (module
     docstring). None: the model's default positions, as every result before the temporal stage."""
     off, size = slot(target) if slot_range is None else slot_range
+    from eo.generate.uncached import refuse_mor
+    refuse_mor(model, "cached.sample")       # M6: a MoR model decodes through UncachedMoR
     out = model(input_ids=prompts, use_cache=True, logits_to_keep=1, **_pos(position_ids))
     cache, logits = out.past_key_values, out.logits[:, -1, :].float()
     g = torch.Generator(device=prompts.device).manual_seed(int(seed))
@@ -98,6 +100,8 @@ def cache_check(model, prompts: torch.Tensor, continuation: torch.Tensor, *,
     (`max_ulp_diff`, eo/eval/ben.py's CACHE_ULPS rule)."""
     from eo.eval.ben import rounding_step
     n = int(continuation.shape[1])
+    from eo.generate.uncached import refuse_mor
+    refuse_mor(model, "cached.cache_check")       # M6: a MoR model decodes through UncachedMoR
     lattice = position_ids is not None
     if decode_offset and not lattice:
         raise ValueError("decode_offset moves explicit positions: pass position_ids")

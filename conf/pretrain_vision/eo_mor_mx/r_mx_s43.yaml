@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM R-mx, seed 43. The diff from r_mx IN FULL: seed 43, thread1.replay.record null (see a_mx_s43.yaml).
+defaults:
+  - r_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

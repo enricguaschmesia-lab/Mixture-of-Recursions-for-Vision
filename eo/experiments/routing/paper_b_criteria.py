@@ -139,6 +139,8 @@ ARMS = {
 
 def load_run(run_dir: Path):
     classes, steps, counts = DS.load(Path(run_dir) / "depth_shares.jsonl")
+    if any("/" in c for c in classes):      # MoR task mixture (P0 M7): stream/class rows, read with read-mx
+        raise SystemExit(f"{run_dir}: a MoR task mixture's depth shares (stream/class classes); read it with read-mx")
     return classes, steps, counts
 
 
@@ -198,29 +200,33 @@ def c2_run(classes, steps, counts) -> dict:
     for m in IMG:
         xa = per_update_depth(classes, steps, counts, m, *C2_A)
         xb = per_update_depth(classes, steps, counts, m, *C2_B)
-        na, nb = len(xa) // C2_BLOCK, len(xb) // C2_BLOCK
-        if na < 2 or nb < 2:
-            out[m] = {"state": "undetermined", "why": f"too few blocks ({na}, {nb})"}
-            continue
-        ba = xa[:na * C2_BLOCK].reshape(na, C2_BLOCK).mean(1)
-        bb = xb[:nb * C2_BLOCK].reshape(nb, C2_BLOCK).mean(1)
-        diff = float(xb.mean() - xa.mean())
-        sa, sb = ba.std(ddof=1) / math.sqrt(na), bb.std(ddof=1) / math.sqrt(nb)
-        se = math.sqrt(sa * sa + sb * sb)
-        if se == 0:
-            df, h = float("inf"), 0.0
-        else:
-            df = se ** 4 / ((sa ** 4) / (na - 1) + (sb ** 4) / (nb - 1)) if sa > 0 or sb > 0 else float("inf")
-            h = t_quantile(0.975, df) * se
-        lo, hi = diff - h, diff + h
-        state = ("stable" if -C2_BAND < lo and hi < C2_BAND else
-                 "unstable" if lo > C2_BAND or hi < -C2_BAND else "undetermined")
-        out[m] = {"diff": diff, "lo": lo, "hi": hi, "blocks": [na, nb], "df": df, "state": state,
-                  "depth_a": float(xa.mean()), "depth_b": float(xb.mean())}
+        out[m] = _c2_interval(xa, xb)
     states = [out[m]["state"] for m in IMG]
     out["verdict"] = ("stable" if all(s == "stable" for s in states) else
                       "unstable" if "unstable" in states else "undetermined")
     return out
+
+
+def _c2_interval(xa, xb) -> dict:
+    """C2 for one slot's per-update depths in 1980-2640 (xa) and 2970-3300 (xb): the batch-means interval."""
+    na, nb = len(xa) // C2_BLOCK, len(xb) // C2_BLOCK
+    if na < 2 or nb < 2:
+        return {"state": "undetermined", "why": f"too few blocks ({na}, {nb})"}
+    ba = xa[:na * C2_BLOCK].reshape(na, C2_BLOCK).mean(1)
+    bb = xb[:nb * C2_BLOCK].reshape(nb, C2_BLOCK).mean(1)
+    diff = float(xb.mean() - xa.mean())
+    sa, sb = ba.std(ddof=1) / math.sqrt(na), bb.std(ddof=1) / math.sqrt(nb)
+    se = math.sqrt(sa * sa + sb * sb)
+    if se == 0:
+        df, h = float("inf"), 0.0
+    else:
+        df = se ** 4 / ((sa ** 4) / (na - 1) + (sb ** 4) / (nb - 1)) if sa > 0 or sb > 0 else float("inf")
+        h = t_quantile(0.975, df) * se
+    lo, hi = diff - h, diff + h
+    state = ("stable" if -C2_BAND < lo and hi < C2_BAND else
+             "unstable" if lo > C2_BAND or hi < -C2_BAND else "undetermined")
+    return {"diff": diff, "lo": lo, "hi": hi, "blocks": [na, nb], "df": df, "state": state,
+            "depth_a": float(xa.mean()), "depth_b": float(xb.mean())}
 
 
 def cell_costs(cell: str):
@@ -304,7 +310,7 @@ def c4_controls(dm: dict, mean: dict, w_grd: float, w_slot: np.ndarray) -> tuple
 
 # ------------------------------------------------------------------------------------------------ read an arm
 
-def read_arm(name: str) -> int:
+def read_arm(name: str, out_dir: Path = None) -> int:
     check_t()
     arm = ARMS[name]
     costs, mean, w_grd, w_slot = cell_costs(arm["cell"])
@@ -431,9 +437,10 @@ def read_arm(name: str) -> int:
     if not all(ctl.values()):
         print("A CONTROL FAILED: nothing written")
         return 1
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"{name}.txt").write_text(text + "\n")
-    (OUT / f"{name}.json").write_text(json.dumps({
+    out_dir = OUT if out_dir is None else Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{name}.txt").write_text(text + "\n")
+    (out_dir / f"{name}.json").write_text(json.dumps({
         "arm": name, "label": arm["label"], "cell": arm["cell"], "runs": {k: str(v) for k, v in arm["runs"].items()},
         "controls": ctl, "verdicts": verdicts, "signals": signals, "success": success,
         "passes_all_rule_2026_11_15": old_rule,
@@ -540,17 +547,374 @@ def self_test() -> int:
     return 0 if ok else 1
 
 
+# ------------------------------------------------------------------------------------------------ the MoR task mixture
+# P0 M7 (docs/plans/mor_task_mixture.md, 2026-12-07). A mixture run's depth_shares.jsonl (util/trainer_pt.py, dataset
+# thread1_mix) counts per (stream, class): its header names "streams" and "stream_classes", and each row's counts are the
+# flat stream-major list, reshaped (n_streams, n_classes, Nr). The criteria are read on the NINE primary slots of
+# eo/routing/mx_classes.py (S2L2A, S1 = S1GRD + S1RTC, DEM, NDVI, LULC on stream single; BEN on ben1 + ben2; each map on
+# its own stream), pooled by COUNTS, with the cell's windows and rules: C1 rho >= 0.9 and every |d| <= 0.3 over the nine
+# slots in plateau and late; C2 per slot by the same batch means. C3 is not measured from depth shares. C4 needs the
+# mixture cell's cost table (B0 Step 6's measurement on R-mx), which does not exist: "not available". The image classes
+# of the other streams are reported beside, descriptive only.
+
+def load_mx_run(run_dir: Path):
+    """(streams, classes, steps (T,), counts (T, n_streams, n_classes, Nr), extra) of a mixture run. Refuses a cell file.
+    extra: the update-level pre-pass's mismatch total and positions, when the rows carry them."""
+    path = Path(run_dir) / "depth_shares.jsonl"
+    hdr = None
+    mism = pos = 0
+    n_pre = 0
+    for line in path.read_text().splitlines():
+        r = json.loads(line)
+        if "header" in r:
+            h = r["header"]
+            if "streams" not in h or "stream_classes" not in h:
+                raise SystemExit(f"{path}: not a MoR task mixture's depth shares (no streams in its header); read the cell "
+                                 f"with `read`")
+            if hdr is not None and (h["streams"], h["stream_classes"]) != (hdr["streams"], hdr["stream_classes"]):
+                raise SystemExit(f"{path}: a later header changes the streams or classes")
+            hdr = h
+        elif "prepass_mismatch" in r:
+            mism += int(r["prepass_mismatch"])
+            pos += int(r.get("prepass_positions", 0))
+            n_pre += 1
+    if hdr is None:
+        raise SystemExit(f"{path}: no header")
+    classes, steps, counts = DS.load(path)
+    S_, C_ = list(hdr["streams"]), list(hdr["stream_classes"])
+    if classes != [f"{s}/{c}" for s in S_ for c in C_]:
+        raise SystemExit(f"{path}: its flat classes are not streams x stream_classes, stream-major")
+    counts = counts.reshape(len(steps), len(S_), len(C_), counts.shape[-1])
+    return S_, C_, steps, counts, {"prepass_mismatch": mism, "prepass_positions": pos, "prepass_updates": n_pre}
+
+
+def mx_slot_counts(streams, classes, counts, slot_of=None) -> tuple:
+    """(T, 9, Nr) counts of the nine primary slots, pooled by eo/routing/mx_classes.primary_slot on the NAMES in the
+    file's header, and the beside cells {"<stream>/<slot>": (T, Nr)}: each image slot in each other stream.
+    `slot_of(stream, cls)` replaces primary_slot (the self-test's control only)."""
+    from eo.routing import mx_classes as MX
+    slot_of = MX.primary_slot if slot_of is None else slot_of
+    T, Nr = counts.shape[0], counts.shape[-1]
+    out = np.zeros((T, len(MX.SLOTS), Nr))
+    beside = {}
+    for si, s in enumerate(streams):
+        for ci, c in enumerate(classes):
+            p = slot_of(s, c)
+            if p is not None:
+                out[:, MX.SLOTS.index(p)] += counts[:, si, ci]
+            elif s != "single" and c in MX.IMAGE:
+                k = f"{s}/{'S1' if c in ('S1GRD', 'S1RTC') else c}"
+                beside[k] = beside.get(k, np.zeros((T, Nr))) + counts[:, si, ci]
+    return out, beside
+
+
+def mx_mixes(slots, steps, sc, a, b) -> dict:
+    """{slot: time-mean shares (Nr,)} over updates a..b, as `mixes` reads a modality."""
+    sel = (steps >= a) & (steps <= b)
+    out = {}
+    for k, m in enumerate(slots):
+        c = sc[sel, k, :]
+        tot = c.sum(1)
+        ok = tot > 0
+        if ok.sum():
+            out[m] = (c[ok] / tot[ok, None]).mean(0)
+    return out
+
+
+def mx_per_update_depth(sc, steps, k, a, b):
+    sel = (steps >= a) & (steps <= b)
+    c = sc[sel, k, :]
+    tot = c.sum(1)
+    ok = tot > 0
+    return (c[ok] / tot[ok, None] * np.arange(1, c.shape[1] + 1)).sum(1)
+
+
+def _meanabs_perm(a, b) -> tuple:
+    """The mean |difference| and the fraction of b's relabellings at least as close (exact, up to 9 slots)."""
+    a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+    obs = float(np.abs(a - b).mean())
+    null = np.abs(a[None, :] - b[S._perms(len(b))]).mean(1)
+    return obs, float(np.mean(null <= obs + 1e-12))
+
+
+def c1_pair_mx(da: dict, db: dict, slots, windows) -> dict:
+    """C1 for one pair over the given slots: rho (exact p), max and mean |d|, per window; passes in C1_WINDOWS."""
+    out = {}
+    for w in windows:
+        if not all(m in da[w] and m in db[w] for m in slots):
+            out[w] = {"passes": False, "why": "a slot with no positions in this window"}
+            continue
+        a = [depth(da[w][m]) for m in slots]
+        b = [depth(db[w][m]) for m in slots]
+        mad, pm = _meanabs_perm(a, b)
+        rho = S.spearman(a, b)
+        mx = float(np.max(np.abs(np.subtract(a, b))))
+        out[w] = {"rho": rho, "p": S.exact_p(a, b), "max_abs": mx, "mean_abs": mad, "p_mean_abs": pm,
+                  "passes": bool(rho >= C1_RHO - 1e-12 and mx <= C1_BAND + 1e-12), "depth_a": a, "depth_b": b}
+    out["passes"] = all(out[w]["passes"] for w in C1_WINDOWS if w in out)
+    return out
+
+
+def c2_run_mx(slots, steps, sc) -> dict:
+    out = {}
+    for k, m in enumerate(slots):
+        out[m] = _c2_interval(mx_per_update_depth(sc, steps, k, *C2_A), mx_per_update_depth(sc, steps, k, *C2_B))
+    states = [out[m]["state"] for m in slots]
+    out["verdict"] = ("stable" if all(s == "stable" for s in states) else
+                      "unstable" if "unstable" in states else "undetermined")
+    return out
+
+
+def read_mx(runs, tag: str, out_dir: Path, router_forms: int = 1, injects_per_modality: bool = False) -> int:
+    """The criteria on a mixture arm's runs (one per seed). Writes <out_dir>/<tag>.{txt,json}; exit 1 if a control fails."""
+    from eo.routing import mx_classes as MX
+    check_t()
+    slots = list(MX.SLOTS)
+    data, dm, beside, extra = {}, {}, {}, {}
+    for d in runs:
+        t = Path(d).name
+        if t in data:
+            raise SystemExit(f"two runs named {t}")
+        streams, classes, steps, counts, ex = load_mx_run(d)
+        sc, bs = mx_slot_counts(streams, classes, counts)
+        data[t], extra[t] = (steps, sc), ex
+        dm[t] = {w: mx_mixes(slots, steps, sc, *ab) for w, ab in WINDOWS.items()}
+        beside[t] = {}
+        for k, x in bs.items():
+            dk = {w: mx_mixes([k], steps, x[:, None, :], *ab) for w, ab in WINDOWS.items()}
+            dk = {w: depth(v[k]) for w, v in dk.items() if v}
+            if dk:                          # a cell with no positions in any window is left out
+                beside[t][k] = dk
+    tags = list(data)
+    if not tags:
+        raise SystemExit("read-mx: no runs")
+    L = [f"Paper B criteria on the MoR task mixture, arm {tag}; nine primary slots {slots}",
+         f"  runs: " + ", ".join(f"{t} ({d})" for t, d in zip(tags, runs)),
+         "  slots pooled by counts: image slots on stream single (S1 = S1GRD + S1RTC), BEN on ben1 + ben2, each map on "
+         "its own stream (eo/routing/mx_classes.py)"]
+    for t in tags:
+        if extra[t]["prepass_updates"]:
+            L.append(f"  {t}: update-level pre-pass on {extra[t]['prepass_updates']} updates, top-1 mismatch "
+                     f"{extra[t]['prepass_mismatch']} of {extra[t]['prepass_positions']} positions")
+    ctl = {}
+    selfp = c1_pair_mx(dm[tags[0]], dm[tags[0]], slots, WINDOWS)
+    ctl["c1_self_passes"] = bool(selfp["passes"] and all(abs(selfp[w]["rho"] - 1) < 1e-12 and selfp[w]["max_abs"] == 0
+                                                         for w in C1_WINDOWS))
+    if len(tags) > 1:
+        shifted = {w: {m: dm[tags[1]][w][slots[(i + 1) % len(slots)]] for i, m in enumerate(slots)} for w in WINDOWS}
+        ctl["c1_shifted_fails"] = not c1_pair_mx(dm[tags[0]], shifted, slots, WINDOWS)["passes"]
+    ctl["c2_synthetic"] = c2_synthetic_ok()
+    L.append("  controls: " + ", ".join(f"{k} {'holds' if v else 'FAILS'}" for k, v in ctl.items()))
+
+    pairs = {f"{a}|{b}": c1_pair_mx(dm[a], dm[b], slots, WINDOWS) for a, b in itertools.combinations(tags, 2)}
+    n_seeds = len(tags)
+    all_pairs = bool(pairs) and all(p["passes"] for p in pairs.values())
+    c1 = ("not measured (one seed)" if n_seeds < 2 else
+          "pass" if all_pairs and n_seeds >= 3 and router_forms >= 2 else
+          f"screen pass ({n_seeds} seeds, {router_forms} router form{'s' if router_forms > 1 else ''}; the criterion "
+          f"asks 3 and 2)" if all_pairs else "fail")
+    L.append(f"\n  C1 reproducible: {c1.upper()}  (rule: rho >= {C1_RHO} and every |d| <= {C1_BAND}, nine slots, in "
+             f"{' and '.join(C1_WINDOWS)})")
+    for k, p in pairs.items():
+        for w in WINDOWS:
+            r = p[w]
+            if "rho" not in r:
+                L.append(f"    {k:28s} {w:8s} {r['why']}")
+                continue
+            L.append(f"    {k:28s} {w:8s} rho {r['rho']:+.2f} (p {r['p']:.3f})  max|d| {r['max_abs']:.3f}  mean|d| "
+                     f"{r['mean_abs']:.3f} (p {r['p_mean_abs']:.3f})"
+                     + (f"  -> {'passes' if r['passes'] else 'fails'}" if w in C1_WINDOWS else ""))
+        if "depth_a" in p["plateau"]:
+            L.append("      depths, plateau: " + "  ".join(f"{m} {a:.2f}/{b:.2f}" for m, a, b in
+                                                       zip(slots, p["plateau"]["depth_a"], p["plateau"]["depth_b"])))
+    c2r = {t: c2_run_mx(slots, *data[t]) for t in tags}
+    c2 = ("pass" if all(r["verdict"] == "stable" for r in c2r.values()) else
+          "fail" if any(r["verdict"] == "unstable" for r in c2r.values()) else "undetermined")
+    L.append(f"\n  C2 stable: {c2.upper()}  (rule: 2970-3300 minus 1980-2640 time-mean depth, 95% interval by batch "
+             f"means of {C2_BLOCK} updates, inside +-{C2_BAND}, every slot)")
+    for t, r in c2r.items():
+        L.append(f"    {t:14s} {r['verdict']:12s} " + "  ".join(
+            (f"{m} {r[m]['diff']:+.3f} [{r[m]['lo']:+.3f}, {r[m]['hi']:+.3f}] {r[m]['state'][0].upper()}"
+             if "diff" in r[m] else f"{m} {r[m]['state']}") for m in slots))
+    c3 = "not measured"
+    L.append("\n  C3 worth it after retraining: NOT MEASURED (against R-mx, U2-mx and V5-mx by more than the mixture "
+             "cell's seed gap, on E1 and the pooled task val CE; not readable from depth shares)")
+    c4 = "not available (no cost table for the mixture cell: B0 Step 6's measurement on R-mx)"
+    L.append(f"\n  C4 meaningful, a SIGNAL: {c4.upper()}")
+    c5 = "n/a" if not injects_per_modality else "not measured"
+    L.append(f"\n  C5 discovered, not imposed: {c5.upper()}")
+    L.append("\n  BESIDE (descriptive): image slots in the other streams, time-mean depth per window")
+    for t in tags:
+        for k in sorted(beside[t]):
+            L.append(f"    {t:14s} {k:22s} " + "  ".join(f"{w} {v:.2f}" for w, v in beside[t][k].items()))
+    verdicts = {"C1": c1, "C2": c2, "C3": c3, "C5": c5}
+    signals = {"C4": c4}
+    success = all(verdicts[k] == "pass" for k in ("C1", "C2", "C3")) and c5 in ("pass", "n/a")
+    L.append(f"\n  VERDICTS (success needs C1, C2 and C3, and C5 where it applies): {verdicts}; success: {success}")
+    L.append(f"  SIGNALS (read and reported, never a condition): {signals}")
+    text = "\n".join(L)
+    print(text)
+    if not all(ctl.values()):
+        print("A CONTROL FAILED: nothing written")
+        return 1
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    (out_dir / f"{tag}.txt").write_text(text + "\n")
+    (out_dir / f"{tag}.json").write_text(json.dumps({
+        "arm": tag, "frame": "mixture", "slots": slots, "runs": {t: str(d) for t, d in zip(tags, runs)},
+        "controls": ctl, "verdicts": verdicts, "signals": signals, "success": success, "c1": pairs, "c2": c2r,
+        "time_means": {t: {w: {m: dm[t][w][m].tolist() for m in dm[t][w]} for w in WINDOWS} for t in tags},
+        "beside": beside, "prepass": extra, "windows": {w: list(ab) for w, ab in WINDOWS.items()},
+    }, indent=1, default=float))
+    return 0
+
+
+def _write_mx_file(path: Path, table, n=3300, per=600, seed=0, drift=None, ben1_s2=None, streams=None, classes=None):
+    """A synthetic mixture depth_shares.jsonl: table {slot: shares}; drift (slot, step, shares); ben1_s2: shares put on
+    stream ben1's S2L2A class (the wrong-stream control)."""
+    from eo.routing import mx_classes as MX
+    streams = list(MX.STREAMS) if streams is None else streams
+    classes = list(MX.CLASSES) if classes is None else classes
+    rng = np.random.default_rng(seed)
+    cells = MX.primary_cells()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w") as f:
+        f.write(json.dumps({"header": {"classes": [f"{s}/{c}" for s in streams for c in classes], "num_recursion": 3,
+                                       "streams": streams, "stream_classes": classes}}) + "\n")
+        for t in range(1, n + 1):
+            c = np.zeros((len(streams), len(classes), 3), dtype=np.int64)
+            for slot, p in table.items():
+                p = np.asarray(drift[2] if drift and slot == drift[0] and t >= drift[1] else p, dtype=np.float64)
+                for si, ci in cells[slot]:
+                    c[si, ci] = rng.multinomial(per, p / p.sum())
+            c[MX.STREAM_INDEX["single"], MX.CLASS_INDEX["delim"]] = [0, 0, 24]
+            if ben1_s2 is not None:
+                c[MX.STREAM_INDEX["ben1"], MX.CLASS_INDEX["S2L2A"]] = rng.multinomial(per, ben1_s2)
+            f.write(json.dumps({"step": t, "counts": c.reshape(-1, 3).tolist()}) + "\n")
+
+
+#: a nine-slot table with distinct depths: 1.2 2.6 2.3 2.0 2.8 1.6 2.95 1.45 2.15
+MX_DISTINCT = {"S2L2A": [0.9, 0.0, 0.1], "S1": [0.0, 0.4, 0.6], "DEM": [0.0, 0.7, 0.3], "NDVI": [0.2, 0.6, 0.2],
+               "LULC": [0.0, 0.2, 0.8], "BEN": [0.6, 0.2, 0.2], "PASTIS": [0.0, 0.05, 0.95],
+               "CLOUDSEN12": [0.65, 0.25, 0.1], "KUROSIWO": [0.15, 0.55, 0.3]}
+
+
+def self_test_mx(tmp: Path) -> int:
+    """M7's checks, each control failing as it must. Prints a JSON summary (name, ok, detail); exit 0 iff all hold."""
+    from eo.routing import mx_classes as MX
+    check_t()
+    res = []
+
+    def rec(name, ok, detail):
+        res.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    tmp = Path(tmp)
+    a, b = tmp / "mx_s42", tmp / "mx_s43"
+    _write_mx_file(a / "depth_shares.jsonl", MX_DISTINCT, seed=1)
+    _write_mx_file(b / "depth_shares.jsonl", MX_DISTINCT, seed=2)
+    slots = list(MX.SLOTS)
+
+    def dmx(d):
+        st, cl, steps, cnt, _ = load_mx_run(d)
+        sc, _ = mx_slot_counts(st, cl, cnt)
+        return steps, sc, {w: mx_mixes(slots, steps, sc, *ab) for w, ab in WINDOWS.items()}
+
+    sa, ca, da = dmx(a)
+    sb, cb, db = dmx(b)
+    want = [depth(MX_DISTINCT[m]) for m in slots]
+    got = [depth(da["plateau"][m]) for m in slots]
+    rec("MX7a nine slots read back", np.max(np.abs(np.subtract(got, want))) < 0.02,
+        f"plateau depths {np.round(got, 3).tolist()} against the table's {np.round(want, 3).tolist()}")
+    st, cl, _, cnt, _ = load_mx_run(a)
+    mine = mx_slot_counts(st, cl, cnt)[0]
+    theirs = np.stack([np.stack([MX.shares_by_slot(cnt[i], st, cl)[m] for m in slots]) for i in range(0, len(cnt), 97)])
+    rec("MX7a' the pooling equals eo/routing/mx_classes.shares_by_slot", np.array_equal(mine[::97], theirs),
+        f"{len(theirs)} updates x 9 slots compared")
+    p_self = c1_pair_mx(da, da, slots, WINDOWS)
+    rec("MX7b C1: a run against itself passes", p_self["passes"] and p_self["plateau"]["max_abs"] == 0,
+        f"rho {p_self['plateau']['rho']:.3f}, max|d| {p_self['plateau']['max_abs']}")
+    p_two = c1_pair_mx(da, db, slots, WINDOWS)
+    rec("MX7c C1: two draws of one table pass", p_two["passes"],
+        f"plateau rho {p_two['plateau']['rho']:.3f} max|d| {p_two['plateau']['max_abs']:.4f}; late rho "
+        f"{p_two['late']['rho']:.3f}")
+    shifted = {w: {m: db[w][slots[(i + 1) % 9]] for i, m in enumerate(slots)} for w in WINDOWS}
+    p_sh = c1_pair_mx(da, shifted, slots, WINDOWS)
+    rec("MX7c control: the second seed's nine labels shifted fails C1", not p_sh["passes"],
+        f"plateau rho {p_sh['plateau']['rho']:.3f} max|d| {p_sh['plateau']['max_abs']:.3f}")
+    c2_flat = c2_run_mx(slots, sa, ca)
+    rec("MX7d C2: a constant run is stable on every slot", c2_flat["verdict"] == "stable",
+        " ".join(f"{m} {c2_flat[m]['diff']:+.3f}" for m in slots))
+    m_ = tmp / "mx_moved"
+    _write_mx_file(m_ / "depth_shares.jsonl", MX_DISTINCT, seed=3, drift=("BEN", 2970, [0.0, 0.8, 0.2]))  # 1.6 -> 2.2
+    st, cl, steps, cnt, _ = load_mx_run(m_)
+    c2_m = c2_run_mx(slots, steps, mx_slot_counts(st, cl, cnt)[0])
+    rec("MX7d control: one slot moved 0.6 passes at 2970 is unstable, the rest stable",
+        c2_m["BEN"]["state"] == "unstable" and all(c2_m[m]["state"] == "stable" for m in slots if m != "BEN"),
+        f"BEN {c2_m['BEN']['diff']:+.3f} [{c2_m['BEN']['lo']:+.3f}, {c2_m['BEN']['hi']:+.3f}] {c2_m['BEN']['state']}")
+    try:
+        load_run(a)
+        refused = ""
+    except SystemExit as e:
+        refused = str(e)
+    rec("MX7e control: a mixture file read in the cell's mode is refused", bool(refused), refused[:120])
+    cell = tmp / "cell"
+    cl6, st6, cn6 = _synthetic_run(np.random.default_rng(0), n=40)
+    (cell).mkdir(parents=True, exist_ok=True)
+    with open(cell / "depth_shares.jsonl", "w") as f:
+        f.write(json.dumps({"header": {"classes": cl6, "num_recursion": 3}}) + "\n")
+        for t, c in zip(st6, cn6):
+            f.write(json.dumps({"step": int(t), "counts": c.tolist()}) + "\n")
+    try:
+        load_mx_run(cell)
+        refused = ""
+    except SystemExit as e:
+        refused = str(e)
+    rec("MX7e control: a cell file read in the mixture's mode is refused", bool(refused), refused[:120])
+    w_ = tmp / "mx_wrong_stream"
+    one = {m: [1.0, 0.0, 0.0] for m in slots}
+    _write_mx_file(w_ / "depth_shares.jsonl", one, n=50, seed=4, ben1_s2=[0.0, 0.0, 1.0])
+    st, cl, steps, cnt, _ = load_mx_run(w_)
+    good = mx_mixes(slots, steps, mx_slot_counts(st, cl, cnt)[0], 1, 50)
+    bad_of = (lambda s, c: (("S1" if c in ("S1GRD", "S1RTC") else c) if c in MX.IMAGE else MX.primary_slot(s, c)))
+    bad = mx_mixes(slots, steps, mx_slot_counts(st, cl, cnt, slot_of=bad_of)[0], 1, 50)
+    rec("MX7f stream ben1's S2L2A is not pooled into the primary S2L2A slot", depth(good["S2L2A"]) == 1.0,
+        f"S2L2A slot depth {depth(good['S2L2A']):.3f} (ben1's S2L2A all at depth 3)")
+    rec("MX7f control: pooling image classes from every stream moves the S2L2A slot", depth(bad["S2L2A"]) > 1.5,
+        f"S2L2A slot depth {depth(bad['S2L2A']):.3f} when ben1's cells are pooled in")
+    rr = read_mx([a, b], "selftest_mx", tmp / "read")
+    j = json.loads((tmp / "read" / "selftest_mx.json").read_text()) if rr == 0 else {}
+    rec("MX7g read-mx end to end on two synthetic seeds", rr == 0 and j.get("verdicts", {}).get("C2") == "pass"
+        and j["verdicts"]["C1"].startswith("screen pass"), f"exit {rr}; verdicts {j.get('verdicts')}")
+    ok = all(r["ok"] for r in res)
+    print(json.dumps({"m7_self_test": "passed" if ok else "FAILED", "checks": res}, indent=1))
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", nargs="?", choices=["read"])
+    ap.add_argument("cmd", nargs="?", choices=["read", "read-mx"])
     ap.add_argument("arm", nargs="?", choices=sorted(ARMS))
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--self-test-mx", action="store_true", help="M7's mixture checks (synthetic files under --out)")
+    ap.add_argument("--out", default=None, help="where read and read-mx write (read's default: the stored readings' "
+                                                "folder, /data/enric/reports/b1/criteria)")
+    ap.add_argument("--runs", nargs="+", default=None, help="read-mx: the arm's run directories, one per seed")
+    ap.add_argument("--tag", default=None, help="read-mx: the arm's name (e.g. A-mx)")
+    ap.add_argument("--router-forms", type=int, default=1, help="read-mx: router forms in the arm (default 1)")
     a = ap.parse_args()
     if a.self_test:
         return self_test()
+    if a.self_test_mx:
+        if not a.out:
+            ap.error("--self-test-mx needs --out (a scratch folder)")
+        return self_test_mx(Path(a.out))
+    if a.cmd == "read-mx":
+        if not (a.runs and a.tag and a.out):
+            ap.error("read-mx --runs DIR [DIR ...] --tag NAME --out DIR")
+        return read_mx(a.runs, a.tag, Path(a.out), router_forms=a.router_forms)
     if a.cmd != "read" or not a.arm:
-        ap.error("read ARM, or --self-test")
-    return read_arm(a.arm)
+        ap.error("read ARM, read-mx, --self-test or --self-test-mx")
+    return read_arm(a.arm, None if a.out is None else Path(a.out))
 
 
 if __name__ == "__main__":

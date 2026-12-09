@@ -1,0 +1,24 @@
+# @package _global_
+#
+# SCORING ONLY (2026-12-06): the Coords twin of arm_a10crb3trnct2g1_random, for eval_checkpoint.py --drop-modalities Coords.
+# Every unit of the Coords-free 1 + 3 + 1 train cell is scored through a Coords twin with Coords dropped, so each held-out
+# row keeps the image order the cell's units were scored in and pairs with them per token (a Coords-free config draws
+# other orders). This is arm_a10crb3_random (the random twin, through which A10cR-b3-tr-NC was scored) plus the same table.
+# Never train from it: depth_table.config_problems refuses Coords as an active modality, and with Coords dropped no
+# position predicts one.
+#
+# ┌── THE DIFF FROM arm_a10crb3_random, IN FULL ─────────────────────────────────────────────────┐
+# │   mor.token.depth_table   (absent: the random draw)   rows uniform [0, 1, 0] for S2L2A, S1, DEM, NDVI, LULC, gate one, seed 0
+# │ Nothing else: the table is arm_a10crb3trnct2g1_random's, so a checkpoint's depth_table.json identity matches.     │
+# └─────────────────────────────────────────────────────────────────────────────────────────────┘
+
+defaults:
+  - arm_a10crb3_random
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      rows: {S2L2A: [0.0, 1.0, 0.0], S1: [0.0, 1.0, 0.0], DEM: [0.0, 1.0, 0.0], NDVI: [0.0, 1.0, 0.0], LULC: [0.0, 1.0, 0.0]}
+      gate: one
+      seed: 0

@@ -361,9 +361,187 @@ def tables(c) -> int:
     return 0
 
 
+
+# ------------------------------------------------------------------------------------------------ the MoR task mixture
+# P0 M7 (docs/plans/mor_task_mixture.md, 2026-12-07). B3's measurability on the mixture's NINE primary slots
+# (eo/routing/mx_classes.SLOTS). Its input is one file per checkpoint, <units>/<tag>/checkpoint-<ck>/perrow_mx.npz:
+#   slots (9,) str, in mx_classes.SLOTS order;  group (rows,) int, the bootstrap unit (5-km group or place);
+#   cnt (rows, 9) target tokens per slot;  ce_d{d} (rows, 9) summed CE per slot at forced depth d = 1..Nr (all-forced).
+# Nothing writes it yet: it needs M6's eval path and B0 Step 6's forced-depth passes on R-mx. Until then this reader is
+# tested on synthetic files only (--self-test-mx).
+# ⚠ EQUAL COMPUTE. The cell's lattice (S.lattice: exact equal MEAN over the slots) is equal compute only when the slots
+# hold equal token shares, true of the cell's five image slots and not of the mixture's nine (the maps' and BEN's
+# targets are far fewer than an image's). compute="slots" keeps the cell's rule as written; compute="tokens" keeps the
+# tables whose token-weighted mean depth lies within `tol` of the mean (a tolerance, which S.lattice's docstring warns
+# lets a table win by spending more). Which one the mixture's B3 reads is a decision for the plan, not for this code.
+
+def load_perrow_mx(path: Path, depths) -> dict:
+    """A mixture perrow file, refused unless its slots are mx_classes.SLOTS (a cell perrow.npz is refused)."""
+    from eo.routing import mx_classes as MX
+    z = np.load(path, allow_pickle=False)
+    if "slots" not in z.files or [str(x) for x in z["slots"]] != list(MX.SLOTS):
+        raise SystemExit(f"{path}: not a MoR task mixture's per-row units (its slots are not eo/routing/mx_classes.SLOTS)")
+    miss = [f"ce_d{d}" for d in depths if f"ce_d{d}" not in z.files]
+    if miss or "cnt" not in z.files or "group" not in z.files:
+        raise SystemExit(f"{path}: missing {miss or ['cnt/group']}")
+    n = z["cnt"].astype(np.float64)
+    X = np.stack([z[f"ce_d{d}"].astype(np.float64) for d in depths], 0)
+    if X.shape[1:] != n.shape or n.shape[1] != len(MX.SLOTS):
+        raise SystemExit(f"{path}: shapes {X.shape} and {n.shape} disagree")
+    return dict(N=n, X=X, group=z["group"].astype(np.int64))
+
+
+def mx_lattice(depths, mean, weights=None, compute="slots", tol=0.05) -> np.ndarray:
+    """The tables the mixture's span is read over (see the EQUAL COMPUTE note above)."""
+    lat = S.lattice(list(depths), 9, mean)
+    if compute == "slots":
+        return lat
+    if compute != "tokens":
+        raise ValueError(compute)
+    w = np.asarray(weights, dtype=np.float64) / np.sum(weights)
+    return lat[np.abs(lat @ w - mean) <= tol + 1e-12]
+
+
+def mx_spans(units: Path, tag: str, cks, depths, mean, compute="slots", tol=0.05) -> dict:
+    """{ck: _lattice_stats + the lattice's token-weighted mean depth range} over the nine slots, or None if missing."""
+    out = {}
+    for ck in cks:
+        f = Path(units) / tag / f"checkpoint-{ck}" / "perrow_mx.npz"
+        if not f.exists():
+            out[ck] = None
+            continue
+        u = load_perrow_mx(f, depths)
+        groups = np.unique(u["group"], return_inverse=True)[1]
+        W = S.boot_weights(int(groups.max()) + 1, N_BOOT, BOOT_SEED)
+        ce = u["X"].sum(1) / u["N"].sum(0)                                   # D x 9
+        w = u["N"].sum(0) / u["N"].sum()
+        lat = mx_lattice(depths, mean, w, compute, tol)
+        st = _lattice_stats(ce, u["N"], u["X"], list(depths), mean, groups, W, lat=lat)
+        tw = lat @ w
+        st.update(token_mean_depth=[float(tw.min()), float(tw.max())], token_shares=w.tolist(), compute=compute)
+        out[ck] = st
+    return out
+
+
+def read_mx(units: Path, tag: str, out: Path, cks=TABLE_CKS, depths=(1, 2, 3), gap=SEED_GAP, compute="slots",
+            tol=0.05) -> dict:
+    """B3's verdict over the nine slots; writes <out>/<tag>_mx.json and returns it."""
+    from eo.routing import mx_classes as MX
+    mid = (min(depths) + max(depths)) / 2
+    st = mx_spans(units, tag, cks, depths, mid, compute, tol)
+    spans = {ck: (None if v is None else (v["span"], v["span_ci"][0], v["span_ci"][1])) for ck, v in st.items()}
+    res = dict(tag=tag, slots=list(MX.SLOTS), depths=list(depths), mean=mid, seed_gap=gap, compute=compute,
+               tol=tol if compute == "tokens" else None, verdict=b3_verdict(spans, gap), stats=st)
+    for ck, v in st.items():
+        if v is None:
+            print(f"  {tag} {ck}: no perrow_mx.npz")
+            continue
+        print(f"  {tag} {ck}: {v['n']} tables, span {v['span']:.4f} [{v['span_ci'][0]:.4f}, {v['span_ci'][1]:.4f}], "
+              f"best - uniform {v['best_minus_uniform']:+.4f}, token-weighted mean depth "
+              f"{v['token_mean_depth'][0]:.3f}..{v['token_mean_depth'][1]:.3f}")
+    print(f"  B3 on the mixture ({compute}): {res['verdict']} (gap {gap})")
+    Path(out).mkdir(parents=True, exist_ok=True)
+    (Path(out) / f"{tag}_mx.json").write_text(json.dumps(res, indent=1, default=float))
+    return res
+
+
+def _write_perrow_mx(path: Path, gains, cnt_per_slot, rows=400, groups=80, depths=(1, 2, 3), seed=0, slots=None):
+    """Synthetic units: slot k's per-token CE at depth d is 3 - gains[k][d-1] plus noise, cnt_per_slot[k] tokens a row."""
+    from eo.routing import mx_classes as MX
+    rng = np.random.default_rng(seed)
+    n = np.tile(np.asarray(cnt_per_slot, dtype=np.float64), (rows, 1))
+    base = 3 + rng.normal(0, 0.3, size=(rows, 9))                         # per row difficulty, shared across depths
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(path, slots=np.array(list(MX.SLOTS) if slots is None else slots), group=np.arange(rows) % groups,
+             cnt=n, **{f"ce_d{d}": n * (base - np.asarray(gains)[:, i][None, :] + rng.normal(0, 0.02, size=(rows, 9)))
+                       for i, d in enumerate(depths)})
+
+
+def self_test_mx(tmp: Path) -> list:
+    """M7's landscape checks: [{name, ok, detail}]."""
+    res = []
+
+    def rec(name, ok, detail):
+        res.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    tmp = Path(tmp)
+    eq = [100] * 9
+    # distinct, concave/convex per slot: allocation matters at equal compute
+    distinct = [[0, g1, g2] for g1, g2 in [(0.30, 0.32), (0.02, 0.04), (0.20, 0.45), (0.05, 0.06), (0.35, 0.36),
+                                           (0.01, 0.30), (0.25, 0.26), (0.02, 0.03), (0.10, 0.40)]]
+    same = [[0, 0.1, 0.2]] * 9                                                  # linear and identical: nothing to gain
+    for name, g, cnt in [("distinct", distinct, eq), ("same", same, eq), ("same_unequal", same,
+                                                                           [196, 196, 196, 196, 196, 4, 196, 196, 196])]:
+        for ck in TABLE_CKS:
+            _write_perrow_mx(tmp / "units" / name / f"checkpoint-{ck}" / "perrow_mx.npz", g, cnt, seed=ck)
+    lat9 = S.lattice([1, 2, 3], 9, 2.0)
+    rec("MXL0 the nine-slot exact lattice", len(lat9) == 3139 and (lat9.sum(1) == 18).all(),
+        f"{len(lat9)} tables, every one summing to 18")
+    r = read_mx(tmp / "units", "distinct", tmp / "read")
+    rec("MXL1 distinct slot curves: measurable", r["verdict"] == "measurable",
+        f"{r['verdict']}; span at 3300 {r['stats'][3300]['span']:.4f} {r['stats'][3300]['span_ci']}")
+    r = read_mx(tmp / "units", "same", tmp / "read")
+    rec("MXL1 control: identical linear curves, equal token shares: not measurable", r["verdict"] == "not measurable",
+        f"{r['verdict']}; span at 3300 {r['stats'][3300]['span']:.4f}")
+    r_s = read_mx(tmp / "units", "same_unequal", tmp / "read", compute="slots")
+    r_t = read_mx(tmp / "units", "same_unequal", tmp / "read", compute="tokens", tol=0.02)
+    rec("MXL2 equal compute (the flag): with unequal token shares the exact equal-mean lattice reads a compute "
+        "difference as a span; token-weighted tables do not", r_s["verdict"] != "not measurable"
+        and r_t["verdict"] == "not measurable",
+        f"slots: {r_s['verdict']}, span {r_s['stats'][3300]['span']:.4f}, token-weighted mean depth "
+        f"{r_s['stats'][3300]['token_mean_depth']}; tokens (tol 0.02): {r_t['verdict']}, span "
+        f"{r_t['stats'][3300]['span']:.4f}, {r_t['stats'][3300]['n']} tables")
+    bad = tmp / "units" / "cell5" / "perrow_mx.npz"
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(bad, slots=np.array([s_ for s_, _ in SLOTS]), group=np.zeros(3, int), cnt=np.ones((3, 5)),
+             **{f"ce_d{d}": np.ones((3, 5)) for d in (1, 2, 3)})
+    try:
+        load_perrow_mx(bad, (1, 2, 3))
+        why = ""
+    except SystemExit as e:
+        why = str(e)
+    rec("MXL3 control: the cell's five-slot units read as the mixture are refused", bool(why), why[-90:])
+    # the generalisation keeps the cell's arithmetic: k=5 through the k-slot code equals a direct 5-slot evaluation
+    rng = np.random.default_rng(7)
+    X = rng.uniform(1, 2, size=(3, 60, 5)) * 50
+    N = np.full((60, 5), 50.0)
+    g = np.arange(60) % 12
+    W = S.boot_weights(12, 500, 3)
+    ce = X.sum(1) / N.sum(0)
+    st = _lattice_stats(ce, N, X, [1, 2, 3], 2.0, g, W)
+    lat5 = S.lattice([1, 2, 3], 5, 2.0)
+    v = np.array([(ce[t - 1, np.arange(5)] * 0.2).sum() for t in lat5])
+    rec("MXL4 _lattice_stats at k = 5 equals the direct five-slot span", np.isclose(st["span"], v.max() - v.min()),
+        f"{st['span']:.6f} against {v.max() - v.min():.6f}, {st['n']} tables")
+    return res
+
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("read-mx", "--self-test-mx"):
+        return _main_mx(sys.argv[1:])
     c = config()
     return {"cache": cache, "tables": tables, "read": read}[c.cmd](c)
+
+
+
+def _main_mx(argv) -> int:
+    ap = argparse.ArgumentParser(prog="b0_landscape.py read-mx|--self-test-mx")
+    ap.add_argument("cmd", choices=["read-mx", "self-test-mx"])
+    ap.add_argument("--units", default=None, help="read-mx: the folder above <tag>/checkpoint-<ck>/perrow_mx.npz")
+    ap.add_argument("--tag", default=None)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--compute", choices=["slots", "tokens"], default="slots")
+    ap.add_argument("--tol", type=float, default=0.05)
+    ap.add_argument("--seed-gap", type=float, default=SEED_GAP)
+    a = ap.parse_args(["self-test-mx" if x == "--self-test-mx" else x for x in argv])
+    if a.cmd == "self-test-mx":
+        res = self_test_mx(Path(a.out))
+        ok = all(r["ok"] for r in res)
+        print(json.dumps({"m7_landscape_self_test": "passed" if ok else "FAILED", "checks": res}, indent=1))
+        return 0 if ok else 1
+    if not (a.units and a.tag):
+        ap.error("read-mx --units DIR --tag NAME --out DIR")
+    r = read_mx(Path(a.units), a.tag, Path(a.out), gap=a.seed_gap, compute=a.compute, tol=a.tol)
+    return 0 if r["verdict"] != "incomplete" else 1
 
 
 # ------------------------------------------------------------------ read
@@ -391,23 +569,25 @@ def _main_perrow(c, lm, tag, ck, fname):
     return perrow(z["ce"], lm), z["ce"]
 
 
-def _lattice_stats(ce_d, N_slot_rows, X_rows, depths, mean, groups, W, rng_seed=1):
+def _lattice_stats(ce_d, N_slot_rows, X_rows, depths, mean, groups, W, rng_seed=1, lat=None):
     """Span, paired interval, best - uniform with interval, cross-validated gain, over the exact lattice.
-    X_rows: (D, rows, 5) slot CE sums per row at each depth; N_slot_rows: (rows, 5) counts."""
-    lat = S.lattice(list(depths), 5, mean)
+    X_rows: (D, rows, k) slot CE sums per row at each depth; N_slot_rows: (rows, k) counts; k slots (5 on the cell,
+    9 on the MoR task mixture). lat: the tables to read (default: S.lattice's exact equal mean over the k slots)."""
+    n_s = N_slot_rows.shape[1]
+    lat = S.lattice(list(depths), n_s, mean) if lat is None else np.asarray(lat)
     idx = lat - depths[0]
     w = N_slot_rows.sum(0) / N_slot_rows.sum()
-    v = (ce_d[idx, np.arange(5)] * w).sum(1)
+    v = (ce_d[idx, np.arange(n_s)] * w).sum(1)
     u = int(np.where((lat == mean).all(1))[0][0])
     G = W.shape[1]
-    Xg = np.stack([np.stack([np.bincount(groups, weights=X_rows[d][:, k], minlength=G) for k in range(5)], 1)
-                   for d in range(len(depths))], 0)                                  # D x G x 5
-    Ng = np.stack([np.bincount(groups, weights=N_slot_rows[:, k], minlength=G) for k in range(5)], 1)
+    Xg = np.stack([np.stack([np.bincount(groups, weights=X_rows[d][:, k], minlength=G) for k in range(n_s)], 1)
+                   for d in range(len(depths))], 0)                                  # D x G x k
+    Ng = np.stack([np.bincount(groups, weights=N_slot_rows[:, k], minlength=G) for k in range(n_s)], 1)
     Xb = np.einsum("bg,dgs->bds", W, Xg)
     Nb = W @ Ng
     ceb = Xb / Nb[:, None, :]
     wb = Nb / Nb.sum(1, keepdims=True)
-    vb = (ceb[:, idx, np.arange(5)] * wb[:, None, :]).sum(-1)
+    vb = (ceb[:, idx, np.arange(n_s)] * wb[:, None, :]).sum(-1)
     best, worst = int(v.argmin()), int(v.argmax())
     rng = np.random.default_rng(rng_seed)
     cv = []
@@ -416,8 +596,8 @@ def _lattice_stats(ce_d, N_slot_rows, X_rows, depths, mean, groups, W, rng_seed=
         a, b = perm[: G // 2], perm[G // 2:]
         ca = Xg[:, a].sum(1) / Ng[a].sum(0)
         cb = Xg[:, b].sum(1) / Ng[b].sum(0)
-        va = (ca[idx, np.arange(5)] * w).sum(1)
-        vb2 = (cb[idx, np.arange(5)] * w).sum(1)
+        va = (ca[idx, np.arange(n_s)] * w).sum(1)
+        vb2 = (cb[idx, np.arange(n_s)] * w).sum(1)
         cv.append(vb2[int(va.argmin())] - vb2[u])
     cv = np.asarray(cv)
     sp = vb[:, worst] - vb[:, best]

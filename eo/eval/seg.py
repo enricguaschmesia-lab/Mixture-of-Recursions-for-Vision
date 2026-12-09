@@ -51,6 +51,8 @@ def generate(model, prompts: torch.Tensor, positions: torch.Tensor, slot: Tuple[
     lattice), or at step_positions[t] when given (the dataset's `step_positions`: a shifted or nested map layout,
     seg_dataset MAP LAYOUTS). `cache_offset` exists for gate Z8's control only: it shifts every cached step's position."""
     off, size = slot
+    from eo.generate.uncached import refuse_mor
+    refuse_mor(model, "seg.generate")       # M6: a MoR model decodes through UncachedMoR
     ctx = torch.autocast("cuda", dtype=autocast) if autocast is not None else _null()
     g = torch.Generator(device=prompts.device).manual_seed(int(seed))
     toks, mass = [], torch.zeros(len(prompts), device=prompts.device)

@@ -1386,7 +1386,7 @@ def check_depth_table(ctx: PreflightContext) -> CheckResult:
             return CheckResult("depth table", False, why, hint)
     if table is None:
         return CheckResult("depth table", True, "n/a (no mor.token.depth_table)")
-    rows = "; ".join(f"{s} {table['rows'][s]}" for s in DT.SLOTS)
+    rows = "; ".join(f"{s} {table['rows'][s]}" for s in table.get("slots", DT.SLOTS))
     return CheckResult("depth table", True, f"gate {table['gate']}, seed {table['seed']}: {rows}"
                        + (f"; resumes {ck.name}" if ck is not None else ""))
 

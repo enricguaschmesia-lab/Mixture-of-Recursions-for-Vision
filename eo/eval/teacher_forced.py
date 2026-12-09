@@ -352,6 +352,11 @@ class DepthOverride(torch.nn.Module):
         self.last_top_prob: Optional[torch.Tensor] = None
         self.n_out: Optional[int] = None     # pad the logits to this many depths (install_learned_depth)
         self.only_mod: Optional[int] = None  # force only the positions predicting this modality
+        # M6 (MoR task mixture, 2026-12-07): force only the positions whose MIXTURE table slot is this index into
+        # eo/routing/mx_classes.SLOTS (S1 = S1GRD + S1RTC, a map slot = its task's codes); run_pass hands over the
+        # batch's `slot_key` (depth_table.slot_key_for in the mixture frame). Not with only_mod.
+        self.only_slot: Optional[int] = None
+        self.slot_key: Optional[torch.Tensor] = None     # (B, L), set per batch when only_slot is set
         self.table_cdf: Optional[Dict[int, Optional[torch.Tensor]]] = None   # `table` mode, set_table
         self.table_gate: Optional[torch.Tensor] = None   # (8, depths), NaN = the router's own gate
         self.last_gate: Optional[torch.Tensor] = None    # the gate applied in `table` mode
@@ -470,10 +475,14 @@ class DepthOverride(torch.nn.Module):
                 raise ValueError(f"{self.mode} above the router's {w.shape[-1]} depths: "
                                  f"use install_learned_depth, which extends the blocks")
             tgt = torch.full_like(a, d - 1)
+            if self.only_mod is not None and self.only_slot is not None:
+                raise ValueError("only_mod and only_slot together: which positions are forced is not defined")
             if self.only_mod is not None:
                 pred = torch.zeros_like(a, dtype=torch.bool)
                 pred[:, :-1] = self.mod_ids[:, 1:] == self.only_mod
                 tgt = torch.where(pred, tgt, a)
+            elif self.only_slot is not None:
+                tgt = torch.where(_slot_pred(self.slot_key, self.only_slot, a), tgt, a)
         else:
             tgt = a.clone()
             groups = self.mod_ids if self.mode == "perm_modality" else self.att.long()
@@ -554,6 +563,8 @@ class RandomDepthForce:
         self.depth, self.n_trained, self.seed = depth, n_trained, seed
         self.gen: Optional[torch.Generator] = None
         self.only_mod: Optional[int] = None
+        self.only_slot: Optional[int] = None             # M6: a mixture table slot instead (DepthOverride.only_slot)
+        self.slot_key: Optional[torch.Tensor] = None
         self.own_draw = False
         self.mod_ids: Optional[torch.Tensor] = None
         self.table_cdf: Optional[Dict[int, Optional[torch.Tensor]]] = None
@@ -584,6 +595,10 @@ class RandomDepthForce:
         self.table_cdf, self.gen_table = cdf, None
 
     def _pred(self, like: torch.Tensor) -> torch.Tensor:
+        if self.only_mod is not None and self.only_slot is not None:
+            raise ValueError("only_mod and only_slot together: which positions are forced is not defined")
+        if self.only_slot is not None:
+            return _slot_pred(self.slot_key, self.only_slot, like[..., 0])
         if self.mod_ids is None:
             raise ValueError("RandomDepthForce: target scope and tables need mod_ids (run_pass sets them)")
         pred = torch.zeros(like.shape[:2], dtype=torch.bool, device=like.device)
@@ -599,7 +614,7 @@ class RandomDepthForce:
         draws = torch.rand(*r.shape[:2], self.n_trained, generator=self.gen, device=r.device)
         w = draws.amax(-1)
         out = torch.zeros_like(r)
-        if self.depth is not None and self.only_mod is None and not table:
+        if self.depth is not None and self.only_mod is None and self.only_slot is None and not table:
             # The forced depth must win uniquely: a zero gate would tie with the zeros.
             out[..., self.depth - 1] = w.clamp_min(1e-4).to(r.dtype)
             self.last_out = out
@@ -626,6 +641,44 @@ class RandomDepthForce:
         out.scatter_(-1, dep.unsqueeze(-1), w.clamp_min(1e-4).to(r.dtype).unsqueeze(-1))
         self.last_out = out
         return out
+
+
+def _slot_pred(slot_key: Optional[torch.Tensor], slot: int, like: torch.Tensor) -> torch.Tensor:
+    """(B, L) bool: the positions whose mixture table slot (label frame, depth_table.slot_key_for) is `slot`."""
+    if slot_key is None:
+        raise ValueError("only_slot needs the batch's slot key (run_pass sets it)")
+    if tuple(slot_key.shape) != tuple(like.shape[:2]):
+        raise ValueError(f"slot key {tuple(slot_key.shape)} for a {tuple(like.shape[:2])} forward")
+    return slot_key.to(like.device) == int(slot)
+
+
+class force_table_slot:
+    """M6: a depth-TABLE model (mor.token.depth_table) with one slot's row made one-hot at `depth`, as a context
+    manager. The layer's draw keeps one uniform per position whatever the rows hold, so every other slot's depths are
+    unchanged bit for bit (verify_mor_mx_eval checks it). A table layer refuses a rand_override, so this is how a table
+    model takes a forced depth on one slot. `slot` is an index into the table's slots (eo/routing/mx_classes.SLOTS)."""
+
+    def __init__(self, model, slot: int, depth: int):
+        layers = [m for m in find_mor_layers(model) if getattr(m, "eo_table", None) is not None]
+        if len(layers) != 1:
+            raise ValueError(f"force_table_slot needs one MoR layer with a depth table, found {len(layers)}")
+        self.layer = layers[0]
+        n = int(self.layer.eo_table_cdf.shape[-1])
+        if not 0 <= int(slot) < int(self.layer.eo_table_cdf.shape[0]) or not 1 <= int(depth) <= n:
+            raise ValueError(f"slot {slot} / depth {depth} outside the table's "
+                             f"{tuple(self.layer.eo_table_cdf.shape)}")
+        self.slot, self.depth, self.saved = int(slot), int(depth), None
+
+    def __enter__(self):
+        self.saved = self.layer.eo_table_cdf
+        c = self.saved.clone()
+        c[self.slot] = (torch.arange(c.shape[-1]) >= self.depth - 1).to(c.dtype)   # CDF of one-hot at depth
+        self.layer.eo_table_cdf = c
+        return self
+
+    def __exit__(self, *a):
+        self.layer.eo_table_cdf = self.saved
+        return False
 
 
 def install_random_depth(model, depth: Optional[int], seed: int = 0,
@@ -769,8 +822,15 @@ def run_pass(model, loader, *, device: str = "cuda", override: Optional[DepthOve
             mids = batch.pop("modality_ids")
             if table is not None:
                 from eo.train import depth_table as DT
-                table.eo_table_slot = DT.slot_key(mids).to(device)
+                # the table's own frame (M6, 2026-12-07): the cell's slot_key(mids), bit for bit as before, or the
+                # mixture's MixKey.table_slot_key, which also reads the batch's input_ids and attention_mask
+                table.eo_table_slot = DT.slot_key_for(table.eo_table, batch, mids).to(device)
                 table.eo_table_seed = DT.draw_seed(table.eo_table["seed"], "eval", bi, 0)
+            for h in (override, rand_hook):
+                if h is not None and getattr(h, "only_slot", None) is not None:   # M6: the mixture's slot scope
+                    from eo.train import depth_table as DT
+                    h.slot_key = DT.slot_key_for({"frame": DT.MIX_FRAME, "vocab_size": int(model.config.vocab_size)},
+                                                 batch, mids).to(device)
             labels = batch.pop("labels")
             inputs = {k: v.to(device) for k, v in batch.items()}
             if override is not None:

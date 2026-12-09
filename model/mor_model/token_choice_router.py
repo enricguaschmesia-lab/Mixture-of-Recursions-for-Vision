@@ -91,6 +91,23 @@ class MoRLlamaDecoderLayer(nn.Module):
                 raise ValueError(f"mor.token.depth_table: rows over {self.eo_table['n']} depths, the layer has {self.num_recursion}")
             self.eo_table_cdf = DT.cdf(self.eo_table)
             self._eo_draw_depths = DT.draw_depths
+        # EO (MoR task mixture, P0 M3, 2026-12-07): under training.loss_per_microbatch (Paper C Thread 1's weighting) the
+        # trainer passes no num_items_in_batch and divides each micro-batch's total by the accumulation steps itself, so the
+        # balancing and z terms are left unscaled: 0.1 x B against the micro-batch's mean CE (docs plan mor_task_mixture,
+        # P0's definitions). A num_items_in_batch arriving anyway raises. Absent/false: upstream's scaling, unchanged.
+        self.eo_loss_per_microbatch = bool((cfg.get("training", None) or {}).get("loss_per_microbatch", False))
+        # EO (P0 M8): mor.token.balancing_scope "update" takes f_i from the whole update's top-1 counts, which the trainer
+        # counts in a router-only pre-pass and hands over as eo_update_counts ((num_recursion,) long) for every training
+        # forward of that update; a training forward without them raises. "micro_batch" (default): upstream's per-forward
+        # bincount, unchanged. A plain attribute: no parameter, nothing in the state dict.
+        self.eo_balancing_scope = str(self.cfg.mor.token.get("balancing_scope", "micro_batch") or "micro_batch")
+        if self.eo_balancing_scope not in ("micro_batch", "update"):
+            raise ValueError(f"mor.token.balancing_scope {self.eo_balancing_scope!r}: micro_batch or update")
+        if self.eo_balancing_scope == "update" and (self.cfg.mor.rand_router or self.cfg.mor.token.balancing != "loss"):
+            raise ValueError("mor.token.balancing_scope update needs a learned router with balancing: loss")
+        self.eo_update_counts = None
+        self.eo_expect_top1 = None      # P0 M8: the pre-pass's top-1 for this forward, set by the trainer
+        self.eo_top1_mismatch = None    # P0 M8: positions where this forward's top-1 differed from it
 
     def _eo_table_draw(self, r: torch.Tensor) -> torch.Tensor:
         """B1 Step 8: each position's depth from the table, by the slot of the token it predicts (eo/train/depth_table.py);
@@ -249,7 +266,11 @@ class MoRLlamaDecoderLayer(nn.Module):
                 for b in range(new_bs):
                     indices = selected_seq_indices[b]
                     s = indices.numel()
-                    new_position_embeddings[i][b, :s] = torch.gather(emb[0], dim=0, index=indices.view(s, 1).expand(-1, head_dim))
+                    # EO (MoR task mixture, P0 M4, 2026-12-07): each selected row takes ITS OWN rotary rows. Upstream read
+                    # row 0's for every row, which is right only when every row has the same position ids (the cell's
+                    # arange rows: bit-identical either way); the mixture's lattice positions differ by row.
+                    src = emb[selected_batch_indices[b]] if emb.shape[0] > 1 else emb[0]
+                    new_position_embeddings[i][b, :s] = torch.gather(src, dim=0, index=indices.view(s, 1).expand(-1, head_dim))
         
         new_cache_position = None                    
         if cache_position is not None:
@@ -318,6 +339,14 @@ class MoRLlamaDecoderLayer(nn.Module):
             _, top_expert_indices = torch.topk(router_probs, 1, dim=-1, sorted=False)
         weights = torch.gather(_router_probs, dim=-1, index=top_expert_indices) # [bs, seq_len, 1]
         top_expert_indices = top_expert_indices.squeeze(-1)  # [bs, seq_len]
+        # EO (P0 M8): the trainer's router-only pre-pass hands each training forward the top-1 it counted for this
+        # micro-batch; the number of positions where this forward's own top-1 differs is left for the trainer to log.
+        if self.training and getattr(self, "eo_expect_top1", None) is not None:
+            with torch.no_grad():
+                exp = self.eo_expect_top1.to(top_expert_indices.device)
+                if tuple(exp.shape) != tuple(top_expert_indices.shape):
+                    raise RuntimeError(f"pre-pass top-1 {tuple(exp.shape)} for a {tuple(top_expert_indices.shape)} forward")
+                self.eo_top1_mismatch = (exp != top_expert_indices).sum()
         
         # EO per-update depth shares (see __init__): count the depth each position actually takes, by its class.
         # A fixed-size scatter_add_, not bincount or a boolean mask, so the count never syncs the device.
@@ -443,11 +472,26 @@ class MoRLlamaDecoderLayer(nn.Module):
         router_z_loss = None
         
         if self.training and not self.cfg.mor.rand_router:
+            if self.eo_loss_per_microbatch and kwargs.get("num_items_in_batch", None) is not None:
+                raise RuntimeError("training.loss_per_microbatch, but the forward received num_items_in_batch: the "
+                                   "router's terms would be scaled per token while the LM loss is per micro-batch")
             if self.cfg.mor.token.balancing == "loss":
                 P_i = torch.sum(router_probs, dim=(0,1)) / (bs * seq_len)
                 balancing_ratio = torch.bincount(top_expert_indices.view(-1), minlength=self.num_recursion) / (bs * seq_len)
-                f_i = self.num_recursion * balancing_ratio
-                balancing_loss = sum(P_i * f_i) / (kwargs["num_items_in_batch"] / bs / seq_len)
+                if self.eo_balancing_scope == "update":
+                    # P0 M8: the update's load (every position of every micro-batch, padding included, as the bincount)
+                    cnt = self.eo_update_counts
+                    if cnt is None:
+                        raise RuntimeError("mor.token.balancing_scope update: this training forward has no update counts "
+                                           "(eo_update_counts); the term never falls back to the micro-batch's own")
+                    cnt = cnt.to(top_expert_indices.device)
+                    f_i = self.num_recursion * (cnt / int(cnt.sum()))
+                else:
+                    f_i = self.num_recursion * balancing_ratio
+                if self.eo_loss_per_microbatch:
+                    balancing_loss = sum(P_i * f_i)
+                else:
+                    balancing_loss = sum(P_i * f_i) / (kwargs["num_items_in_batch"] / bs / seq_len)
                 
             elif self.cfg.mor.token.balancing in ("loss_free", "compute"):
                 # "compute" (EO, B1): no balancing loss; the price on the soft depth is added by the trainer
@@ -457,7 +501,10 @@ class MoRLlamaDecoderLayer(nn.Module):
             if "z_loss" in self.cfg.mor and self.cfg.mor.z_loss:   
                 router_z_loss = torch.logsumexp(router_weights, dim=-1)
                 router_z_loss = torch.square(router_z_loss)
-                router_z_loss = router_z_loss.mean() / (kwargs["num_items_in_batch"] / bs / seq_len)           
+                if self.eo_loss_per_microbatch:
+                    router_z_loss = router_z_loss.mean()
+                else:
+                    router_z_loss = router_z_loss.mean() / (kwargs["num_items_in_batch"] / bs / seq_len)
             
         return MoRLayerOutputWithPast(
             hidden_state=final_x,

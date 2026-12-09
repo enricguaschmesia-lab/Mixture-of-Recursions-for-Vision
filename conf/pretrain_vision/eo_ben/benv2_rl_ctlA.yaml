@@ -1,0 +1,12 @@
+# @package _global_
+#
+# Paper C flagship 2, control A, more fine-tuning (docs/plans/paper_c_rl.md §3.3): the fine-tune's own loss on the true
+# label block, no reward and no KL, from the same start on the same inputs in the same draw, with RL's schedule and the
+# selected cell's LR (passed at launch: learning_rate=<LR>). The fine-tune's own trainer (EOTrainer), not RLTrainer.
+# Differs from benv2_rl in exactly rl.enable.
+defaults:
+  - benv2_rl
+  - _self_
+
+rl:
+  enable: false

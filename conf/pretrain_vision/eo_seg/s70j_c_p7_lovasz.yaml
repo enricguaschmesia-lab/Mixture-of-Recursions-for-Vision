@@ -1,0 +1,11 @@
+# @package _global_
+#
+# Paper C flagship 2, A1 (docs/plans/paper_c_rl.md §5, "A1"): Route C on PASTIS-7 trained with the pixel CE plus the
+# Lovász-softmax loss at weight 1 (eo/finetune/lovasz.py; Berman et al. 2018), the encoders' analogue of RL on the
+# metric. The weight is not tuned. Differs from s70j_c_p7 in exactly seg_head.loss (gate RL21, eo/scripts/verify_rl.py).
+defaults:
+  - s70j_c_p7
+  - _self_
+
+seg_head:
+  loss: ce_lovasz

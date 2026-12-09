@@ -148,6 +148,8 @@ def decode_labels(model, prompts: torch.Tensor, *, k_samples: int = 0, greedy: b
     """
     if order not in (None, "any"):
         raise ValueError(f"order must be None (canonical) or 'any', got {order!r}")
+    from eo.generate.uncached import refuse_mor
+    refuse_mor(model, "ben.decode_labels")       # M6: a MoR model decodes through UncachedMoR
     dev = prompts.device
     B = prompts.shape[0]
     bv = layout_of(model)
@@ -243,6 +245,8 @@ def cache_check(model, prompts: torch.Tensor, n_steps: int = 3,
     not 0..L-1 (the temporal stage's lattice, eo/generate/cached.py); step t then sits at the last + 1 + t,
     in the cached and the full pass alike. None, the default, is the model's own positions, as before.
     """
+    from eo.generate.uncached import refuse_mor
+    refuse_mor(model, "ben.cache_check")       # M6: a MoR model decodes through UncachedMoR
     ctx = torch.autocast("cuda", dtype=autocast) if autocast is not None else _null()
     bv = layout_of(model)
     _check_prompts(prompts, bv)

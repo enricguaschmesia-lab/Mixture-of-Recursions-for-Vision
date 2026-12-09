@@ -1,0 +1,15 @@
+# @package _global_
+#
+# Paper C flagship 2, control B, the same samples with equal weights (docs/plans/paper_c_rl.md §3.3): RL's settings, but
+# every sample weighs the RL run's mean |A / sigma| at the same update (rl.control_b_from: that run's rl_updates.jsonl),
+# with RL's KL. Self-training on the model's own samples, with no reward. The LR is the selected cell's (passed at
+# launch). The KL guard is off (R2: control B is read at the selected save's update); its G_t is logged. Differs from
+# benv2_rl in exactly rl.control, rl.control_b_from and rl.kl_guard.
+defaults:
+  - benv2_rl
+  - _self_
+
+rl:
+  control: B
+  control_b_from: ???
+  kl_guard: null

@@ -1,0 +1,28 @@
+# @package _global_
+#
+# Paper C flagship 2, A1 (docs/plans/paper_c_rl.md §5, "A1. The encoders' analogue on maps"; = A2's plan-B item B2,
+# "Route C on PASTIS-7", docs/plans/a2_segmentation.md): Route C, the U-Net head on the decoder's hidden states
+# (eo/finetune/seg_head.py), on PASTIS-7. The CE arm.
+#   * Layout (eo/data/seg_head_dataset.py, PASTIS-7): 7.0's seven dated S2 blocks, then the last date's S2 block again
+#     at position 1,386, where Route A's map sits (1,605 tokens). The head reads that copy's 196 image tokens
+#     (sequence indices 1,408..1,603), each of which sees all seven dates.
+#   * Recipe: Route C's as A2 Step 4.2 fixed it: LoRA r16 (alpha 32) at learning_rate 3e-3, the head at seg_head.lr
+#     1e-3, the plateau stop on the head's own objective (eval_loss), the states of layers 7, 14, 21 and 29; bf16.
+#   * Data and start: p7j196's (s70j_b4375: the same base, PASTIS-7 frames and the 1,200 pinned training patches; its
+#     arm only indexes the views, no map token is read or written). The seed on the command line (seed=42 or 43).
+# The Lovász arm, s70j_c_p7_lovasz, differs from this file in exactly seg_head.loss (gate RL21, eo/scripts/verify_rl.py).
+defaults:
+  - s70j_b4375
+  - _self_
+
+learning_rate: 3.0e-3
+seg:
+  route: head
+seg_head:
+  enable: true
+  lr: 1.0e-3                     # A2 Step 4.2's head LR (chosen on PASTIS-1 fold 4, seed 42)
+  layers: [7, 14, 21, 29]        # HF hidden_states indices
+  copy_start: 1408               # the copy's first image token: 7 x (3 + 198) + 1 (seg_head_dataset.P7_COPY_START)
+  channels: [512, 256, 128, 64]  # terratorch's UNetDecoder, as TerraMind's configs
+  dropout: 0.1                   # TerraMind's head_dropout
+  loss: ce                       # A1's CE arm

@@ -1,0 +1,11 @@
+# @package _global_
+#
+# Paper C flagship 2, M2's control A, more fine-tuning (docs/plans/paper_c_rl.md §3.3, §5 M2): the fine-tune's own loss on
+# the true map, no reward and no KL, from the same start on the same inputs in the same draw, with RL's schedule, LR and
+# precision. The fine-tune's own trainer (EOTrainer), not MapRLTrainer. Differs from s70j_b4375_rl in exactly rl.enable.
+defaults:
+  - s70j_b4375_rl
+  - _self_
+
+rl:
+  enable: false

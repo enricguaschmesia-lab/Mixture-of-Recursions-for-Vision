@@ -61,6 +61,8 @@ def cmd_generate(a) -> None:
                                  overrides=ov)
     model.float() if a.precision == "fp32" else None
     autocast = {"fp32": None, "bf16": torch.bfloat16}[a.precision]
+    from eo.generate.uncached import for_decoding
+    model = for_decoding(model)          # M6: a MoR model decodes through UncachedMoR; any other model is unchanged
     spec = SD.spec_from_cfg(cfg, "eval")
     spec.variant = a.variant
     ds = SD.SegDataset(spec, max_length=None, seed=int(cfg.get("seed", 42)), allow_test=a.allow_test)
@@ -135,16 +137,26 @@ def cmd_cachecheck(a) -> int:
     pos = torch.stack([p[1] for p in pr]).cuda()
     slot = ds.lay.slot(spec.arm)
     sp = ds.step_positions().cuda()                      # the layout's code positions (seg_dataset MAP LAYOUTS)
+    from eo.generate import uncached as UN
+    model = UN.for_decoding(model)       # M6: a MoR model decodes through UncachedMoR; any other model is unchanged
     t0 = time.time()
     r = SEG.cache_check(model, ids, pos, slot, a.steps, autocast=autocast, step_positions=sp)
     c = SEG.cache_check(model, ids, pos, slot, a.steps, autocast=autocast, cache_offset=1, step_positions=sp)
     passed = bool(r["max_ulp_diff"] <= SEG.CACHE_ULPS and r["codes_in_slot"])
     fires = bool(c["max_ulp_diff"] > SEG.CACHE_ULPS)
+    gate = None
+    if isinstance(model, UN.UncachedMoR):
+        # the uncached decode against ONE teacher-forced forward over the decoded sequence (UN.prefix_gate)
+        g = UN.prefix_gate(model, ids, pos, slot, a.steps, step_positions=sp, autocast=autocast)
+        gc = UN.prefix_gate(model, ids, pos, slot, a.steps, step_positions=sp, autocast=autocast, position_offset=1)
+        gate = {"check": g, "control_positions_one_off": gc}
+        passed, fires = passed and g["within"], fires and not gc["within"]
     rec = {"config": a.config, "checkpoint": a.checkpoint, "overrides": list(a.override), "task": spec.task,
            "arm": spec.arm, "frames": spec.frames, "split": spec.split, "views": views, "precision": a.precision,
            "map_order": spec.map_order, "map_shift": spec.map_shift, "step_positions_head": sp[:8].tolist(),
            "rule": f"cached = recomputed within {SEG.CACHE_ULPS} rounding steps of {a.precision}",
            "check": r, "control_positions_one_off": c, "pass": passed, "control_fires": fires,
+           "mor_prefix_gate": gate,
            "seconds": time.time() - t0, "gpu": torch.cuda.get_device_name(0), "fork_commit": _commit()}
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,14 @@
+# @package _global_
+#
+# Paper C flagship 2, M2's control B, the same samples with equal weights (docs/plans/paper_c_rl.md §3.3, §5 M2): RL's
+# settings, but every map weighs the RL run's mean |A / sigma| at the same update (rl.control_b_from: that run's
+# rl_updates.jsonl), with RL's KL. Self-training on the model's own maps, with no reward. The KL guard is off (as BEN's
+# control B); its G_t is logged. Differs from s70j_b4375_rl in exactly rl.control, rl.control_b_from and rl.kl_guard.
+defaults:
+  - s70j_b4375_rl
+  - _self_
+
+rl:
+  control: B
+  control_b_from: ???
+  kl_guard: null

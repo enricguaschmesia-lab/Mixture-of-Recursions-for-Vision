@@ -1,0 +1,8 @@
+# @package _global_
+#
+# Paper C flagship 2, RL at LR 1.0e-3: R2's edge rule, run only if the grid selects its neighbour (docs/plans/paper_c_rl.md R2). Differs from benv2_rl in exactly learning_rate.
+defaults:
+  - benv2_rl
+  - _self_
+
+learning_rate: 1.0e-3

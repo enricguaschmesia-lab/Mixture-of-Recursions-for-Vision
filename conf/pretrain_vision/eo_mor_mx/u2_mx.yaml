@@ -1,0 +1,20 @@
+# @package _global_
+#
+# ARM U2-mx — uniform depth 2 from step 0 on the mixture, seed 42 (C3's fixed depth; with V5-mx, Paper C §6.3 item 1).
+# The diff from r_mx IN FULL: mor.token.depth_table over the mixture's nine slots (eo/train/depth_table.py, THE
+# MIXTURE'S FRAME; eo/routing/mx_classes.py), every row at depth 2, gate one (alpha at every exit), seed 0, as P4's
+# arm_a10crb3trnct2g1_random. Image rows apply to that modality in every stream; dates, task tokens, delimiters and
+# padding take depth 3. Not separated, as in P4: the gate (one, against the random router's top of three uniforms).
+# Gate: verify_mor_mx.py MX5.
+defaults:
+  - r_mx
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      rows: {S2L2A: [0.0, 1.0, 0.0], S1: [0.0, 1.0, 0.0], DEM: [0.0, 1.0, 0.0], NDVI: [0.0, 1.0, 0.0],
+             LULC: [0.0, 1.0, 0.0], BEN: [0.0, 1.0, 0.0], PASTIS: [0.0, 1.0, 0.0], CLOUDSEN12: [0.0, 1.0, 0.0],
+             KUROSIWO: [0.0, 1.0, 0.0]}
+      gate: one
+      seed: 0

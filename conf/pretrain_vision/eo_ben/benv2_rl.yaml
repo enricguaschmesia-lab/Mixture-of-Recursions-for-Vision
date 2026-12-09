@@ -1,0 +1,50 @@
+# @package _global_
+#
+# Paper C flagship 2, RL on BEN v2's macro F1 (docs/plans/paper_c_rl.md §3, §4; 2026-12-04): online RLOO (eo/rl/trainer.py,
+# which pretrain.py selects under rl.enable) from a fine-tuned save of O4b's recipe (benv2_opt_d8), on its own training
+# patches less R2's 2,000 train-dev rows, each drawn in S2 or S1+S2 and in the view O4b's key draws. K = 8 at temperature
+# 1, the reward of eo/rl/reward.py at a one-epoch window of counts, beta 0.05 against the start, sigma over 50 updates.
+# Two epochs: 18,000 inputs / 64 = 282 updates an epoch by HF's count (the last of 16 inputs); 562 updates, a warm-up of
+# 28 (5%), then constant (num_decay_steps 0); a save every 140 updates and at the end. No evaluation during training.
+# The KL guard (R2) stops a run whose G_t passes 1.0 nat. The grid's overlays (benv2_rl_lr*) set the LR. Launch (one
+# GPU; the start's run seed is the run's seed):
+#   bash eo/scripts/train_eo.sh --arm rlb42 --config eo_ben/benv2_rl_lr1e-4 --gpu a100 --init-from <base> \
+#        finetune.continue_from=<O4b checkpoint-3756> rl.counts=<counts npz> rl.counts_sha256=<its sha256>
+# Differs from benv2_opt_d8 in: ben.eval_role, ben.conditions, ben.train_dev, finetune.continue_from, rl, the LR and
+# schedule, save_steps, the micro-batch (64, no accumulation) and the W&B project.
+defaults:
+  - benv2_opt_d8
+  - _self_
+
+ben:
+  eval_role: null                 # val is read only by the reads (eo/scripts/rl_read.py)
+  conditions: [S2, S1S2]          # BEN v2's two rows; S1 alone is never read
+  train_dev: /data/enric/reports/paper_c/rl/train_dev_rows.npy
+finetune:
+  continue_from: ???              # the start save, e.g. O4b seed 42's checkpoint-3756
+rl:
+  enable: true
+  task: ben
+  k: 8
+  beta: 0.05
+  sigma_window: 50
+  control: null                   # null (RL), B (equal weights), perm (RL12's control); A is benv2_rl_ctlA
+  control_b_from: null            # control B: the RL run's rl_updates.jsonl
+  kl_guard: 1.0                   # R2's KL guard (eo/rl/rloo.KLGuard): stop at the first update whose G_t, the mean KL per
+  kl_guard_window: 10             # sample over the last 10 updates' samples, passes 1.0 nat; no checkpoint at that update
+  counts: ???                     # eo/scripts/rl_counts.py decode's npz, for this start save
+  counts_sha256: ???
+  train_dev_sha256: 25770c2150a0f3e669067336e6686db64a99b9ee21a027a00861874c10261922
+
+precision: fp32                   # on-policy (gate RL5): at bf16 the sampler's and the trainer's log-prob of a sample differ
+                                  # by about 0.03 nats (a CPU trial, 2026-12-04), 6x RL5's bf16 bound; at fp32 by about 3e-6
+learning_rate: ???                # the grid: benv2_rl_lr3e-5, benv2_rl_lr1e-4, benv2_rl_lr3e-4
+num_train_steps: 562
+stop_steps: 562
+num_warmup_steps: 28
+lr_scheduler_kwargs:
+  num_decay_steps: 0              # constant after the warm-up, so saves along a run are comparable
+save_steps: 140
+per_device_train_batch_size: 64   # one micro-batch an update
+eval_on_start: false
+wandb_project: mor-eo-paperc-rl
