@@ -39,6 +39,7 @@ there is no /data on RCP, and the private project root is named by the alias's
 /data on the workstation, so the remote setting can never relax the local guard.
 `v100` (2026-11-08) is EPFL SCITAS Izar's V100, launched through an sbatch wrapper
 (`MOR_EO_IZAR`). Slurm exposes only the allocated cards, so resolution is unchanged.
+`l40s` (2026-12-10) is EPFL SCITAS Kuma's L40S, launched the same way (`MOR_EO_KUMA`).
 
 SEVERAL GPUS (2026-10-20). `resolve_n(alias, n)` picks n cards of one alias for a
 multi-GPU (DDP) run, and `assert_selected(alias, n)` proves the process sees exactly
@@ -110,6 +111,16 @@ GPU_ALIASES: Dict[str, GpuSpec] = {
              "measured 2026-11-07); bf16 is emulated. Remote: launched only through the Izar "
              "sbatch wrapper; large outputs under $MOR_EO_IZAR, not /data.",
         large_output_env="MOR_EO_IZAR",
+    ),
+    # sm_89 is shared by every Ada card, so the name decides: "L40S" is not in "NVIDIA L40".
+    "l40s": GpuSpec(
+        alias="l40s",
+        name_contains="L40S",
+        compute_capability=(8, 9),
+        note="Ada, EPFL SCITAS Kuma (Slurm). fp16/bf16 tensor cores (266 TFLOP/s fp16, 274 bf16, "
+             "44 fp32, measured 2026-12-06), 45 GiB. Remote: launched only through the Kuma "
+             "sbatch wrapper; large outputs under $MOR_EO_KUMA, not /data.",
+        large_output_env="MOR_EO_KUMA",
     ),
 }
 

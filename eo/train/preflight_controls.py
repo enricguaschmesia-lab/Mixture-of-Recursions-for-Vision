@@ -534,6 +534,26 @@ def main(argv=None) -> int:
         ("titanv: MOR_EO_IZAR cannot relax /data", "MOR_SAVE_DIR", dict(env={**izar_env}, gpu_alias="titanv")),
     ]
 
+    # --- remote site 3 (SCITAS Kuma L40S, 2026-12-10): the same rules under MOR_EO_KUMA.
+    # Izar and Kuma share /home but not /scratch, so their roots must not be interchangeable. ---
+    kuma = tmp / "kuma"
+    kuma_env = _env(MOR_EO_KUMA=str(kuma), MOR_SAVE_DIR=str(kuma / "runs"), HF_HOME=str(kuma / "hf"),
+                    WANDB_DIR=str(kuma / "runs/wandb"), WANDB_MODE="offline")
+    kuma_base = _results(kuma_env, gpu_alias="l40s", overrides=NO_COORDS)
+    if not all(kuma_base.values()):
+        print(f"  BROKEN l40s BASELINE -- failing: {[k for k, v in kuma_base.items() if not v]}")
+        return 1
+    cases += [
+        ("l40s: MOR_EO_KUMA unset",               "MOR_SAVE_DIR", dict(env={k: v for k, v in kuma_env.items() if k != "MOR_EO_KUMA"}, gpu_alias="l40s")),
+        ("l40s: MOR_EO_KUMA relative",            "MOR_SAVE_DIR", dict(env={**kuma_env, "MOR_EO_KUMA": "kuma"}, gpu_alias="l40s")),
+        ("l40s: MOR_SAVE_DIR outside Kuma root",  "MOR_SAVE_DIR", dict(env={**kuma_env, "MOR_SAVE_DIR": "/data/enric/runs"}, gpu_alias="l40s")),
+        ("l40s: HF_HOME outside Kuma root",       "HF_HOME",      dict(env={**kuma_env, "HF_HOME": "/data/enric/hf"}, gpu_alias="l40s")),
+        ("l40s: WANDB_DIR outside Kuma root",     "W&B",          dict(env={**kuma_env, "WANDB_DIR": "/data/enric/runs/wandb"}, gpu_alias="l40s")),
+        ("l40s: MOR_EO_IZAR does not serve Kuma", "MOR_SAVE_DIR", dict(env={**{k: v for k, v in kuma_env.items() if k != "MOR_EO_KUMA"}, "MOR_EO_IZAR": str(kuma)}, gpu_alias="l40s")),
+        ("v100: MOR_EO_KUMA does not serve Izar", "MOR_SAVE_DIR", dict(env={**kuma_env}, gpu_alias="v100")),
+        ("titanv: MOR_EO_KUMA cannot relax /data", "MOR_SAVE_DIR", dict(env={**kuma_env}, gpu_alias="titanv")),
+    ]
+
     # --- multi-GPU (2026-10-20, --gpus N): an RCP pod with N identical cards. Each
     # case is a way a DDP run trains a different recipe, or resumes wrongly, with
     # exit 0: a rounded batch, a padded eval, a resume that restores no RNG state or
@@ -1303,6 +1323,11 @@ def main(argv=None) -> int:
         ("--gpus 2 on a v100 node",              "multi-gpu",
          _results(env={**izar_env, "CUDA_VISIBLE_DEVICES": "0,1"}, n_gpus=2, gpu_alias="v100")),
     ] + [
+        (f"l40s: {name} under the Kuma root", name, kuma_base) for name in ("MOR_SAVE_DIR", "HF_HOME", "W&B")
+    ] + [
+        ("--gpus 4 on an l40s node",             "multi-gpu",
+         _results(env={**kuma_env, "CUDA_VISIBLE_DEVICES": "0,1,2,3"}, n_gpus=4, gpu_alias="l40s")),
+    ] + [
         ("token set: clean resolves to val_clean", "token set", _results(env=GOOD_ENV, config=clean_cfg)),
         ("train root: a good root passes",         "train root", _results(env=tenv["ok"], config=train_cfg)),
         ("train root: partial, allowed (smoke)",   "train root",
@@ -1333,6 +1358,7 @@ def main(argv=None) -> int:
     from eo.train.gpu import GpuInfo, resolve, resolve_n
     a100 = GpuInfo(0, "NVIDIA A100-SXM4-80GB", (8, 0), 81920)
     v100 = GpuInfo(0, "Tesla V100-PCIE-32GB", (7, 0), 32768)
+    l40s = [GpuInfo(i, "NVIDIA L40S", (8, 9), 46068) for i in range(4)]
     ws_both = [GpuInfo(0, "NVIDIA GeForce GTX TITAN X", (5, 2), 12288), GpuInfo(1, "NVIDIA TITAN V", (7, 0), 12288)]
     res_cases = [
         ("resolve a100 on an RCP pod",            [a100], "a100", 0),
@@ -1349,6 +1375,11 @@ def main(argv=None) -> int:
         ("v100 alias on the TITAN V refuses",     ws_both, "v100", None),
         ("titanv alias on a V100 refuses",        [v100], "titanv", None),
         ("v100 alias on an A100 refuses",         [a100], "v100", None),
+        # Every Ada card is sm_89: the plain L40 must not pass as an L40S.
+        ("resolve l40s on a Kuma node",           l40s[:1], "l40s", 0),
+        ("l40s alias on an L40 refuses",          [GpuInfo(0, "NVIDIA L40", (8, 9), 46068)], "l40s", None),
+        ("l40s alias on Kuma's H100 refuses",     [GpuInfo(0, "NVIDIA H100", (9, 0), 95830)], "l40s", None),
+        ("a100 alias on an L40S refuses",         l40s[:1], "a100", None),
     ]
     print("\nalias resolution (fake inventories):")
     res_ok = 0
@@ -1372,6 +1403,8 @@ def main(argv=None) -> int:
         ("titanv x2 on the workstation refuses",  ws, "titanv", 2, None),
         ("v100 x2 on a two-V100 node",            [v100, GpuInfo(1, "Tesla V100-PCIE-32GB", (7, 0), 32768)], "v100", 2, [0, 1]),
         ("v100 x2, 32 GB + 16 GB refuses",        [v100, GpuInfo(1, "Tesla V100-SXM2-16GB", (7, 0), 16384)], "v100", 2, None),
+        ("l40s x4 on four L40S",                  l40s, "l40s", 4, [0, 1, 2, 3]),
+        ("l40s x4 on two L40S refuses",           l40s[:2], "l40s", 4, None),
     ]
     for label, inv, alias, n, want in n_cases:
         try:
