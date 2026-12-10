@@ -25,6 +25,10 @@ Each check has a deliberately broken control that must fail it (CLAUDE.md rule 2
         --raw /data/enric/data/TerraMesh/val --per-shard 16 --full --tag full
 
 Writes /data/enric/reports/a2_seg/step26/verify_<split>_<tag>.json. Exit 1 if any check fails or any control passes.
+
+Paper C Thread 1, C1.U (2026-12-10, U0): --frozen-root and --reports re-root the workstation paths for a Kuma node
+(tokenize_train_lulc_maps.py's options); DEVICE lets eo/experiments/paper_c/c1u_crosscard.py run harness_codes on the
+CPU. Defaults unchanged.
 """
 from __future__ import annotations
 
@@ -46,6 +50,7 @@ from eo.terramesh_tok import contract as C  # noqa: E402
 from eo.terramesh_tok import train_split as TS  # noqa: E402
 
 REPORTS = Path("/data/enric/reports/a2_seg/step26")
+DEVICE = "cuda"              # C1.U: c1u_crosscard.py sets "cpu" for harness_codes
 TASK = "lulc"
 CEILING_BAR = 0.90           # the arm's LULC val ceiling is 0.9538 (nearest rule, Step 1.3)
 CONTROL_MIOU = 0.5
@@ -75,9 +80,9 @@ def harness_codes(tok, labels: np.ndarray, assign=None, chunk: int = 64) -> np.n
     out = []
     for s in range(0, len(labels), chunk):
         if assign is None:
-            x = H.render_crops(labels[s:s + chunk], TASK, "universal", tok.input_size, "crop224", "cuda")
+            x = H.render_crops(labels[s:s + chunk], TASK, "universal", tok.input_size, "crop224", DEVICE)
         else:
-            lab = torch.as_tensor(np.ascontiguousarray(labels[s:s + chunk]), device="cuda").long()
+            lab = torch.as_tensor(np.ascontiguousarray(labels[s:s + chunk]), device=DEVICE).long()
             x = P.render(lab, assign, tok.input_size, P.UNIVERSAL)
         out.append(run_fixed(tok.encode, x, tok.batch).reshape(len(labels[s:s + chunk]), -1).int().cpu().numpy())
     return np.concatenate(out)
@@ -110,8 +115,15 @@ def main():
     ap.add_argument("--full", action="store_true", help="also read the whole array (absent rows zero)")
     ap.add_argument("--seed", type=int, default=20261122)
     ap.add_argument("--tag", default="check")
+    ap.add_argument("--frozen-root", type=Path, default=None, help="C1.U: a copy of frozen.FROZEN (files re-hashed)")
+    ap.add_argument("--reports", type=Path, default=REPORTS, help="C1.U: where the report goes")
     a = ap.parse_args()
     import torch
+    if a.frozen_root:                                     # re-root the record's absolute weights path too
+        old, new = str(frozen.FROZEN), str(a.frozen_root)
+        frozen.FROZEN = a.frozen_root
+        _record = frozen.record
+        frozen.record = lambda arm, _r=_record: {**_r(arm), "loader_frozen": _r(arm)["loader_frozen"].replace(old, new)}
 
     art = a.artifact
     card = json.loads((art / "card.json").read_text())
@@ -236,8 +248,8 @@ def main():
     rep["failed"] = fails
     rep["pass"] = not fails
     rep["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    REPORTS.mkdir(parents=True, exist_ok=True)
-    outp = REPORTS / f"verify_{card['split']}_{a.tag}.json"
+    a.reports.mkdir(parents=True, exist_ok=True)
+    outp = a.reports / f"verify_{card['split']}_{a.tag}.json"
     with open(str(outp) + ".tmp", "w") as fh:
         json.dump(rep, fh, indent=1, default=str)
     Path(str(outp) + ".tmp").replace(outp)

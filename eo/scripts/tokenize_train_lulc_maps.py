@@ -8,6 +8,11 @@ rows, and val's rows for R1's held-out map CE.
             (train_split._fetch); Major TOM's LULC (205 GB) is not needed and its rows stay absent.
     val     val's local raw LULC tars (90, both corpora, 89,088 rows): nothing is downloaded.
 
+Paper C Thread 1, C1.U (2026-12-10, U0): the same script for LULC in the universal map tokenizer everywhere. Options
+only, each default the old behaviour: --corpora (train: also Major TOM's 798 tars, 205.0 GB), --arm takes every frozen
+tokenizer (frozen.ALL: b4375_224, the task maps' arm), and --tm-root / --frozen-root re-root the workstation paths for
+a Kuma node (its tars fetched to the node's $TMPDIR and deleted once written, --delete-raw).
+
 Per shard, in the index's order: read its members in tar order, check the tar's stems against the index's rows
 for that shard, centre-crop each map to 224 (train_split.crop: the contract's window, = preprocess.center_crop,
 which Step 1 read val's maps with), render it with the universal palette and LULC's fixed assignment (class c ->
@@ -54,12 +59,18 @@ from eo.terramesh_tok import contract as C  # noqa: E402
 from eo.terramesh_tok import train_split as TS  # noqa: E402
 
 TM = Path("/data/enric/data/TerraMesh")
-LISTING = TM / "train_meta/hf_train_listing.json"
-TRAIN_PLAN = TM / "train_tok/plan.json"                # the train root's plan (its copy on g49 is the same file)
-SPLITS = {
-    "train": {"index": TM / "train_coords/tok_index.parquet", "raw": None, "corpora": ("ssl4eos12",)},
-    "val": {"index": TM / "val/tok_index.parquet", "raw": TM / "val", "corpora": ("majortom", "ssl4eos12")},
-}
+
+
+def paths(tm: Path):
+    """(listing, the train root's plan, splits) under a TerraMesh root: the workstation's by default (C1.U: or a copy
+    of the same files on another machine, --tm-root)."""
+    return (tm / "train_meta/hf_train_listing.json", tm / "train_tok/plan.json", {
+        "train": {"index": tm / "train_coords/tok_index.parquet", "raw": None, "corpora": ("ssl4eos12",)},
+        "val": {"index": tm / "val/tok_index.parquet", "raw": tm / "val", "corpora": ("majortom", "ssl4eos12")},
+    })
+
+
+LISTING, TRAIN_PLAN, SPLITS = paths(TM)                 # the train root's plan (its copy on g49 is the same file)
 CHUNK = 2048                                             # maps rendered at once (tokenize_maps' size; Titan X fits it)
 TASK = "lulc"
 
@@ -104,11 +115,17 @@ def read_shard(raw_root: Path, shard: str):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", choices=list(SPLITS), required=True)
-    ap.add_argument("--arm", choices=list(frozen.ARMS), default="aligned")
+    ap.add_argument("--arm", choices=list(frozen.ALL), default="aligned")
+    ap.add_argument("--tm-root", type=Path, default=TM, help="C1.U: the TerraMesh root holding the listing, the plan, "
+                    "the indices and val's raw tars (default: the workstation's)")
+    ap.add_argument("--frozen-root", type=Path, default=None, help="C1.U: a copy of the frozen tokenizers' directory "
+                    "(default: frozen.FROZEN); every file is still re-hashed against its SHA256SUMS")
+    ap.add_argument("--corpora", default=None, help="C1.U: comma-separated corpora (default: the split's; train "
+                    "ssl4eos12 only, as Step 2.6)")
     ap.add_argument("--index", type=Path, default=None, help="the token root's tok_index.parquet (default: the split's)")
     ap.add_argument("--out", type=Path, default=None, help="the artifact directory (never inside a token root)")
     ap.add_argument("--work", type=Path, default=None, help="train: where the tars land (kept unless --delete-raw)")
-    ap.add_argument("--listing", type=Path, default=LISTING)
+    ap.add_argument("--listing", type=Path, default=None, help="default: <tm-root>/train_meta/hf_train_listing.json")
     ap.add_argument("--revision", default=None, help="train: HF revision (default: the train root's plan.json hf_revision)")
     ap.add_argument("--plan", action="store_true", help="list what would be read and written; touch nothing")
     ap.add_argument("--only", default=None, help="comma-separated shard names (validation runs)")
@@ -118,7 +135,22 @@ def main():
     ap.add_argument("--expect-gpu", default=None)
     a = ap.parse_args()
 
-    spec = SPLITS[a.split]
+    listing, train_plan, splits = paths(a.tm_root)
+    a.listing = a.listing or listing
+    spec = dict(splits[a.split])
+    if a.corpora:
+        spec["corpora"] = tuple(a.corpora.split(","))
+        if not set(spec["corpora"]) <= {"majortom", "ssl4eos12"}:
+            raise SystemExit(f"--corpora: unknown corpus in {spec['corpora']}")
+    if a.frozen_root:                                     # re-root the record's absolute weights path too
+        old, new = str(frozen.FROZEN), str(a.frozen_root)
+        frozen.FROZEN = a.frozen_root
+        _record = frozen.record
+        def _rerooted(arm, _r=_record):
+            rec = _r(arm)
+            rec["loader_frozen"] = rec["loader_frozen"].replace(old, new)
+            return rec
+        frozen.record = _rerooted
     index = a.index or spec["index"]
     idx = pd.read_parquet(index)
     if not (idx.row.values == np.arange(len(idx))).all():
@@ -129,7 +161,7 @@ def main():
     sel_rows = int(idx.source_shard.isin(shards).sum())
     if a.split == "train":
         files = json.loads(a.listing.read_text())["files"]["LULC"]
-        revision = a.revision or json.loads(TRAIN_PLAN.read_text())["hf_revision"]
+        revision = a.revision or json.loads(train_plan.read_text())["hf_revision"]
         size = sum(files[s]["size"] for s in shards)
         print(f"train: {len(shards)} LULC tars, {size / 1e9:.2f} GB at revision {revision}; {sel_rows} rows of {n}",
               flush=True)
@@ -250,6 +282,10 @@ def main():
     if n_present != expect:
         raise RuntimeError(f"present {n_present} != rows of the done shards {expect}")
     all_done = set(done) >= set(plan_shards(idx, spec["corpora"]))
+    commit = subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"], capture_output=True,
+                            text=True).stdout.strip()
+    if not commit and (REPO / "KUMA_SOURCE.txt").exists():   # a Kuma checkout has no .git (kuma/sync_code.sh)
+        commit = (REPO / "KUMA_SOURCE.txt").read_text().strip()
     meta = {"split": a.split, "arm": a.arm, "task": TASK, "frozen": tok.frozen, "tokenizer_record": tok.record(),
             "palette": "eo.maps.palette.UNIVERSAL", "palette_sha256": P.palette_record()["sha256"],
             "assignment": list(P.TASKS[TASK].assign), "render": "nearest to the tokenizer's input size",
@@ -261,8 +297,7 @@ def main():
             "corpora": list(spec["corpora"]), "gpu": gpu, "revision": revision,
             "listing": str(a.listing) if a.split == "train" else None,
             "listing_sha256": sha256_file(a.listing) if a.split == "train" else None,
-            "fork_commit": subprocess.run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"],
-                                          capture_output=True, text=True).stdout.strip(),
+            "fork_commit": commit,
             "written": time.strftime("%Y-%m-%d %H:%M:%S")}
     assert meta["palette_sha256"] == tok.frozen["palette_sha256"], "palette differs from the frozen record"
     if all_done:                                         # the stats read every present row: only at the end
