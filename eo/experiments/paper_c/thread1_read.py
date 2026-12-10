@@ -24,8 +24,8 @@ A C1.4 RUN COUNTS ONLY IF (fixed 10 Dec, 14:03; `run_record`) its own records, p
   health      every logged loss, grad norm and eval CE finite. A run that never goes below its start's eval CE counts, and
               the read names it: M1' and M1'-K can already write maps, so for them it is a result, not a failure (S's own
               health rule called it one, from starts that had never written a map)
-  reads       every val view at its decode's precision: a map with its Z8 record (passed, its control fired), BEN at fp32
-              (eval_ben.py writes no record when its cache check fails)
+  reads       every val view at its decode's precision: a map with its Z8 record (passed at that precision, its control
+              fired: `z8_verdict`), BEN at fp32 (eval_ben.py writes no record when its cache check fails)
 A zero-shot read must be of the curve's own start before the reset (C14_ZERO; its rows play no part in that read), by run,
 checkpoint and SHA-256. Merge must be the plan's recipe over S's four seed-42 adapters (merge.json).
 
@@ -61,6 +61,8 @@ THE RULES (the plan's, copied; scores in points, x 100)
     python eo/experiments/paper_c/thread1_read.py bars [--out DIR]          S's bars, recomputed from S's records
     python eo/experiments/paper_c/thread1_read.py c12 SPEC.json [--out DIR]   C1.2 (spec: C12_SPEC below)
     python eo/experiments/paper_c/thread1_read.py c14 SPEC.json [--out DIR]   C1.4 (spec: C14_SPEC below)
+    python eo/experiments/paper_c/thread1_read.py z8 RECORD.json              one Z8 record's verdict (C1.4's job reads it):
+                                                                              exit 0 passed, 1 failed, 3 unreadable
     python eo/experiments/paper_c/thread1_read.py selftest                    each loader and rule, with controls
 """
 from __future__ import annotations
@@ -176,13 +178,46 @@ def ben_score(path, row: str, run=None, checkpoint=None) -> dict:
     return {"value": 100.0 * float(d["marginal_macro_f1_at_0.5"]), "file": str(f), "checkpoint": d["checkpoint"]}
 
 
+Z8_ROUNDING = 1000.0        # A2's Step 4.1, item 15: an fp32 drift this many times below its own control's is rounding
+
+
+def z8_verdict(d: dict) -> tuple:
+    """(passed, why) for one Z8 record (eval_seg.py cachecheck) at the precision it was taken at, by A2's rules
+    (docs/plans/a2_segmentation.md, Steps 3.6, 4.1 and 5.2; eo/experiments/segmentation/step41_read.py). The control, the
+    cache fed positions one off, must fire in every case.
+      bf16   the record's own flag: at most 4 rounding steps.
+      fp32   that flag asks for 4 steps here too, which a change of GEMM shape alone exceeds (of A2's 48 fp32 records on
+             A100s one passes it), so it is not read. The drift is within max(4 steps, 2 x the round-off floor measured on
+             the same prompts), or at least 1,000 times below the control's; every code is in the slot; and the control is
+             outside that tolerance."""
+    c, ctl = d.get("check") or {}, d.get("control_positions_one_off") or {}
+    if d.get("control_fires") is not True:
+        return False, f"control_fires {d.get('control_fires')!r}, not True"
+    if d.get("precision") == "bf16":
+        return d.get("pass") is True, f"pass {d.get('pass')!r} at bf16 (4 rounding steps)"
+    if d.get("precision") != "fp32":
+        return False, f"no rule at precision {d.get('precision')!r}"
+    if c.get("codes_in_slot") is not True:
+        return False, "codes outside the slot at fp32"
+    if ctl.get("within") is not False:
+        return False, "the control is within the fp32 tolerance"
+    drift, off = (float(x.get("max_abs_logit_diff", "nan")) for x in (c, ctl))
+    if not (np.isfinite(drift) and np.isfinite(off)):
+        return False, f"drift {drift} and control {off} at fp32"
+    if c.get("within") is True:
+        return True, f"drift {drift:.1e} within max(4 steps, 2 x the floor) = {c.get('tol', float('nan')):.1e} at fp32"
+    return drift * Z8_ROUNDING <= off, (f"drift {drift:.1e} at fp32, above max(4 steps, 2 x the floor), and the control's {off:.1e} "
+                                        f"is {off / drift if drift else float('inf'):,.0f} times it (rounding from {Z8_ROUNDING:,.0f})")
+
+
 def z8_problems(path, task: str, run, checkpoint, precision) -> list:
-    """A2's cache check (Z8) for the decode a map read came from: passed, its control fired, same task, checkpoint and
-    precision (read_ms.py's validity rule for S)."""
+    """A2's cache check (Z8) for the decode a map read came from: passed at its precision with its control firing
+    (`z8_verdict`), same task, checkpoint and precision (at bf16, read_ms.py's validity rule for S)."""
     d = json.loads(Path(path).read_text())
-    bad = [f"Z8 {k} {got!r}, not {want!r}" for k, got, want in
-           (("pass", d.get("pass"), True), ("control_fires", d.get("control_fires"), True),
-            ("task", d.get("task"), task), ("precision", d.get("precision"), precision)) if got != want]
+    passed, why = z8_verdict(d)
+    bad = [] if passed else [f"Z8: {why}"]
+    bad += [f"Z8 {k} {got!r}, not {want!r}" for k, got, want in
+            (("task", d.get("task"), task), ("precision", d.get("precision"), precision)) if got != want]
     if _tail(d.get("checkpoint", "")) != (run, checkpoint):
         bad.append(f"Z8 of {d.get('checkpoint')!r}, not {run}/{checkpoint}")
     return bad
@@ -849,6 +884,10 @@ def selftest() -> int:
     c5 = raises(lambda: score("kurosiwo/map", ks / "full_k8/score.json", ksr, "checkpoint-3375"))
     check("R3 map record controls", c1 and c2 and c3 and c4 and c5, f"K = 40: {c1!r}; another task: {c2!r}; another "
           f"checkpoint: {c3!r}; a failed Z8: {c4!r}; no Z8 record in a spec: {c5!r}")
+    # R3b: Z8 at each precision, on every record A2 kept, against A2's own reader (step41_read.py); then one record altered
+    ok3, d3, cases3 = _z8_cases(tmp, raises)
+    check("R3b Z8's rules are A2's", ok3, d3)
+    check("R3b controls", all(cases3.values()), "failed, or refused by its exit code: " + "; ".join(f"{k}: {v!r}" for k, v in cases3.items()))
     # R4: the outcome
     bars = {c: {"bar": 60.0, "margin": 1.0} for c in CELLS}
 
@@ -959,6 +998,66 @@ def selftest() -> int:
     n_fail = sum(1 for _, ok in res if not ok)
     print(f"\n{len(res)} checks: {len(res) - n_fail} pass, {n_fail} fail ({time.time() - t0:.0f} s)")
     return 1 if n_fail else 0
+
+
+Z8_STORE = Path("/data/enric/reports/a2_seg")             # A2's stored Z8 records, at both precisions, from A100s
+
+
+def _z8_cases(tmp: Path, raises) -> tuple:
+    """z8_verdict on A2's records against A2's own reader, and its controls: (equal, what was read, {control: why})."""
+    sys.path.insert(0, str(REPO))
+    from eo.experiments.segmentation import step41_read as A2
+    n, off, by = {"bf16": [0, 0], "fp32": [0, 0]}, [], {}
+    for f in sorted(Z8_STORE.glob("**/z8_*.json")):
+        d = json.loads(f.read_text())
+        p = d.get("precision")
+        if f.name != f"z8_{p}.json" or "A100" not in d.get("gpu", ""):
+            continue
+        z = A2.z8_of(f.parent, p)
+        a2 = z["control_fires"] and (z["pass"] or (p == "fp32" and z["max_abs_logit_diff"] * 1000.0 <= z["control_abs"]))
+        mine, why = z8_verdict(d)
+        n[p][0] += 1
+        n[p][1] += mine
+        if mine != a2:
+            off.append(str(f))
+        if p == "fp32" and mine and not d["pass"]:
+            by.setdefault("floor" if d["check"]["within"] else "ratio", f)
+    ok = not off and n["fp32"][0] >= 40 and n["bf16"][0] >= 40 and set(by) == {"floor", "ratio"} and n["bf16"][1] < n["bf16"][0]
+    say = (f"equal to step41_read.py's on {n['bf16'][0]} bf16 records ({n['bf16'][1]} pass) and {n['fp32'][0]} fp32 records "
+           f"({n['fp32'][1]} pass); they differ on {len(off)}")
+    if not ok:
+        return ok, f"{say}: {off[:3]}", {}
+    rec = json.loads(by["ratio"].read_text())
+    ctl = rec["control_positions_one_off"]["max_abs_logit_diff"]
+
+    def changed(**kw) -> str:
+        """The verdict on the record that passes by the ratio, with something changed: why it failed, "" if it passed."""
+        d = json.loads(json.dumps(rec))
+        for k, v in kw.items():
+            at, _, key = k.partition("__")
+            if key:
+                d[{"check": "check", "control": "control_positions_one_off"}[at]][key] = v
+            else:
+                d[k] = v
+        passed, why = z8_verdict(d)
+        return "" if passed else why
+    bf = next(f for f in sorted(Z8_STORE.glob("**/z8_bf16.json")) if json.loads(f.read_text())["pass"] is False)
+    t = tmp / "z8"
+    t.mkdir(parents=True, exist_ok=True)
+    (t / "cut.json").write_text(by["ratio"].read_text()[:200])
+    with contextlib.redirect_stdout(io.StringIO()):
+        codes = {k: cmd_z8(f) for k, f in (("ratio", by["ratio"]), ("floor", by["floor"]), ("bf16 failed", bf), ("cut", t / "cut.json"),
+                                           ("missing", t / "none.json"))}
+    cases = {"a bf16 failure, its drift far below its control's": "" if z8_verdict(json.loads(bf.read_text()))[0] else "refused",
+             "a drift 999 times below the control's": changed(check__max_abs_logit_diff=ctl / 999.0),
+             "codes outside the slot": changed(check__codes_in_slot=False),
+             "the control within the tolerance": changed(control__within=True), "a silent control": changed(control_fires=False),
+             "a drift that is not a number": changed(check__max_abs_logit_diff=float("nan"), check__within=True),
+             "another precision": changed(precision="fp16"),
+             "the exit codes": str(codes) if codes == {"ratio": 0, "floor": 0, "bf16 failed": 1, "cut": 3, "missing": 3} else ""}
+    if changed():
+        cases["the record unchanged"] = ""
+    return ok, say, cases
 
 
 OLD_MAPS = {"pastis": "/data/enric/reports/a2_seg/step70e/gen/p7j196_s42_20261128_141935/full_k8/score.json",
@@ -1204,6 +1303,21 @@ def _c14_end_to_end(root: Path, bars: dict) -> tuple:
     return ok, d9, cases
 
 
+def cmd_z8(record: Path) -> int:
+    """One Z8 record's verdict as an exit code: 0 passed, 1 failed, 3 no readable record (neither, so no precision follows
+    from it). 2 is argparse's and 1 also Python's own for a crash, so a caller reads the printed word too."""
+    try:
+        d = json.loads(record.read_text())
+        if not {"precision", "pass", "control_fires", "check", "control_positions_one_off"} <= set(d):
+            raise ValueError("not a Z8 record")
+    except (OSError, ValueError, TypeError) as e:
+        print(f"Z8 unreadable: {record}: {e}")
+        return 3
+    passed, why = z8_verdict(d)
+    print(f"Z8 {'passed' if passed else 'failed'}: {why}")
+    return 0 if passed else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1213,8 +1327,11 @@ def main() -> int:
         p = sub.add_parser(n)
         p.add_argument("spec", type=Path)
         p.add_argument("--out", type=Path, default=OUT)
+    sub.add_parser("z8").add_argument("record", type=Path)
     sub.add_parser("selftest")
     a = ap.parse_args()
+    if a.cmd == "z8":
+        return cmd_z8(a.record)
     if a.cmd == "bars":
         return cmd_bars(a.out)
     if a.cmd == "c12":
