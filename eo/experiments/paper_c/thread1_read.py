@@ -11,7 +11,23 @@ decodes and scores nothing: the records are those the existing tools write.
               per token by eo/experiments/temporal/forgetting_compare.compare.
   time        read_ckpt_nc.sh full's margins.json (pilot_margins.margins_nc) and the run.json beside it.
 A C1.2 arm is read at its final checkpoint (checkpoint-2222), once: every record must name that checkpoint of its run.
-A C1.4 record names the save its run's own rule picked, as S's do.
+A C1.4 run is read at the save its own rule picks, as S's are, and the reader applies that rule itself: a map run's
+lowest map CE over its saves (the earlier on a tie), a BEN row's best K = 8 macro F1 over all 12 saves.
+
+A C1.4 RUN COUNTS ONLY IF (fixed 10 Dec, 14:03; `run_record`) its own records, pulled beside its saves, show
+  start       the weights the plan names, by SHA-256 (C14_STARTS: M1', M1'-K with KuroSiwo's token reset, M0 with its map
+              rows reset), through a packaged continued base; BEN's rows not reset
+  recipe      S's config of the same task and seed, key by key, except the names and paths and the changes C1.4 makes
+              (BEN at 85,680 ids with finetune.reset false; the curve's 3,375 steps with 675 of decay, and its subset)
+  labels      for the curve, the subset its fraction names, by SHA-256 (C14_SUBSETS; none at 100%)
+  seeds       42, 43 and 44, each once
+  health      every logged loss, grad norm and eval CE finite. A run that never goes below its start's eval CE counts, and
+              the read names it: M1' and M1'-K can already write maps, so for them it is a result, not a failure (S's own
+              health rule called it one, from starts that had never written a map)
+  reads       every val view at its decode's precision: a map with its Z8 record (passed, its control fired), BEN at fp32
+              (eval_ben.py writes no record when its cache check fails)
+A zero-shot read must be of the curve's own start before the reset (C14_ZERO; its rows play no part in that read), by run,
+checkpoint and SHA-256. Merge must be the plan's recipe over S's four seed-42 adapters (merge.json).
 
 THE RULES (the plan's, copied; scores in points, x 100)
   bar         per task and BEN row: S-bar - max(1.0, 2 SD*). S-bar is the mean of S's seeds 42-44 at the screening
@@ -50,8 +66,11 @@ THE RULES (the plan's, copied; scores in points, x 100)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
+import io
 import json
+import shutil
 import statistics as st
 import sys
 import time
@@ -97,9 +116,31 @@ C14_SPEC = """{
   "m1l": {"ben": [REC, REC, REC], "pastis": [...], "cloudsen12": [...], "kurosiwo": [...]},
   "label_curve": {"M1-K": {"0.01": [REC x 3], "0.10": [...], "1.00": [...]}, "M0": {...}},
   "zero_shot": {"M1-K": "<thread1_zeroshot.py's read json>", "M0": "..."},
-  "merge": {"ben": REC, "pastis": REC, "cloudsen12": REC, "kurosiwo": REC}
-}  REC = {"path": <a BEN output dir or a score.json>, "run": <run id>, "checkpoint": <the save its rule picked>},
-       and for a map task also "z8": <its decode's z8_<precision>.json>"""
+  "merge": {"run_dir": "<the merged model's directory>", "ben": "<a BEN output dir>",
+            "pastis": {"score": "<score.json>", "z8": "<its z8_<precision>.json>"}, "cloudsen12": {...}, "kurosiwo": {...}}
+}  REC = {"run_dir": <the run's records on the workstation; its name is the run id>, "path": <BEN: the directory of its
+       saves' decodes, <path>/checkpoint-N/val/<row>.json; a map: its score.json>}, and for a map also "z8": <its
+       decode's z8_<precision>.json>"""
+# What the plan fixed for C1.4 (10 Dec 2026): the starts' weights (package_continued.py, gate T14), the label subsets
+# (thread1_subsets.py, gate T15), and the checkpoints whose zero-shot reads are the curve's 0% points.
+C14_STARTS = {"M1+L": "e3a79c40e2f3d66c42e7f5e0baa051ec9283eb40b68c72ca1858017d2b0bc234",
+              "M1-K": "5a031277c0bf3da5f2a4db136ec5dfdd280fb67264e9f854ac797448578aeeca",
+              "M0": "eec03325e6004243f726668a0cf273971eb4001ca7a79dc5b1ed619c9d267380"}
+C14_SUBSETS = {"0.01": "d7828ea8fd941ce325ff76326e7ef4a280ae91fac109b9dbee7b465ef8d6ceb7",
+               "0.10": "3c61b60d7bf62822e71e1ce6864dc6b6c9a9397408b11763ffa4932a8fd664dc", "1.00": None}
+C14_ZERO = {"M1-K": ("t1m1rk_s42_20261209_0937", "checkpoint-3067",
+                     "d1fbf4ee70567bfbdb2827985c7f9bd9dd5a430daa6e4e857c701eb9c01ce383"),
+            "M0": ("t1m0_s42_20261208_0612", "checkpoint-2222",
+                   "dcd345c943183ad189f7046fb29a3137cc097385687eb6120ff61286d97b7b02")}
+M1_DATA = Path("/data/enric/runs/pretrain/paper_c/t1m1r_s42_20261208_1943/temporal_data.json")     # M1''s exposures
+SEEDS = (42, 43, 44)
+RUNS = Path("/data/enric/runs/pretrain")
+S_RUN = {"ben": "phase6/t1bs_s{}_20261205_1312", "pastis": "a2_seg/t1msp7_s{}_20261206_1325",
+         "cloudsen12": "a2_seg/t1msc12_s{}_20261206_1325", "kurosiwo": "a2_seg/t1msks_s{}_20261206_1325"}
+BEN_SAVES = tuple(313 * i for i in range(1, 13))                       # S's 12 saves, one an epoch
+PER_RUN = ("name", "wandb_run_name", "wandb_run_id", "output_dir", "tensorboard_dir", "finetune.init_from",
+           "seg.subset")                                               # a name or a path: the hashes say what it is
+CURVE = {"num_train_steps": 3375, "stop_steps": 3375, "lr_scheduler_kwargs.num_decay_steps": 675}
 
 
 # ------------------------------------------------------------------ loaders
@@ -180,12 +221,160 @@ def score(cell: str, path, run=None, checkpoint=None, z8=None) -> dict:
     return map_score(path, task, run, checkpoint, z8)
 
 
-def _rec(rec, task: str) -> tuple:
-    """REC -> (path, run, checkpoint, z8): {path, run, checkpoint} for BEN, plus z8 for a map task."""
-    want = {"path", "run", "checkpoint"} | ({"z8"} if task != "ben" else set())
+# ------------------------------------------------------------------ a C1.4 run's own records
+
+def _flat(d, at="") -> dict:
+    """A nested config as {dotted key: value}."""
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            out.update(_flat(v, f"{at}{k}."))
+        else:
+            out[f"{at}{k}"] = v
+    return out
+
+
+def recipe_changes(run_cfg: dict, s_cfg: dict) -> dict:
+    """{key: (S's value, the run's)} of every config key that differs, names and paths aside (PER_RUN). A key set to
+    null and a key left out are the same setting."""
+    a, b = _flat(s_cfg), _flat(run_cfg)
+    return {k: (a.get(k), b.get(k)) for k in sorted(set(a) | set(b)) if k not in PER_RUN and a.get(k) != b.get(k)}
+
+
+def ben_pick(root: Path, row: str, run: str) -> dict:
+    """A BEN row at the save S's rule picks: the best K = 8 macro F1 at 0.5 over all 12 saves, the earlier on a tie."""
+    got = sorted(int(d.name.split("-")[1]) for d in Path(root).glob("checkpoint-*"))
+    if tuple(got) != BEN_SAVES:
+        raise ValueError(f"{root}: decodes of saves {got}, not S's {list(BEN_SAVES)}")
+    rs = [ben_score(Path(root) / f"checkpoint-{s}", row, run, f"checkpoint-{s}") for s in BEN_SAVES]
+    best = max(range(len(rs)), key=lambda i: (rs[i]["value"], -i))
+    return {**rs[best], "pick": f"checkpoint-{BEN_SAVES[best]}", "per_save": [r["value"] for r in rs]}
+
+
+def run_log(run_dir: Path) -> dict:
+    """The run's own log: {evals: {step: CE}, saves, steps, start_ce, best_ce, above_start}, refused if a logged loss, grad
+    norm or eval CE is not finite, or if nothing was evaluated after step 0. `above_start` (no later eval below step 0's)
+    refuses nothing: module docstring, health."""
+    h = json.loads((run_dir / "trainer_state.json").read_text())
+    evals = {int(x["step"]): float(x["eval_loss"]) for x in h["log_history"] if "eval_loss" in x}
+    vals = [float(x[k]) for x in h["log_history"] for k in ("loss", "grad_norm", "eval_loss") if k in x]
+    later = [v for s, v in evals.items() if s > 0]
+    if not np.isfinite(vals).all():
+        raise ValueError(f"{run_dir.name}: {int((~np.isfinite(vals)).sum())} logged losses, grad norms or evals are not finite")
+    if not later:
+        raise ValueError(f"{run_dir.name}: no eval after step 0")
+    every = int(h["save_steps"])
+    return {"evals": evals, "saves": [s for s in sorted(evals) if s > 0 and s % every == 0], "steps": int(h["global_step"]),
+            "start_ce": evals.get(0), "best_ce": min(later), "above_start": 0 in evals and min(later) >= evals[0]}
+
+
+def map_pick(log: dict) -> int:
+    """The step of the save S's rule picks for a map run: the lowest eval CE over its saves, the earlier on a tie
+    (step41_select.py)."""
+    return min(log["saves"], key=lambda s: (log["evals"][s], s))
+
+
+def run_record(rec: dict, task: str, start: str, fraction=None) -> dict:
+    """One C1.4 run's {cell: read} after every check of the module docstring. `start` names C14_STARTS' weights,
+    `fraction` the label curve's (None: M1+L, every label)."""
+    import yaml
+    want = {"run_dir", "path"} | ({"z8"} if task != "ben" else set())
     if not isinstance(rec, dict) or set(rec) != want:
         raise ValueError(f"a {task} record is {sorted(want)}, got {rec!r}")
-    return rec["path"], rec["run"], rec["checkpoint"], rec.get("z8")
+    d = Path(rec["run_dir"])
+    run = d.name
+    fi = json.loads((d / "finetune_init.json").read_text())
+    cfg = yaml.safe_load((d / "finetune_config.yaml").read_text())
+    seed = int(cfg["seed"])
+    bad = []
+    if fi.get("weights_sha256") != C14_STARTS[start] or fi.get("init_kind") != "continued":
+        bad.append(f"it started from {str(fi.get('weights_sha256'))[:12]} ({fi.get('init_kind')}), not {start}'s "
+                   f"{C14_STARTS[start][:12]}")
+    if task == "ben" and not (fi.get("reset") or {}).get("skipped"):
+        bad.append("BEN's rows were reset")
+    if seed not in SEEDS:
+        bad.append(f"seed {seed}")
+    allowed = {"model_config.vocab_size": 85_680, "finetune.reset": False} if task == "ben" else {}
+    if fraction is not None:
+        allowed = dict(CURVE, **({"seg.subset_sha256": C14_SUBSETS[fraction]} if C14_SUBSETS[fraction] else {}))
+    s_dir = RUNS / S_RUN[task].format(seed if seed in SEEDS else SEEDS[0])
+    diff = recipe_changes(cfg, yaml.safe_load((s_dir / "finetune_config.yaml").read_text()))
+    got = {k: v[1] for k, v in diff.items()}
+    if got != allowed:
+        off = {k: v for k, v in diff.items() if k not in allowed or allowed[k] != v[1]}
+        bad.append(f"its config differs from {s_dir.name}'s in {off or 'nothing'}; missing changes "
+                   f"{sorted(set(allowed) - set(got)) or 'none'}")
+    if bad:
+        raise ValueError(f"{run}: " + "; ".join(bad))
+    log = run_log(d)
+    if task == "ben":
+        cells = {f"ben/{row}": ben_pick(Path(rec["path"]), row, run) for row in ROWS["ben"]}
+    else:
+        ck = f"checkpoint-{map_pick(log)}"
+        cells = {f"{task}/map": {**score(f"{task}/map", rec["path"], run, ck, rec["z8"]), "pick": ck}}
+    for c in cells.values():                                   # training examples drawn up to the save that is read
+        c["examples"] = int(c["pick"].split("-")[1]) * int(cfg["total_batch_size"])
+    return {"run": run, "seed": seed, "start": start, "fraction": fraction, "steps": log["steps"], "cells": cells,
+            **{k: log[k] for k in ("start_ce", "best_ce", "above_start")}}
+
+
+def three_seeds(recs, task: str, start: str, fraction=None) -> list:
+    """The three runs of one cell of C1.4, in seed order; refused unless they are seeds 42, 43 and 44, each once."""
+    rs = sorted((run_record(r, task, start, fraction) for r in recs), key=lambda r: r["seed"])
+    if tuple(r["seed"] for r in rs) != SEEDS:
+        raise ValueError(f"{task} from {start}{f' at {fraction}' if fraction else ''}: seeds {[r['seed'] for r in rs]}, "
+                         f"not {list(SEEDS)}; the question waits")
+    return rs
+
+
+def zero_shot_read(path, arm: str) -> dict:
+    """The label curve's 0% point: thread1_zeroshot.py's full KuroSiwo read of the arm's own checkpoint (C14_ZERO)."""
+    d = json.loads(Path(path).read_text())
+    run, ck, sha = C14_ZERO[arm]
+    bad = []
+    if _tail(d.get("checkpoint", "")) != (run, ck) or d.get("weights_sha256") != sha:
+        bad.append(f"a read of {'/'.join(_tail(d.get('checkpoint', '')))} ({str(d.get('weights_sha256'))[:12]}), not "
+                   f"{run}/{ck} ({sha[:12]})")
+    if d.get("smoke") is not False or d.get("views") != VIEWS["kurosiwo"] or d.get("frames") != ["post", "pre_2"]:
+        bad.append(f"smoke {d.get('smoke')}, {d.get('views')} views, frames {d.get('frames')}")
+    if bad:
+        raise ValueError(f"{path}: " + "; ".join(bad))
+    z, c = d["zero_shot_K"], d["control_another_scene"]
+    return {"file": str(path), "checkpoint": d["checkpoint"], "mIoU": 100.0 * z["miou4"], "flood_IoU": 100.0 * z["flood_iou"],
+            "another_scene_mIoU": 100.0 * c["miou4"], "another_scene_flood_IoU": 100.0 * c["flood_iou"]}
+
+
+def _merge_module():
+    spec = importlib.util.spec_from_file_location("thread1_merge", REPO / "eo/experiments/paper_c/thread1_merge.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def merge_record(m: dict) -> dict:
+    """Merge's {cell: read} after its checks: merge.json's recipe and inputs are the plan's, and every decode is of its
+    one checkpoint, whose weights are the ones merge.json wrote."""
+    tm = _merge_module()
+    d = Path(m["run_dir"])
+    doc = json.loads((d / "merge.json").read_text())
+    sums = dict(reversed(x.split()) for x in (d / "SHA256SUMS").read_text().splitlines())
+    want = {t: sha for t, (_, sha) in tm.ADAPTERS.items()}
+    got = {t: a.get("weights_sha256") for t, a in doc.get("adapters", {}).items()}
+    bad = []
+    if got != want or (doc.get("keep"), doc.get("lambda")) != (tm.KEEP, tm.LAM):
+        bad.append(f"keep {doc.get('keep')}, lambda {doc.get('lambda')}, adapters "
+                   f"{[t for t in want if got.get(t) != want[t]] or 'as planned'}")
+    if sums.get("./checkpoint-0/model.safetensors") != doc.get("weights_sha256"):
+        bad.append("its weights are not the ones merge.json wrote")
+    if bad:
+        raise ValueError(f"{d}: " + "; ".join(bad))
+    out = {}
+    for c in CELLS:
+        task = c.split("/")[0]
+        r = m[task]
+        out[c] = score(c, r, d.name, "checkpoint-0") if task == "ben" else \
+            score(c, r["score"], d.name, "checkpoint-0", r["z8"])
+    return out
 
 
 # ------------------------------------------------------------------ rules
@@ -510,46 +699,92 @@ def cmd_c12(spec_path: Path, out: Path) -> int:
 
 # ------------------------------------------------------------------ C1.4
 
-def _ks(rec) -> float:
-    path, run, ck, z8 = _rec(rec, "kurosiwo")
-    return map_score(path, "kurosiwo", run, ck, z8)["value"]
+def above_start_line(runs) -> str:
+    """The line that names the runs whose eval CE never went below their start's."""
+    up = [f"{r['run']} ({r['start_ce']:.3f} at its start, {r['best_ce']:.3f} at best)" for r in runs if r["above_start"]]
+    return f"Runs whose eval CE never went below their start's: {'; '.join(up) or 'none'}."
 
 
-def _vals(recs: dict) -> dict:
-    """{task: [REC x n]} -> {cell: [values]}"""
-    out = {}
-    for c in CELLS:
-        task = c.split("/")[0]
-        if task in recs:
-            out[c] = [score(c, *_rec(r, task))["value"] for r in recs[task]]
+def s_examples(cell: str) -> list:
+    """Training examples each S seed had drawn at the save its rule picked: the exposure beside question 2."""
+    import yaml
+    task, row = cell.split("/")
+    out = []
+    for s in SEEDS:
+        d = RUNS / S_RUN[task].format(s)
+        step = int(ben_pick(BEN_VAL / d.name, row, d.name)["pick"].split("-")[1]) if task == "ben" else map_pick(run_log(d))
+        out.append(step * int(yaml.safe_load((d / "finetune_config.yaml").read_text())["total_batch_size"]))
     return out
 
 
 def cmd_c14(spec_path: Path, out: Path) -> int:
     spec = json.loads(spec_path.read_text())
+    unknown = sorted(set(spec) - {"bars", "m1l", "label_curve", "zero_shot", "merge"})
+    if unknown:
+        raise ValueError(f"unknown keys in the spec: {unknown}")
     bars = _load_bars(spec)
     rep = {"spec": str(spec_path), "spec_doc": spec}
-    s_vals = {c: bars[c]["values"] for c in CELLS}
+    lines = ["# Thread 1, C1.4, read by the rules of 3 Dec (choices fixed 10 Dec, 14:03)", ""]
     if "m1l" in spec:
-        rep["question_2"] = q2(s_vals, _vals(spec["m1l"]))
+        runs = {t: three_seeds(spec["m1l"][t], t, "M1+L") for t in TASKS}
+        rep["m1l_runs"] = runs
+        q = rep["question_2"] = q2({c: bars[c]["values"] for c in CELLS},
+                                   {c: [r["cells"][c]["value"] for r in runs[c.split("/")[0]]] for c in CELLS})
+        m1 = {k: int(v["exposure"]) for k, v in json.loads(M1_DATA.read_text())["thread1"]["tasks"].items()}
+        for c in CELLS:
+            task = c.split("/")[0]
+            q["cells"][c]["examples"] = {"S": s_examples(c), "M1": m1[task],
+                                         "M1+L": [m1[task] + r["cells"][c]["examples"] for r in runs[task]]}
+        lines += ["**Question 2: is a LoRA on the one model a better start?**", "",
+                  "| Task / row | S | M1'+L | Difference | Margin | Examples seen: S | M1'+L (M1' included) |",
+                  "|---|---|---|---|---|---|---|"]
+        for c in CELLS:
+            x = q["cells"][c]
+            mark = "above" if x["above"] else "LOSS" if x["loss"] else "level"
+            lines.append(f"| {c} | {x['S_mean']:.2f} | {x['M1L_mean']:.2f} | {x['diff']:+.2f} {mark} | {x['margin']:.2f} | "
+                         f"{st.mean(x['examples']['S']):,.0f} | {st.mean(x['examples']['M1+L']):,.0f} |")
+        lines += ["", f"{q['n_tasks_above']} of 4 tasks above the margin (3 needed): **{q['verdict']}**. Losses: "
+                      f"{q['losses'] or 'none'}. M1' had seen each task's data before its LoRA, so a win is the one model plus "
+                      "a LoRA, not multi-task training alone. " + above_start_line([r for rs in runs.values() for r in rs]), ""]
     if "label_curve" in spec:
         lc = spec["label_curve"]
-        pts = {arm: {fr: [_ks(x) for x in recs] for fr, recs in lc[arm].items()} for arm in ("M1-K", "M0")}
+        runs = {arm: {fr: three_seeds(lc[arm][fr], "kurosiwo", arm, fr) for fr in C14_SUBSETS if fr in lc[arm]}
+                for arm in ("M1-K", "M0")}
+        rep["label_curve_runs"] = runs
+        pts = {arm: {fr: [r["cells"]["kurosiwo/map"]["value"] for r in rs] for fr, rs in runs[arm].items()}
+               for arm in runs}
         rep["label_curve"] = pts
-        rep["question_3"] = q3(pts["M1-K"]["0.10"], pts["M0"]["0.10"])
-        rep["question_3"]["beside"] = {fr: {arm: st.mean(pts[arm][fr]) for arm in pts} for fr in ("0.01", "1.00")
-                                       if all(fr in pts[a] for a in pts)}
-        rep["question_3"]["zero_shot"] = {k: json.loads(Path(p).read_text()) for k, p in
-                                          spec.get("zero_shot", {}).items()}
+        q = rep["question_3"] = q3(pts["M1-K"]["0.10"], pts["M0"]["0.10"])
+        q["beside"] = {fr: {arm: {"mean": st.mean(pts[arm][fr]), "sd": st.stdev(pts[arm][fr])} for arm in pts}
+                       for fr in C14_SUBSETS if all(fr in pts[a] for a in pts)}
+        q["zero_shot"] = {arm: zero_shot_read(f, arm) for arm, f in spec.get("zero_shot", {}).items()}
+        lines += ["**Question 3: does a map task learn faster when other tasks wrote maps first?** KuroSiwo, val mIoU, mean "
+                  "(SD) of three seeds", "", "| Labels | from M1'-K | from M0 | Difference |", "|---|---|---|---|"]
+        z = q["zero_shot"]
+        if set(z) == {"M1-K", "M0"}:
+            lines.append(f"| 0% (zero-shot) | {z['M1-K']['mIoU']:.2f} | {z['M0']['mIoU']:.2f} | "
+                         f"{z['M1-K']['mIoU'] - z['M0']['mIoU']:+.2f} |")
+        for fr, b in q["beside"].items():
+            lines.append(f"| {100 * float(fr):.0f}% | {b['M1-K']['mean']:.2f} ({b['M1-K']['sd']:.2f}) | {b['M0']['mean']:.2f} "
+                         f"({b['M0']['sd']:.2f}) | {b['M1-K']['mean'] - b['M0']['mean']:+.2f} |")
+        lines += ["", f"At 10% of the labels: {q['diff']:+.2f} against a margin of {q['margin']:.2f}: **{q['verdict']}**. Beside "
+                      "it: M1'-K trained 3,067 updates and M0 2,222; M1'-K also trained BEN, which reads S1GRD, KuroSiwo's "
+                      "sensor; every save was picked on all 1,000 val samples. "
+                      + above_start_line([r for a in runs.values() for rs in a.values() for r in rs]), ""]
     if "merge" in spec:
-        mv = {c: score(c, *_rec(spec["merge"][c.split("/")[0]], c.split("/")[0]))["value"] for c in CELLS}
-        rep["merge"] = merge_read({c: bars[c]["S_mean"] for c in CELLS}, mv)
+        mv = merge_record(spec["merge"])
+        rep["merge_reads"] = mv
+        q = rep["merge"] = merge_read({c: bars[c]["S_mean"] for c in CELLS}, {c: r["value"] for c, r in mv.items()})
+        lines += ["**Merge: TIES over S's four seed-42 adapters, no training**", "", "| Task / row | S | Merge | Share of S |",
+                  "|---|---|---|---|"]
+        lines += [f"| {c} | {x['S_mean']:.2f} | {x['merge']:.2f} | {100 * x['share']:.1f}%{' under 95%' if x['under_95'] else ''} |"
+                  for c, x in q["cells"].items()]
+        lines += ["", f"**{q['verdict']}**", ""]
     out.mkdir(parents=True, exist_ok=True)
     (out / "c14.json").write_text(json.dumps(rep, indent=1, default=str) + "\n")
-    for k in ("question_2", "question_3", "merge"):
-        if k in rep:
-            print(f"{k}: {rep[k]['verdict']}")
-    print(f"wrote {out / 'c14.json'}")
+    (out / "c14.md").write_text("\n".join(lines))
+    print("\n".join(lines))
+    print(f"wrote {out / 'c14.json'} and c14.md")
     return 0
 
 
@@ -710,10 +945,17 @@ def selftest() -> int:
           f"q2 with BEN's S1+S2 and PASTIS-7 level: {r2b['n_tasks_above']} tasks above, {r2b['verdict']}; q2 with "
           f"KuroSiwo -2.5: {r2c['verdict']}; q3 at +1.9: {r3c['verdict']}; Merge 0.01 under 95% on BEN S2: "
           f"{mgc['verdict']}")
-    # R8, R9: c12 and c14 end to end on stand-in records (copies of real ones under a fake run's checkpoint-2222)
-    ok8, d8, ok9, d9 = _end_to_end(tmp, ben)
+    # R8: c12 end to end on stand-in records (copies of real ones under a fake run's checkpoint-2222)
+    ok8, d8 = _end_to_end(tmp, ben)
     check("R8 c12 end to end", ok8, d8)
-    check("R9 c14 end to end", ok9, d9)
+    # R9: c14 end to end on S's own runs under C1.4's names: the reader finds S's saves and S's values by itself
+    if maps:
+        with contextlib.redirect_stdout(io.StringIO()):
+            ok9, d9, cases = _c14_end_to_end(tmp / "c14", {**ben, **maps})
+        check("R9 c14 end to end", ok9, d9)
+        check("R9 controls", all(cases.values()), "refused: " + "; ".join(f"{k}: {v!r}" for k, v in cases.items()))
+    else:
+        print(f"[SKIP] R9 c14 end to end: {MAP_READ} not written yet")
     n_fail = sum(1 for _, ok in res if not ok)
     print(f"\n{len(res)} checks: {len(res) - n_fail} pass, {n_fail} fail ({time.time() - t0:.0f} s)")
     return 1 if n_fail else 0
@@ -793,34 +1035,173 @@ def _end_to_end(tmp: Path, ben: dict) -> tuple:
           f"time {r['time']['M1']['verdicts'] if r else None} verdicts; control, M1's BEN record at checkpoint-3756: "
           f"refused {bool(refused)} ({refused!r})")
     ok8 = ok8 and bool(refused)
-    recs = {"ben": [{"path": str(BEN_VAL / run / "checkpoint-3756"), "run": run, "checkpoint": "checkpoint-3756"}
-                    for run in ben["ben/S2"]["runs"]]}
-    for t, f in OLD_MAPS.items():
-        run, ck = _tail(json.loads(Path(f).read_text())["source"]["checkpoint"])
-        recs[t] = [{"path": f, "run": run, "checkpoint": ck, "z8": str(Path(f).parent.parent / "z8_bf16.json")}] * 3
-    ks = recs["kurosiwo"]
-    spec14 = root / "c14_spec.json"
-    spec14.write_text(json.dumps({"bars": str(root / "bars.json"), "m1l": recs,
-                                  "label_curve": {"M1-K": {"0.01": ks, "0.10": ks, "1.00": ks},
-                                                  "M0": {"0.01": ks, "0.10": ks, "1.00": ks}},
-                                  "merge": {t: v[0] for t, v in recs.items()}}))
-    rc = cmd_c14(spec14, out)
-    r = json.loads((out / "c14.json").read_text()) if rc == 0 else {}
-    ok9 = (rc == 0 and r["question_3"]["diff"] == 0.0 and not r["question_3"]["helps"]
-           and abs(r["question_2"]["cells"]["ben/S2"]["diff"]) < 1e-9 and r["question_2"]["verdict"] == "level")
-    spec14c = root / "c14_spec_ctl.json"
-    spec14c.write_text(json.dumps({"bars": str(root / "bars.json"),
-                                   "m1l": dict(recs, ben=[dict(x, checkpoint=FINAL) for x in recs["ben"]])}))
-    try:
-        cmd_c14(spec14c, root / "out_ctl")
-        refused = ""
-    except ValueError as e:
-        refused = str(e)[:120]
-    d9 = (f"S's own BEN records as M1+L and the old base's maps thrice: exit {rc}, q2 BEN S2 diff "
-          f"{r['question_2']['cells']['ben/S2']['diff'] if r else None:.2e}, q2 {r.get('question_2', {}).get('verdict')}, "
-          f"q3 diff {r.get('question_3', {}).get('diff')}, merge {r.get('merge', {}).get('verdict')}; control, a "
-          f"record naming another checkpoint: refused {bool(refused)} ({refused!r})")
-    return ok8, d8, ok9 and bool(refused), d9
+    return ok8, d8
+
+
+def _c14_run(root: Path, name: str, task: str, seed: int, start: str, fraction=None, cfg=None, init=None, log=None,
+             shift: float = 0.0) -> dict:
+    """A stand-in C1.4 run: S's own run of the task and seed under another name, its records changed only where C1.4
+    changes them (start, allowed config keys), and its stored decodes renamed. `cfg`, `init`, `log`: a control's edits;
+    `shift`: points added to its map score. Returns its REC."""
+    import yaml
+    src = RUNS / S_RUN[task].format(seed)
+    d = root / "runs" / name
+    d.mkdir(parents=True, exist_ok=True)
+    c = yaml.safe_load((src / "finetune_config.yaml").read_text())
+    c.update(name=name, wandb_run_name=name, output_dir=f"x/{name}", tensorboard_dir=f"/x/{name}")
+    c["finetune"]["init_from"] = f"/x/base/{start}"
+    if task == "ben":
+        c["model_config"]["vocab_size"] = 85_680
+        c["finetune"]["reset"] = False
+    if fraction is not None:
+        c.update(num_train_steps=3375, stop_steps=3375)
+        c["lr_scheduler_kwargs"]["num_decay_steps"] = 675
+        if C14_SUBSETS[fraction]:
+            c["seg"].update(subset="eo/data/subsets/x.json", subset_sha256=C14_SUBSETS[fraction])
+    (cfg or (lambda x: None))(c)
+    (d / "finetune_config.yaml").write_text(yaml.safe_dump(c))
+    fi = json.loads((src / "finetune_init.json").read_text())
+    fi.update(weights_sha256=C14_STARTS[start], init_kind="continued")
+    if task == "ben":
+        fi["reset"] = {"skipped": True}
+    (init or (lambda x: None))(fi)
+    (d / "finetune_init.json").write_text(json.dumps(fi))
+    h = json.loads((src / "trainer_state.json").read_text())
+    (log or (lambda x: None))(h)
+    (d / "trainer_state.json").write_text(json.dumps(h))
+    gen = root / "gen" / name
+    if task == "ben":
+        for s in BEN_SAVES:
+            for row in ROWS["ben"]:
+                _standin(BEN_VAL / src.name / f"checkpoint-{s}" / "val" / f"{row}.json",
+                         gen / f"checkpoint-{s}" / "val" / f"{row}.json", name, f"checkpoint-{s}", "ben")
+        return {"run_dir": str(d), "path": str(gen)}
+    s_rec = next(r for r in json.loads(MAP_READ.read_text())["tasks"][MAP_KEY[task]]["runs"] if r["run"] == src.name)
+    f = Path(s_rec["score_json"])
+    _standin(f, gen / "score.json", name, s_rec["selected"], "map")
+    _standin(f.parent.parent / f"z8_{s_rec['precision']}.json", gen / "z8.json", name, s_rec["selected"], "z8")
+    if shift:
+        doc = json.loads((gen / "score.json").read_text())
+        doc["result"]["mIoU"] += shift / 100.0
+        (gen / "score.json").write_text(json.dumps(doc))
+    return {"run_dir": str(d), "path": str(gen / "score.json"), "z8": str(gen / "z8.json")}
+
+
+def _c14_end_to_end(root: Path, bars: dict) -> tuple:
+    """c14 on S's runs as M1+L (every difference must be exactly 0, so the reader picked S's saves), on S's KuroSiwo runs
+    as both arms of the curve with 5 points added to M1-K's at 10%, and on S seed 42's decodes as Merge; then the controls,
+    each refused."""
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "bars.json").write_text(json.dumps({"rows": bars, "pending": []}))
+
+    def low_start(h):                                          # a start better than every later eval, as M1''s may be
+        next(x for x in h["log_history"] if x.get("step") == 0 and "eval_loss" in x)["eval_loss"] = 0.5
+    m1l = {t: [_c14_run(root, f"l{t}_s{s}", t, s, "M1+L", log=low_start if (t, s) == ("kurosiwo", 43) else None)
+               for s in SEEDS] for t in TASKS}
+    curve = {arm: {fr: [_c14_run(root, f"k{arm}_{fr}_s{s}", "kurosiwo", s, arm, fr,
+                                 shift=5.0 if (arm, fr) == ("M1-K", "0.10") else 0.0) for s in SEEDS]
+                   for fr in C14_SUBSETS} for arm in ("M1-K", "M0")}
+    zs = Path("/data/enric/reports/paper_c/thread1/zeroshot")
+    doc = json.loads((zs / "m1k_s42/kurosiwo/read.json").read_text())
+    run, ck, sha = C14_ZERO["M1-K"]
+    (root / "zero_m1k.json").write_text(json.dumps(dict(doc, checkpoint=f"/x/{run}/{ck}", weights_sha256=sha)))
+    zero = {"M1-K": str(root / "zero_m1k.json"), "M0": str(zs / "m0_s42/kurosiwo/read.json")}
+
+    def merged(name, edit=lambda d: None, weights="w" * 64) -> dict:
+        tm = _merge_module()
+        d = root / "runs" / name
+        d.mkdir(parents=True, exist_ok=True)
+        m = {"keep": tm.KEEP, "lambda": tm.LAM, "weights_sha256": "w" * 64,
+             "adapters": {t: {"weights_sha256": s} for t, (_, s) in tm.ADAPTERS.items()}}
+        edit(m)
+        (d / "merge.json").write_text(json.dumps(m))
+        (d / "SHA256SUMS").write_text(f"{weights}  ./checkpoint-0/model.safetensors\n")
+        rec = {"run_dir": str(d), "ben": str(root / "gen" / name / "ben")}
+        src = RUNS / S_RUN["ben"].format(42)
+        for row in ROWS["ben"]:
+            _standin(BEN_VAL / src.name / "checkpoint-3756" / "val" / f"{row}.json",
+                     root / "gen" / name / "ben" / "val" / f"{row}.json", name, "checkpoint-0", "ben")
+        for t in ("pastis", "cloudsen12", "kurosiwo"):
+            f = Path(json.loads(MAP_READ.read_text())["tasks"][MAP_KEY[t]]["runs"][0]["score_json"])
+            g = root / "gen" / name / t
+            _standin(f, g / "score.json", name, "checkpoint-0", "map")
+            _standin(f.parent.parent / "z8_bf16.json", g / "z8.json", name, "checkpoint-0", "z8")
+            rec[t] = {"score": str(g / "score.json"), "z8": str(g / "z8.json")}
+        return rec
+
+    def read(name, **parts):
+        sp = root / f"{name}.json"
+        sp.write_text(json.dumps({"bars": str(root / "bars.json"), **parts}))
+        cmd_c14(sp, root / name)
+        return json.loads((root / name / "c14.json").read_text())
+
+    def refused(name, **parts) -> str:
+        try:
+            read(name, **parts)
+        except ValueError as e:
+            return str(e).split(": ", 1)[-1][:110]
+        return ""
+
+    r = read("ok", m1l=m1l, label_curve=curve, zero_shot=zero, merge=merged("merge_ok"))
+    q2_, q3_, mg = r["question_2"], r["question_3"], r["merge"]
+    off2 = max(abs(x["diff"]) for x in q2_["cells"].values())
+    rd = json.loads(MAP_READ.read_text())["tasks"]
+    picks = {t: [x["cells"][f"{t}/map"]["pick"] for x in r["m1l_runs"][t]] for t in ("pastis", "cloudsen12", "kurosiwo")}
+    want = {t: [x["selected"] for x in rd[MAP_KEY[t]]["runs"]] for t in picks}
+    ex = q2_["cells"]["pastis/map"]["examples"]
+    beside = {fr: b["M1-K"]["mean"] - b["M0"]["mean"] for fr, b in q3_["beside"].items()}
+    ok = (off2 < 1e-9 and q2_["verdict"] == "level" and picks == want and q3_["helps"] and abs(q3_["diff"] - 5.0) < 1e-9
+          and abs(beside["0.01"]) < 1e-9 and abs(beside["1.00"]) < 1e-9 and set(q3_["zero_shot"]) == {"M1-K", "M0"}
+          and mg["verdict"] == "a competitive baseline" and ex["M1+L"] == [ex["M1"] + v for v in ex["S"]])
+    up = [x["run"] for rs in r["m1l_runs"].values() for x in rs if x["above_start"]]
+    md = (root / "ok/c14.md").read_text()
+    ok = ok and up == ["lkurosiwo_s43"] and "lkurosiwo_s43 (0.500 at its start" in md and "start's: none." in md
+    d9 = (f"S's 12 runs as M1+L: the reader's own saves {picks} (S's: {picks == want}) and BEN's best of 12 give every "
+          f"difference {off2:.1e}, question 2 {q2_['verdict']}; S's KuroSiwo runs as the curve, +5 at M1-K's 10%: "
+          f"{q3_['diff']:+.2f} against {q3_['margin']:.2f}, {q3_['helps']}, the other fractions {beside['0.01']:+.1e} and "
+          f"{beside['1.00']:+.1e}; S seed 42 as Merge: {mg['verdict']}; a run that never beat its start counts and is named: {up}")
+
+    def l_with(task, i, **kw):
+        rs = list(m1l[task])
+        rs[i] = _c14_run(root, f"ctl_{task}_{'_'.join(kw)}", task, SEEDS[i], "M1+L", **kw)
+        return {**m1l, task: rs}
+
+    def k_with(rec, fr="0.10"):
+        return {**curve, "M0": {**curve["M0"], fr: [rec] + curve["M0"][fr][1:]}}
+
+    def no_evals(h):
+        h["log_history"] = [x for x in h["log_history"] if x["step"] == 0 or "eval_loss" not in x]
+
+    def nan_loss(h):
+        next(x for x in h["log_history"] if "loss" in x)["loss"] = float("nan")
+
+    s_start = json.loads((RUNS / S_RUN["kurosiwo"].format(42) / "finetune_init.json").read_text())["weights_sha256"]
+    other = _c14_run(root, "ctl_save", "kurosiwo", 42, "M0", "0.10")          # a decode of another save than the rule's
+    for f, key in ((Path(other["path"]), "map"), (Path(other["z8"]), "z8")):
+        _standin(f, f, "ctl_save", "checkpoint-2000", key)
+    short = _c14_run(root, "ctl_ben_short", "ben", 42, "M1+L")
+    shutil.rmtree(Path(short["path"]) / "checkpoint-3756")                     # the stand-in's copy of one save's decode
+    cases = {
+        "S's start": refused("c_start", label_curve=k_with(_c14_run(
+            root, "ctl_start", "kurosiwo", 42, "M0", "0.10", init=lambda x: x.update(weights_sha256=s_start)))),
+        "M0's start in M1-K's place": refused("c_arm", label_curve={**curve, "M1-K": curve["M0"]}),
+        "another learning rate": refused("c_lr", m1l=l_with("pastis", 0, cfg=lambda c: c.update(learning_rate=1e-3))),
+        "S's 6,250 steps on the curve": refused("c_steps", label_curve=k_with(_c14_run(
+            root, "ctl_steps", "kurosiwo", 42, "M0", "0.10", cfg=lambda c: c.update(num_train_steps=6250, stop_steps=6250)))),
+        "the 1% subset at 10%": refused("c_subset", label_curve=k_with(curve["M0"]["0.01"][0])),
+        "BEN's rows reset": refused("c_reset", m1l=l_with("ben", 1, init=lambda x: x.update(reset={"rows": [81188, 81209]}))),
+        "seed 42 twice": refused("c_seeds", m1l={**m1l, "kurosiwo": [m1l["kurosiwo"][0]] * 2 + [m1l["kurosiwo"][2]]}),
+        "two seeds": refused("c_two", m1l={**m1l, "pastis": m1l["pastis"][:2]}),
+        "a nan loss": refused("c_nan", m1l=l_with("cloudsen12", 2, log=nan_loss)),
+        "no eval after step 0": refused("c_evals", m1l=l_with("pastis", 1, log=no_evals)),
+        "a BEN save not decoded": refused("c_ben", m1l={**m1l, "ben": [short] + m1l["ben"][1:]}),
+        "another save than the rule's": refused("c_save", label_curve=k_with(other)),
+        "M1-K's zero-shot read of 8 Dec": refused("c_zero", label_curve=curve, zero_shot={
+            "M1-K": str(zs / "m1k_s42/kurosiwo/read.json")}),
+        "Merge of another adapter": refused("c_merge", merge=merged(
+            "merge_bad", lambda d: d["adapters"]["ben"].update(weights_sha256="0" * 64))),
+        "Merge's weights replaced": refused("c_merge_w", merge=merged("merge_w", weights="0" * 64))}
+    return ok, d9, cases
 
 
 def main() -> int:

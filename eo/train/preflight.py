@@ -499,11 +499,12 @@ def check_config(ctx: PreflightContext) -> CheckResult:
         problems.append(f"dataset {cfg.get('dataset')!r} is not an EO dataset {EO_DATASETS}")
     else:
         # The registry is the DATASET's: eo_vocab for TerraMesh, ben_vocab (eo_vocab + 21
-        # appended ids) for a BigEarthNet fine-tune.
-        from lm_dataset.modality_registry import get_registry
-        expected = get_registry(cfg).TOTAL_VOCAB_SIZE
-        if vocab != expected:
-            problems.append(f"vocab_size {vocab} != registry {expected}")
+        # appended ids) for a BigEarthNet fine-tune. The sizes are the ones pretrain.py accepts
+        # (assert_vocab_size): the registry's, and for BEN on nc also the compact map table's 85,680.
+        from lm_dataset.modality_registry import accepted_vocab_sizes
+        sizes = accepted_vocab_sizes(cfg)
+        if vocab not in sizes:
+            problems.append(f"vocab_size {vocab} != registry {' or '.join(str(n) for n in sizes)}")
     if cfg.get("deepspeed") is not None:
         problems.append("deepspeed must be null -- get_launcher_type() returns "
                         "'deepspeed' for plain `python`, so a non-null value is honoured")
@@ -1050,6 +1051,33 @@ def check_thread1_data(ctx: PreflightContext) -> CheckResult:
         detail += f"; resume: the data {rec.name} records" + (
             f", a branch of {Path(doc['source_run']).name}/{doc['source_checkpoint']}" if doc else "")
     return CheckResult("thread1 data", True, detail)
+
+
+def check_seg_subset(ctx: PreflightContext) -> CheckResult:
+    """A map fine-tune on a pinned subset of its training samples (Paper C Thread 1's label curve), before a pod starts.
+
+    The training set is built here as the run will build it (seg_dataset.build, eo/data/seg_subset.py): the file and its
+    SHA-256 together, the file hashing to it, its task's training split, samples the split holds, whole passes."""
+    if ctx.config_path is None or not ctx.config_path.is_file():
+        return CheckResult("label subset", True, "skipped (config missing; check_config reports it)")
+    cfg = _load_config(ctx.config_path, ctx.overrides)
+    sc = cfg.get("seg") or {}
+    if not (sc.get("subset") or sc.get("subset_sha256")):
+        return CheckResult("label subset", True, "n/a (every training sample)")
+    from omegaconf import OmegaConf
+    from eo.data import seg_dataset as SD
+    try:
+        if cfg.get("dataset") != "geobench_seg":
+            raise ValueError(f"seg.subset is geobench_seg's, not {cfg.get('dataset')}'s")
+        if (cfg.get("rl") or {}).get("enable"):
+            raise ValueError("an RL run restricts its samples with rl.samples, not seg.subset")
+        ds = SD.build(OmegaConf.create(cfg), "train")
+    except (ValueError, TypeError, KeyError, RuntimeError, FileNotFoundError) as e:
+        return CheckResult("label subset", False, str(e).splitlines()[0],
+                           "The dataset would refuse this on the pod, after the model is built (eo/data/seg_subset.py).")
+    return CheckResult("label subset", True, f"{Path(str(sc['subset'])).name} ({str(sc['subset_sha256'])[:12]}): "
+                                             f"{len(ds.samples)} of {ds.subset['n_total']} {ds.spec.task} training samples, "
+                                             f"{ds.passes} passes in {ds.steps_per_epoch()} steps")
 
 
 def check_ben_data(ctx: PreflightContext) -> CheckResult:
@@ -1885,6 +1913,7 @@ CHECKS: List[Callable[[PreflightContext], CheckResult]] = [
     check_temporal_data,
     check_map_data,
     check_thread1_data,
+    check_seg_subset,
     check_ben_data,
     check_init_from,
     check_rl,

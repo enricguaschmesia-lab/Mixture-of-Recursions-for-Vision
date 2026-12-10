@@ -111,6 +111,22 @@ def reset_rows(model, rows, ref: int, n_draw: int, seed: int = 0, noise: float =
 
 
 @torch.no_grad()
+def compact_map_rows(base_rows: torch.Tensor, lay, seed: int = 0, noise: float = 0.01) -> torch.Tensor:
+    """The compact map layout's new rows as extend_checkpoint.py --layout map_c writes them after `base_rows` (Paper C's
+    C1.4, 2026-12-10): mean + noise * std * N(0,1) over those rows, the FULL layout's rows drawn in order from a CPU
+    generator seeded `seed`, then the rows the compact layout keeps (MapLayout.full_ids). Returns (n_new, d) on the CPU,
+    row i for id lay.base_vocab + i. On N6 final's rows it gives N6's map base's own rows (gate T14)."""
+    if base_rows.shape[0] != lay.base_vocab:
+        raise ValueError(f"{base_rows.shape[0]} base rows, not the layout's {lay.base_vocab}")
+    old = base_rows.detach().cpu()
+    g = torch.Generator(device="cpu").manual_seed(int(seed))
+    mean, std = old.float().mean(0, keepdim=True), old.float().std(0, keepdim=True)
+    full = mean + float(noise) * std * torch.randn(lay.full().n_new, old.shape[1], generator=g)
+    keep = torch.as_tensor(lay.full_ids()[lay.base_vocab:], dtype=torch.long) - lay.base_vocab
+    return full[keep].to(old.dtype)
+
+
+@torch.no_grad()
 def select_rows(model, ids) -> Dict:
     """In place: the tied table becomes its rows `ids`, in that order (2026-12-06, Paper C's compact map layout: a
     compact table is a row selection of a full one, eo/data/map_vocab.MapLayout.full_ids). The tie is kept, one new

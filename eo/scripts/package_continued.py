@@ -14,6 +14,9 @@ other weights, or a checkpoint whose trainer state is at another step.
         --out /data/enric/runs/pretrain/a2_seg/base/r1aligned_n4000_ckpt4000 \\
         [--admission /data/enric/reports/a2_seg/r1/forgetting_r1_checkpoint-4000.json] [--note "..."]
 
+--reset-map all|<map task> (Paper C's C1.4, 2026-12-10): map rows the run never trained are written again as the
+extension wrote them (eo/finetune/init.py, RESETTING ROWS): `all` for M0, `kurosiwo` for M1-K's held-out task token.
+
 Copies of the output to other sites are compared by SHA-256 (the directory's three files), never rebuilt.
 """
 from __future__ import annotations
@@ -33,9 +36,14 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--admission", type=Path, default=None)
     ap.add_argument("--note", default="")
+    ap.add_argument("--reset-map", default=None, help="'all', or a map task the run held out: its own token")
     a = ap.parse_args()
     from eo.finetune.init import CONTINUED, write_continued
-    doc = write_continued(a.checkpoint, a.base, a.out, admission=a.admission, note=a.note)
+    doc = write_continued(a.checkpoint, a.base, a.out, admission=a.admission, note=a.note, reset_map=a.reset_map)
+    if doc.get("row_reset"):
+        r = doc["row_reset"]
+        print(f"map rows [{r['ids'][0]}, {r['ids'][1]}) reset ({r['n']}): median norm {r['before']['norm_median']:.4f} -> "
+              f"{r['after']['norm_median']:.4f}, cosine to the reset row {r['before']['cosine_to_reset_median']:.4f}")
     print(f"wrote {a.out}: {doc['run']} step {doc['step']}, vocab {doc['vocab_size']}, weights {doc['weights_sha256']}, "
           f"from the base {doc['base']['weights_sha256'][:12]}; {CONTINUED} verified back")
     return 0

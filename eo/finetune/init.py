@@ -19,6 +19,13 @@ training: A2's R1). It has no `extension.json`; its record is `continued.json`, 
 the run's pretrain_init.json, the run, step and vocabulary size, and the weights' SHA-256.
 `verify_extension` accepts either record, never both.
 
+RESETTING ROWS A RUN NEVER TRAINED (`write_continued(reset_map=)`, Paper C's C1.4, 2026-12-10). In an M arm's table at
+85,680 ids, a map row no task wrote is still pushed down by every softmax, so it ends somewhere no extension would put it.
+A package can write such rows again as the extension wrote S's (extend.compact_map_rows, over the run's own base rows):
+"all" 4,384 map rows of a run that trained no map task (M0), or one held-out task's token (M1-K: BO_MAP_KUROSIWO). Rows
+the run's data record says it trained are refused (`untrained_map_rows`). The package's weights then differ from the
+checkpoint's in those rows alone, and continued.json records the rule, the rows and both hashes (`row_reset`).
+
 CONTINUING A LoRA FINE-TUNE (`finetune.continue_from`, A2 Step 7.0c, the date curriculum): a kept save of an earlier
 LoRA fine-tune OF THE SAME BASE. The base loads and LoRA wraps as always; then the save's adapters and new rows load
 over the fresh ones (`continue_lora`). Refused unless the save's run recorded regime lora at the same rank and alpha
@@ -142,13 +149,76 @@ def verify_continued(init_dir: Path, vocab_size: int, check_hash: bool = True) -
     return doc
 
 
+EMBED = "model.embed_tokens.weight"
+MAP_TASKS = ("pastis", "cloudsen12", "kurosiwo")       # the M arms' map tasks (eo/data/thread1_mix.py)
+
+
+def untrained_map_rows(data: Dict, lay) -> set:
+    """The compact table's map rows a thread1_mix run never trained, from its data record (temporal_data.json): every
+    map row if it trained no map task, else the tokens BO_MAP_<task> of the tasks it did not train. The codes and EO_MAP
+    are shared, so one map task trains them."""
+    t1 = (data or {}).get("thread1") or {}
+    if (data or {}).get("dataset") != "thread1_mix" or not isinstance(t1.get("train_tasks"), bool):
+        raise RuntimeError(f"a map row reset needs a thread1_mix run's data record, got dataset "
+                           f"{(data or {}).get('dataset')!r}")
+    trained = [t for t in MAP_TASKS if t1["train_tasks"] and t in (t1.get("tasks") or {})
+               and t not in (t1.get("as_replay") or [])]
+    if not trained:
+        return set(range(lay.base_vocab, lay.total))
+    return set(lay.bo_map.values()) - {lay.bo(t) for t in trained}
+
+
+def map_rows_to_reset(reset_map: str, data: Dict, lay) -> list:
+    """The ids `reset_map` names ("all", or a map task for its own token), refused where the run trained one."""
+    if reset_map == "all":
+        rows = list(range(lay.base_vocab, lay.total))
+    elif reset_map in MAP_TASKS:
+        rows = [lay.bo(reset_map)]
+    else:
+        raise ValueError(f"reset_map {reset_map!r}: 'all' or one of {MAP_TASKS}")
+    trained = sorted(set(rows) - untrained_map_rows(data, lay))
+    if trained:
+        raise RuntimeError(f"reset_map {reset_map!r}: the run trained {len(trained)} of these {len(rows)} rows "
+                           f"(ids {trained[0]}..{trained[-1]}); only rows no task wrote are reset")
+    return rows
+
+
+def _reset_map_rows(src: Path, dst: Path, rows: Sequence[int], lay) -> Dict:
+    """Write `src`'s tensors to `dst` with the table's `rows` as the extension writes them; returns the record."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+    if src.suffix != ".safetensors":
+        raise RuntimeError(f"{src}: a row reset rewrites a .safetensors checkpoint")
+    with safe_open(str(src), framework="pt") as f:
+        meta = f.metadata()
+    state = _load_state(src)
+    table = state[EMBED]
+    if table.shape[0] != lay.total:
+        raise RuntimeError(f"{src}: a table of {table.shape[0]} rows, not the compact layout's {lay.total}")
+    new = X.compact_map_rows(table[: lay.base_vocab], lay)
+    ids = torch.as_tensor(list(rows), dtype=torch.long)
+    before, after = table[ids].clone(), new[ids - lay.base_vocab]
+    table = table.clone()
+    table[ids] = after
+    save_file({**state, EMBED: table}, str(dst), metadata=meta)
+    cos = torch.nn.functional.cosine_similarity(before.float(), after.float(), dim=1)
+    return {"ids": [int(ids[0]), int(ids[-1]) + 1], "n": len(ids),
+            "rule": "mean + 0.01*std*N(0,1) over the checkpoint's own rows below the map rows, with the noise these ids "
+                    "have in the extension's draw (seed 0; eo/finetune/extend.compact_map_rows)",
+            "before": {"norm_median": float(before.float().norm(dim=1).median()),
+                       "cosine_to_reset_median": float(cos.median())},
+            "after": {"norm_median": float(after.float().norm(dim=1).median()),
+                      "rows_sha256": hashlib.sha256(after.float().numpy().tobytes()).hexdigest()}}
+
+
 def write_continued(checkpoint: Path, base: Path, out: Path, admission: Optional[Path] = None,
-                    note: str = "") -> Dict:
+                    note: str = "", reset_map: Optional[str] = None) -> Dict:
     """Package a training checkpoint of a `continue` run as a fine-tune base: its weights and config.json copied
     into `out` beside a `continued.json`, then verified back. Refuses unless the base passes verify_extension here
     (weights hashed) at the checkpoint's vocabulary, the run's pretrain_init.json names that base's weights, the
     checkpoint is its trainer state's step, and `out` does not exist. `admission`: a json recording why this
-    checkpoint is the base (kept by path and SHA-256, with its top-level scalars)."""
+    checkpoint is the base (kept by path and SHA-256, with its top-level scalars). `reset_map`: write map rows the run
+    never trained as the extension wrote them ("all", or one held-out map task; module docstring, RESETTING ROWS)."""
     import datetime
     import socket
     checkpoint, base, out = Path(checkpoint).resolve(), Path(base).resolve(), Path(out)
@@ -166,15 +236,29 @@ def write_continued(checkpoint: Path, base: Path, out: Path, admission: Optional
     if checkpoint.name != f"checkpoint-{step}":
         raise RuntimeError(f"{checkpoint}: its trainer state is at step {step}")
     wf = _weights(checkpoint)
+    rows = lay = None
+    if reset_map is not None:
+        from eo.data import map_vocab as MV
+        if vocab != MV.LAYOUT_C.total:
+            raise RuntimeError(f"reset_map is the compact map table's ({MV.LAYOUT_C.total} ids), not {vocab}'s")
+        lay = MV.LAYOUT_C
+        rows = map_rows_to_reset(reset_map, json.loads((run_dir / "temporal_data.json").read_text()), lay)
     tmp = out.with_name(out.name + ".partial")
     if tmp.exists():
         raise FileExistsError(f"{tmp} exists: a previous attempt stopped there; look at it and remove it")
     tmp.mkdir(parents=True)
-    shutil.copy2(wf, tmp / wf.name)
     shutil.copy2(checkpoint / "config.json", tmp / "config.json")
-    sha = _sha256(tmp / wf.name)
-    if sha != _sha256(wf):
-        raise RuntimeError(f"the copy of {wf} does not hash to its source")
+    src_sha = _sha256(wf)
+    row_reset = None
+    if rows is None:
+        shutil.copy2(wf, tmp / wf.name)
+        sha = _sha256(tmp / wf.name)
+        if sha != src_sha:
+            raise RuntimeError(f"the copy of {wf} does not hash to its source")
+    else:
+        row_reset = {"reset_map": reset_map, "source_weights_sha256": src_sha,
+                     **_reset_map_rows(wf, tmp / wf.name, rows, lay)}
+        sha = _sha256(tmp / wf.name)
     doc = {"kind": "continued", "version": 1,
            "what": "a training checkpoint of a run that continued from a verified extended base, packaged as a "
                    "fine-tune base (eo/finetune/init.py write_continued)",
@@ -187,6 +271,8 @@ def write_continued(checkpoint: Path, base: Path, out: Path, admission: Optional
            "pretrain_init": pi, "note": note,
            "packaged": {"at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
                         "host": socket.gethostname()}}
+    if row_reset is not None:
+        doc["row_reset"] = row_reset
     if admission is not None:
         adm = json.loads(Path(admission).read_text())
         doc["admission"] = {"record": str(Path(admission).resolve()), "sha256": _sha256(Path(admission)),

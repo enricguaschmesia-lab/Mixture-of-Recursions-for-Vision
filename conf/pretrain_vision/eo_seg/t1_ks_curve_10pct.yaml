@@ -1,0 +1,13 @@
+# @package _global_
+#
+# Paper C Thread 1, C1.4 (2026-12-10): KuroSiwo's label curve at 10% of its labels. t1_ks_curve on the pinned subset of
+# 400 training samples (eo/experiments/paper_c/thread1_subsets.py: one draw with seed 0, the 1% inside the 10%), served
+# 10 times an interval, each pass in its own order with its own draw of views (eo/data/seg_subset.py), so an interval stays
+# 125 steps. The save is picked on all 1,000 val samples, as at every fraction.
+defaults:
+  - t1_ks_curve
+  - _self_
+
+seg:
+  subset: eo/data/subsets/kurosiwo_10pct.json
+  subset_sha256: 3c61b60d7bf62822e71e1ce6864dc6b6c9a9397408b11763ffa4932a8fd664dc

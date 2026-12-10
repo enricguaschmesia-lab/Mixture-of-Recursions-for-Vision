@@ -99,6 +99,9 @@ THE MAP LAYOUT (`map_layout`, 2026-12-06) comes from the model's size (spec_from
 A2's full layout, the default; 85,680 is Paper C's compact map_c, which takes arm b4375_224 alone (its codes at the
 same ids) and writes EO_MAP at 85,671 and BO_MAP_<task> at 85,672 + t. Every other key and draw is the same.
 
+A TRAINING SUBSET (`seg.subset`, Paper C's C1.4, 2026-12-10): a pinned file of training samples, cycled to the full
+set's epoch by eo/data/seg_subset.py, which `build` uses when the config names one. Absent, nothing changes.
+
 ⚠ A TEST SPLIT IS REFUSED unless `allow_test=True` (Step 6's protocol runs only). Never score it in Steps 3-5.
 
 Runs in `.venv`: numpy, pandas, torch. Never imports terratorch.
@@ -699,8 +702,12 @@ def write_curriculum_record(output_dir: str, per: int, global_step: int, epoch: 
 
 
 # --------------------------------------------------------------------------- builders (pretrain.py)
-def spec_from_cfg(cfg, want: str) -> Optional[SegSpec]:
+def spec_from_cfg(cfg, want: str, subset_ok: bool = False) -> Optional[SegSpec]:
     sc = cfg.get("seg") or {}
+    if want == "train" and not subset_ok and (sc.get("subset", None) or sc.get("subset_sha256", None)):
+        raise ValueError(f"the config names a training subset ({sc.get('subset', None)}), which only "
+                         f"seg_dataset.build serves (eo/data/seg_subset.py): built from this spec alone, the dataset "
+                         f"would train on every sample")
     split = sc.get("train_split", "train") if want == "train" else sc.get("eval_split", "val")
     if split is None:
         return None
@@ -716,17 +723,24 @@ def spec_from_cfg(cfg, want: str) -> Optional[SegSpec]:
 
 
 def build(cfg, want: str = "train") -> Optional[SegDataset]:
-    spec = spec_from_cfg(cfg, want)
+    spec = spec_from_cfg(cfg, want, subset_ok=True)
     if spec is None:
         return None
     batch = int(cfg.get("total_batch_size") or 1) if want == "train" else 1
-    cls = SegDataset
+    cls, subset = SegDataset, None
     if str((cfg.get("seg") or {}).get("route", "map") or "map") == "head":
         from eo.data.seg_head_dataset import SegHeadDataset as cls      # A2 Step 4.2, Route C: the S2 block twice
-    ds = cls(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch)
+    if want == "train":
+        from eo.data import seg_subset                                  # Paper C, C1.4: a pinned subset of the samples
+        subset = seg_subset.from_cfg(cfg)
+        if subset is not None and cls is not SegDataset:
+            raise ValueError("seg.subset is the map route's (seg.route map)")
+        cls = seg_subset.SegSubsetDataset if subset is not None else cls
+    ds = cls(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch, **(subset or {}))
     print(f"seg {want}: {spec.task} {spec.frames} arm {spec.arm} split {spec.split} in_pinned {spec.in_pinned} "
           f"map_order {spec.map_order} map_shift {spec.map_shift} chain {spec.chain} s2_crop {spec.s2_crop} "
           f"dates {spec.dates}" + (f" date_curriculum {spec.date_curriculum}" if spec.date_curriculum is not None else "")
+          + (f" subset {subset['subset']} ({subset['subset_sha256'][:12]}), {ds.passes} passes an epoch" if subset else "")
           + ": "
           f"{len(ds.samples)} samples, {len(ds)} examples an epoch, {ds.required} tokens (max_length {ds.max_length})")
     return ds

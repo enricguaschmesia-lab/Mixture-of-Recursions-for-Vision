@@ -1,0 +1,16 @@
+# @package _global_
+#
+# Paper C Thread 1, C1.4 (2026-12-10): KuroSiwo's label curve at 100% of its labels, and the schedule of all three
+# fractions. S's KuroSiwo recipe (umt_kurosiwo, learning_rate=3e-3 and the seed on the command line, the base from
+# train_eo.sh --init-from) with one change, fixed before any of its numbers: at most 3,375 steps, the longest of S's three
+# seeds, instead of 6,250. The schedule keeps its shape: one interval of 125 steps of warm-up, an eval, a save and a
+# plateau test every 125 steps, and the last 20% (675 steps) decaying if the plateau never fires.
+# t1_ks_curve_10pct and t1_ks_curve_1pct add the pinned label subset.
+defaults:
+  - umt_kurosiwo
+  - _self_
+
+num_train_steps: 3375            # 27 intervals of 125 steps
+stop_steps: 3375
+lr_scheduler_kwargs:
+  num_decay_steps: 675           # the last 20 %, linear

@@ -12,6 +12,7 @@ at one precision (a card for the record; CPU works). T9 and T10b read T12's run 
     CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=<titanx> python eo/scripts/verify_thread1.py --only T10 \\
         --precision fp32 --expect-gpu "GTX TITAN X" --out <dir>/t10.json
     CUDA_VISIBLE_DEVICES= python eo/scripts/verify_thread1.py --only T10tc --out <dir>/t10tc.json
+    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_thread1.py --only T14,T15,T16,T17,T18 --out <dir>/c14.json
     flock /data/enric/reports/temporal/step9/.titanx.lock env CUDA_DEVICE_ORDER=PCI_BUS_ID \\
         CUDA_VISIBLE_DEVICES=<titanx> python eo/scripts/verify_thread1.py --only T10t --expect-gpu "GTX TITAN X" \\
         --out <dir>/t10t.json
@@ -77,6 +78,34 @@ at one precision (a card for the record; CPU works). T9 and T10b read T12's run 
   T12 Smoke. pretrain.py, 2 updates of eo_thread1/m1_cpu_smoke on the CPU (M1 at small micro-batches): every micro-batch
       five int64 keys and the stream its content names the schedule's; each log line the scheduled streams, finite, its
       loss the mean of the micro-batches' mean losses; the init (continue, BEN's rows reset) and the data record
+
+  C1.4's kit (2026-12-10), on the CPU. T15 and T18 use the packages T14 describes, built once a call.
+  T14 The starts. The row reset's rule (extend.compact_map_rows) on N6 final's rows gives N6's map base's stored map rows
+      bit for bit. write_continued packages M1' as it is, M1'-K with BO_MAP_KUROSIWO reset and M0 with its 4,384 map rows
+      reset: every other row and tensor equals the checkpoint's, the reset rows are the rule's on the arm's own table, and
+      each package's SHA-256 is the one thread1_read.py pins
+                                     | the draw at another seed, or one row on; a reset of rows a task trained (M1''s token,
+                                       M1'-K's codes or PASTIS-7's token), of an unknown task
+  T15 The label curve. The two subset files are the rule's draw, nested, and the SHA-256 that config and reader name. With
+      all 4,000 samples as the subset, SegSubsetDataset is S's SegDataset index for index. At 1% and 10% every pass is the
+      subset once in its own order, an epoch 125 steps, an item S's sequence of the same view, val untouched. Preflight
+      passes on every configuration C1.4 launches, from the packages
+                                     | a draw with seed 1; one order repeated through an epoch; an edited file, a key
+                                       alone, another task's, val's, 39 or repeated samples; a path that does not know a
+                                       subset (the spec alone, the mixture); preflight on three broken subsets, on BEN's
+                                       reset skipped from M0, and on two table sizes the task does not have
+  T16 Merge (thread1_merge.py). TIES on an example worked by hand, and against a reference written entry by entry from its
+      description. One adapter merged untrimmed is S's model (logits on two val maps). The planned merge: three matrices
+      and the thresholds computed again in float64, each row from the adapter the rule names, the norms the base's
+                                     | a trim per part, a plain mean; alpha / r read as 1; another hash, an adapter of
+                                       another base, one frozen matrix off by 1e-4, BEN's adapter as a map task's
+  T17 The reader: thread1_read.py selftest (R1-R9, each with controls). R9 reads S's own runs under C1.4's names and must
+      find S's saves and values by itself, and name a run that never went below its start's CE
+                                     | 15 broken records, each refused
+  T18 The paths. 2 LoRA steps through pretrain.py of the curve at 1% from M0's package, and of BEN at 85,680 from M1''s with
+      its rows kept: what is frozen is the package's bit for bit, what trains moved, and the recorded config differs from
+      S's only where C1.4 changes it. Each save then decodes through its decode's path
+                                     | BEN's rows kept from M0, which never trained them
 
   T1  The table (eo/data/map_vocab.py, THE COMPACT LAYOUT). map_c's ranges (the base, b4375_224's codes, EO_MAP, the
       eight BO_MAP_<task>) follow one another from 0 with no gap or overlap and end at 85,680; for_total(85,680) returns
@@ -1807,6 +1836,499 @@ def t10b(t12_run: Optional[str]) -> None:
     print(f"T10b: {time.time() - t0:.0f} s", flush=True)
 
 
+# ---------------------------------------------------------------- C1.4's kit: T14-T18
+PC = Path("/data/enric/runs/pretrain/paper_c")
+C14_FROM = {"M1+L": (PC / "t1m1r_s42_20261208_1943/checkpoint-3067", None),      # arm: (checkpoint, reset_map)
+            "M1-K": (PC / "t1m1rk_s42_20261209_0937/checkpoint-3067", "kurosiwo"),
+            "M0": (PC / "t1m0_s42_20261208_0612/checkpoint-2222", "all")}
+CURVE = {"0.01": "eo_seg/t1_ks_curve_1pct", "0.10": "eo_seg/t1_ks_curve_10pct", "1.00": "eo_seg/t1_ks_curve"}
+KS_S = OTHER["kurosiwo"]
+
+
+def _module(rel: str):
+    """A script of the repository as a module (eo/experiments is not a package)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(Path(rel).stem, REPO / rel)
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def _packages() -> dict:
+    """{arm: package directory} of C1.4's three starts, built once a call by write_continued under TMP."""
+    from eo.finetune import init as FI
+    if "c14" not in RUNS:
+        root = Path(tempfile.mkdtemp(prefix="c14_", dir=str(TMP)))
+        for arm, (ck, reset) in C14_FROM.items():
+            FI.write_continued(ck, M_START, root / arm, reset_map=reset)
+        RUNS["c14"] = root
+    return {arm: RUNS["c14"] / arm for arm in C14_FROM}
+
+
+def t14() -> None:
+    """C1.4's starts (module docstring)."""
+    from eo.finetune import extend as X
+    from eo.finetune import init as FI
+    t0 = time.time()
+    lay, nb = MV.LAYOUT_C, MV.LAYOUT_C.base_vocab
+    n6, stored = _load(N6_FINAL)[EMB], _load(N6_MAP)[EMB]
+    rule = X.compact_map_rows(n6, lay)
+    record("T14 the reset's rule is the extension's", torch.equal(rule, stored[nb:]),
+           f"compact_map_rows on N6 final's {nb:,} rows = the {len(rule):,} map rows stored in N6's map base, bit for bit")
+    other = X.compact_map_rows(n6, lay, seed=1)
+    moved = torch.cat([rule[1:], rule[:1]])
+    record("T14 control: another seed, or the draw one row on", not torch.equal(other, stored[nb:])
+           and not torch.equal(moved, stored[nb:]),
+           f"rows equal: {int((other == stored[nb:]).all(1).sum())} and {int((moved == stored[nb:]).all(1).sum())} of {len(rule)}")
+    pins = _module("eo/experiments/paper_c/thread1_read.py").C14_STARTS
+    want = {"M1+L": [], "M1-K": [lay.bo("kurosiwo")], "M0": list(range(nb, lay.total))}
+    lines, ok = [], True
+    pk = _packages()
+    for arm, d in pk.items():
+        src, got = _load(C14_FROM[arm][0]), _load(d)
+        doc = FI.verify_continued(d, lay.total)
+        rest = set(src) == set(got) and all(torch.equal(src[k], got[k]) for k in src if k != EMB)
+        diff = (src[EMB] != got[EMB]).any(1).nonzero().flatten().tolist()
+        ids = torch.as_tensor(want[arm], dtype=torch.long)
+        rows = not want[arm] or torch.equal(got[EMB][ids], X.compact_map_rows(src[EMB][:nb], lay)[ids - nb])
+        sha = _sha256(d / "model.safetensors")
+        rr = doc.get("row_reset") or {}
+        rec_ok = (not want[arm] and not rr) or (rr.get("n") == len(want[arm])
+                                                and rr.get("source_weights_sha256") == _sha256(C14_FROM[arm][0] / "model.safetensors"))
+        good = rest and diff == want[arm] and rows and sha == pins[arm] == doc["weights_sha256"] and rec_ok
+        ok &= good
+        lines.append(f"{arm}: {len(src) - 1} other tensors equal {rest}, rows changed {len(diff)} (wanted {len(want[arm])}), by "
+                     f"the rule {rows}, weights {sha[:12]} = the reader's pin {sha == pins[arm]}")
+    record("T14 the three packages", ok, "; ".join(lines))
+    tmp = Path(tempfile.mkdtemp(prefix="t14_", dir=str(TMP)))
+    bad = {f"{a} {r}": _refused(lambda a=a, r=r: FI.write_continued(C14_FROM[a][0], M_START, tmp / "x", reset_map=r))
+           for a, r in (("M1+L", "kurosiwo"), ("M1+L", "all"), ("M1-K", "pastis"), ("M1-K", "all"), ("M0", "sen1floods11"))}
+    left = sorted(x.name for x in tmp.iterdir())
+    record("T14 controls: rows a task trained are not reset", all(bad.values()) and not left,
+           "; ".join(f"{k}: {v or 'ACCEPTED'}" for k, v in bad.items()) + f"; left on disk: {left or 'nothing'}")
+    tmp.rmdir()
+    print(f"T14: {time.time() - t0:.0f} s", flush=True)
+
+
+def _curve_cfg(config: str, seed: int = 42, extra=()):
+    from eo.data import thread1_mix as TM
+    return TM.compose(config, ["model_config.vocab_size=85680", "learning_rate=3e-3", f"seed={seed}", *extra])
+
+
+def _pass_problems(ds, subset: set, epochs) -> list:
+    """What is wrong with a cycled stream: each pass of n items must be the subset's samples once, each pass in its own
+    order, and the item at (epoch, i) a view of the sample that order names."""
+    p, seen, n = [], set(), len(subset)
+    owner = {int(v): s for s, vs in ds._sample_views.items() for v in vs}
+    for e in epochs:
+        o = ds.order(e)
+        if len(o) != len(ds):
+            p.append(f"epoch {e}: {len(o)} samples for {len(ds)} items")
+        for j in range(len(ds) // n):
+            block = o[j * n:(j + 1) * n]
+            if len(set(block.tolist())) != n or set(block.tolist()) != subset:
+                p.append(f"epoch {e} pass {j}: not the subset once")
+            seen.add(block.tobytes())
+        at = range(0, len(ds), max(1, len(ds) // 200))
+        off = [i for i in at if owner[ds.view_at(i, e)] != int(o[i])]
+        if off:
+            p.append(f"epoch {e}: {len(off)} items are another sample's view")
+    if len(seen) != len(epochs) * (len(ds) // n):
+        p.append(f"{len(seen)} distinct passes of {len(epochs) * (len(ds) // n)}")
+    return p
+
+
+def t15() -> None:
+    """KuroSiwo's label curve: the subsets, the stream and the configs (module docstring)."""
+    import shutil
+
+    from eo.data import seg_dataset as SD
+    from eo.data import seg_subset as SS
+    from eo.data import thread1_mix as TM
+    from eo.train import preflight as PF
+    t0 = time.time()
+    S, R = _module("eo/experiments/paper_c/thread1_subsets.py"), _module("eo/experiments/paper_c/thread1_read.py")
+    tmp = Path(tempfile.mkdtemp(prefix="t15_", dir=str(TMP)))
+    drawn = S.draw(S.train_samples())
+    same = {p: S.file_of(p).read_text() == S.content(p, ids) for p, ids in drawn.items()}
+    nested = set(drawn[1].tolist()) < set(drawn[10].tolist())
+    named = {fr: (_curve_cfg(c).seg.get("subset_sha256", None), R.C14_SUBSETS[fr]) for fr, c in CURVE.items()}
+    disk = {"0.01": _sha256(S.file_of(1)), "0.10": _sha256(S.file_of(10)), "1.00": None}
+    ok = all(same.values()) and nested and all(a == b == disk[fr] for fr, (a, b) in named.items())
+    record("T15 the subsets", ok, f"the files are the rule's draw {same}, the 1% inside the 10% {nested}; config, reader and "
+           f"file agree: { {fr: str(disk[fr])[:12] for fr in named} }")
+    redrawn = S.SEED
+    S.SEED = 1
+    other = S.draw(S.train_samples())
+    S.SEED = redrawn
+    record("T15 control: a draw with seed 1", S.content(10, other[10]) != S.file_of(10).read_text(),
+           f"{len(set(other[10].tolist()) & set(drawn[10].tolist()))} of 400 samples in common, another file")
+
+    # the whole training set as the subset: S's stream, index for index
+    def subset_file(name: str, ids, **kw) -> list:
+        d = {"task": "kurosiwo", "split": "train", "n_total": 4000, "n": len(ids), "sample_idx": [int(i) for i in ids], **kw}
+        f = tmp / f"{name}.json"
+        f.write_text(json.dumps(d))
+        return [f"+seg.subset={f}", f"+seg.subset_sha256={_sha256(f)}"]
+    everything = subset_file("all", np.random.default_rng(5).permutation(4000))
+    n_cmp, off, keys_ok = 0, 0, True
+    for seed in (42, 43):
+        s, w = SD.build(_curve_cfg(KS_S, seed), "train"), SD.build(_curve_cfg(KS_S, seed, everything), "train")
+        for e in (0, 1, 26):
+            for i in range(0, len(s), 3):
+                n_cmp += 1
+                off += s.view_at(i, e) != w.view_at(i, e)
+            s.set_draw_epoch(e)
+            w.set_draw_epoch(e)
+            for i in (0, 1777, 3999):
+                a, b = s[i], w[i]
+                keys_ok &= set(a) == set(b) and all(torch.equal(a[k], b[k]) for k in a)
+    cls = type(w).__name__
+    record("T15 every sample as the subset is S's stream", off == 0 and keys_ok and cls == "SegSubsetDataset"
+           and len(s) == len(w) and s.steps_per_epoch() == w.steps_per_epoch() == 125,
+           f"{cls} on all 4,000 samples against SegDataset: {off} of {n_cmp:,} drawn views differ (seeds 42 and 43, epochs 0, "
+           f"1 and 26), the items' five keys equal {keys_ok}, {w.steps_per_epoch()} steps an epoch")
+
+    # the two subsets: passes, views, the eval split, and the 100% config on S's own class
+    lines, good = [], True
+    full = SD.build(_curve_cfg(CURVE["1.00"]), "train")
+    base_s = SD.build(_curve_cfg(KS_S), "train")
+    good &= type(full) is SD.SegDataset and all(full.view_at(i, 4) == base_s.view_at(i, 4) for i in range(0, 4000, 41))
+    for fr, pct in (("0.01", 1), ("0.10", 10)):
+        ds = SD.build(_curve_cfg(CURVE[fr]), "train")
+        sub = set(drawn[pct].tolist())
+        pr = _pass_problems(ds, sub, (0, 1, 26))
+        views = {ds.view_at(i, 0) for i in range(len(ds))}
+        all_views = {int(v) for s_ in sub for v in base_s._sample_views[s_]}
+        ds.set_draw_epoch(26)
+        item = all(torch.equal(ds[i]["input_ids"][: len(x)], x) for i in (0, 2500)
+                   for x in [base_s.sequence(ds.view_at(i, 26))["input_ids"]])
+        ev = SD.build(_curve_cfg(CURVE[fr]), "eval")
+        good &= not pr and views <= all_views and item and len(ds) == 4000 and ds.steps_per_epoch() == 125 \
+            and type(ev) is SD.SegDataset and len(ev) == 1000
+        lines.append(f"{pct}%: {len(ds.samples)} samples, {ds.passes} passes an epoch of {ds.steps_per_epoch()} steps, problems "
+                     f"{pr or 'none'}, {len(views)} of {len(all_views)} views drawn in epoch 0, items = S's sequence of the "
+                     f"same view {item}, val {len(ev)} samples")
+    record("T15 the cycled streams", good, "; ".join(lines) + "; the 100% config is S's class and stream")
+
+    class OneOrder(SS.SegSubsetDataset):                      # the control: one order an epoch, repeated
+        def pass_order(self, p):
+            return super().pass_order(p - p % self.passes)
+    c = _curve_cfg(CURVE["0.10"])
+    ctl = OneOrder(SD.spec_from_cfg(c, "train", subset_ok=True), **SS.from_cfg(c), max_length=int(c.max_length), seed=42, batch=32)
+    pr = _pass_problems(ctl, set(drawn[10].tolist()), (0, 1))
+    record("T15 control: one order repeated ten times an epoch", bool(pr), f"{pr}")
+
+    # refusals: the file, the keys, and every path that does not know a subset
+    ten = S.file_of(10)
+    edited = tmp / "edited.json"
+    edited.write_text(ten.read_text().replace('"n": 400', '"n":  400'))
+    hash10 = _sha256(ten)
+    mix = _compose(M_ARMS["m1"])
+    mix.thread1.tasks.kurosiwo.overrides = [f"+seg.subset={ten}", f"+seg.subset_sha256={hash10}"]
+    b = lambda *ov: SD.build(_curve_cfg(KS_S, 42, ov), "train")
+    cases = {"a file that does not hash to its pin": lambda: b(f"+seg.subset={edited}", f"+seg.subset_sha256={hash10}"),
+             "no pin": lambda: b(f"+seg.subset={ten}"),
+             "a pin with no file": lambda: b(f"+seg.subset_sha256={hash10}"),
+             "another task's samples": lambda: b(*subset_file("task", range(40), task="pastis")),
+             "val samples": lambda: b(*subset_file("val", range(3990, 4030))),
+             "39 samples": lambda: b(*subset_file("39", range(39))),
+             "a sample twice": lambda: b(*subset_file("twice", [1] * 2 + list(range(2, 40)))),
+             "the spec alone": lambda: SD.spec_from_cfg(_curve_cfg(CURVE["0.10"]), "train"),
+             "the mixture": lambda: TM.build_tasks(mix, TM.Thread1Config.from_cfg(mix), 42, 85680)}
+    got = {k: _refused(f) for k, f in cases.items()}
+    record("T15 controls: refused", all(got.values()), "; ".join(f"{k}: {v or 'ACCEPTED'}" for k, v in got.items()))
+
+    # preflight on the runs C1.4 launches, from the packages; and its own refusals
+    _save_dir()
+    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="0")
+
+    def ctx(config: str, init: Path, **ov):
+        return PF.PreflightContext(gpu_alias="titanx", run_dir=Path(tempfile.mkdtemp(dir=str(tmp))) / "fresh", env=env,
+                                   config_path=REPO / "conf/pretrain_vision" / f"{config}.yaml", check_torch=False,
+                                   overrides={"model_config.vocab_size": 85680, "finetune.init_from": str(init), **ov})
+    pk = _packages()
+    runs = [(c, pk[a], {"learning_rate": 3e-3}) for c in CURVE.values() for a in ("M1-K", "M0")]
+    runs += [(c, pk["M1+L"], {}) for c in (P7J_CONFIG, *OTHER.values())]
+    runs += [(BEN_S, pk["M1+L"], {"+finetune.reset": False})]
+    fails = {}
+    for c_, init, ov in runs:
+        res = PF.run_checks(ctx(c_, init, **ov))
+        fails[f"{c_} from {init.name}"] = [f"{r.name}: {r.detail[:90]}" for r in res if not r.ok]
+    record("T15 preflight: every run C1.4 launches", not any(fails.values()), f"{len(runs)} configurations, {len(res)} checks each; "
+           f"failing: { {k: v for k, v in fails.items() if v} or 'none'}")
+    bad = {"the subset's pin off by one digit": PF.check_seg_subset(ctx(CURVE["0.10"], pk["M0"], **{
+               "seg.subset_sha256": hash10[:-1] + ("0" if hash10[-1] != "0" else "1")})),
+           "the subset's file missing": PF.check_seg_subset(ctx(CURVE["0.10"], pk["M0"], **{"seg.subset": "eo/data/subsets/x.json"})),
+           "the pin dropped": PF.check_seg_subset(ctx(CURVE["0.10"], pk["M0"], **{"seg.subset_sha256": None})),
+           "BEN's reset skipped from M0": PF.check_init_from(ctx(BEN_S, pk["M0"], **{"+finetune.reset": False})),
+           "BEN at 85,679 ids": PF.check_config(ctx(BEN_S, pk["M1+L"], **{"model_config.vocab_size": 85679})),
+           "a map task at BEN's 81,296 ids": PF.check_config(ctx(KS_S, pk["M0"], **{"model_config.vocab_size": 81296}))}
+    own = PF.check_config(ctx(BEN_S, BEN_N6, **{"model_config.vocab_size": 81296}))
+    record("T15 preflight controls", all(not r.ok for r in bad.values()) and own.ok,
+           "; ".join(f"{k}: {'refused' if not r.ok else 'PASSED'} ({r.detail[:80]})" for k, r in bad.items())
+           + f"; BEN at its own 81,296 ids still passes {own.ok}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"T15: {time.time() - t0:.0f} s", flush=True)
+
+
+def _ties_by_entry(xs: np.ndarray, keep: float) -> np.ndarray:
+    """TIES entry by entry from its description, in plain Python: the gate's reference for thread1_merge.ties."""
+    T, d = xs.shape
+    kept = np.zeros_like(xs)
+    for t in range(T):
+        size = sorted(abs(float(v)) for v in xs[t])
+        smallest_kept = size[d - int(d * keep) - 1]            # the k-th smallest, k = d - int(keep d)
+        for i in range(d):
+            if abs(float(xs[t, i])) >= smallest_kept:
+                kept[t, i] = xs[t, i]
+    signs = [int(np.sign(float(sum(float(kept[t, i]) for t in range(T))))) for i in range(d)]
+    majority = int(np.sign(sum(signs)))
+    out = np.zeros(d)
+    for i in range(d):
+        s = signs[i] or majority
+        vals = [float(kept[t, i]) for t in range(T) if (kept[t, i] > 0 if s > 0 else kept[t, i] < 0)]
+        out[i] = sum(vals) / len(vals) if vals else 0.0
+    return out
+
+
+def t16() -> None:
+    """Merge (module docstring)."""
+    from eo.data import seg_dataset as SD
+    from eo.finetune.init import build_finetuned
+    t0 = time.time()
+    M = _module("eo/experiments/paper_c/thread1_merge.py")
+    lay, nb = MV.LAYOUT_C, MV.LAYOUT_C.base_vocab
+    # (a) by hand. keep 0.6 of 5: k = 5 - 3 = 2, and the 2nd smallest is kept too (the authors' >=), so each task drops its
+    # smallest entry alone. Entry 2 is +2 against -2 (sum 0) and takes the majority sign, +
+    xs = [[5.0, -1.0, 2.0, -4.0, 0.5], [-3.0, 2.0, 0.1, -6.0, 1.0], [1.0, 3.0, -2.0, 0.2, 0.3]]
+    got, _ = M.ties([torch.tensor(x) for x in xs], 0.6)
+    hand = torch.tensor([3.0, 2.5, 2.0, -5.0, 0.65])           # (5+1)/2, (2+3)/2, +2, (-4-6)/2, (1+0.3)/2
+    neg, _ = M.ties([-torch.tensor(x) for x in xs], 0.6)
+    record("T16 TIES by hand", torch.equal(got, hand) and torch.equal(neg, -hand), f"{got.tolist()} = {hand.tolist()}, and "
+           f"the negated input its negative")
+    # (b) against the entry-by-entry reference, on normal draws and on small integers (ties in size and zero sums)
+    worst, n, zeros = 0.0, 0, 0
+    for seed in range(6):
+        r = np.random.default_rng(seed)
+        for x in (r.standard_normal((4, 1500)).astype(np.float32), r.integers(-4, 5, (4, 1500)).astype(np.float32)):
+            a = M.ties([torch.from_numpy(v) for v in x], M.KEEP)[0].numpy()
+            b = _ties_by_entry(x, M.KEEP)
+            worst, n = max(worst, float(np.abs(a - b).max())), n + a.size
+            zeros += int((np.abs(x).sum(0) > 0).sum() - (np.abs(x.sum(0)) > 0).sum())
+    record("T16 TIES against a reference written entry by entry", worst < 1e-6, f"{n:,} entries of 4 tasks at keep {M.KEEP}: "
+           f"largest difference {worst:.1e}; {zeros} entries summed to 0 before the trim")
+    x = np.random.default_rng(0).standard_normal((4, 1500)).astype(np.float32)
+    per_part = np.concatenate([M.ties([torch.from_numpy(v[i:i + 500].copy()) for v in x], M.KEEP)[0].numpy() for i in (0, 500, 1000)])
+    mean = x.mean(0)
+    ref = _ties_by_entry(x, M.KEEP)
+    record("T16 control: a trim per part, and a plain mean", np.abs(per_part - ref).max() > 0.1 and np.abs(mean - ref).max() > 0.1,
+           f"largest differences {np.abs(per_part - ref).max():.2f} and {np.abs(mean - ref).max():.2f}")
+
+    # (c) one adapter, untrimmed: the merged model is S's model
+    base = _load(N6_MAP)
+
+    def logits(model, ds, views, n_ids):
+        out = []
+        with torch.no_grad():
+            for v in views:
+                s = ds.sequence(int(v))
+                k = int((s["labels"] != -100).nonzero()[-1]) + 1
+                out.append(model(input_ids=s["input_ids"][None, :k], position_ids=s["position_ids"][None, :k],
+                                 logits_to_keep=197).logits[0, :, :n_ids].float())
+        return torch.stack(out)
+
+    def whole(state):
+        """The merged state as the decode job builds it: the full regime at 85,680."""
+        d = Path(tempfile.mkdtemp(prefix="t16_", dir=str(TMP)))
+        M.write(d / "m", state, N6_MAP, {})
+        m, _ = build_finetuned(KS_S, str(d / "m" / "checkpoint-0"), device="cpu", overrides=[
+            f"finetune.init_from={N6_MAP}", "model_config.vocab_size=85680", "finetune.regime=full"])
+        import shutil
+        shutil.rmtree(d)
+        return m.float()
+    ks_ck, ks_sha = M.ADAPTERS["kurosiwo"]
+    ov = [f"finetune.init_from={N6_MAP}", "model_config.vocab_size=85680"]
+    s_model, cfg = build_finetuned(KS_S, str(ks_ck), device="cpu", overrides=ov)
+    ds = SD.SegDataset(SD.spec_from_cfg(cfg, "eval"), max_length=None, seed=42)
+    views = ds.views.view.values[[0, 500]]
+    want = logits(s_model.float(), ds, views, lay.total)
+    del s_model
+    ks = M.load_adapter("kurosiwo", ks_ck, base, ks_sha)
+    one = logits(whole(M.merge(base, [ks], keep=1.0)[0]), ds, views, lay.total)
+    d1 = float((one - want).abs().max())
+    half = M.load_adapter("kurosiwo", ks_ck, base, ks_sha, scale=1.0)
+    d2 = float((logits(whole(M.merge(base, [half], keep=1.0)[0]), ds, views, lay.total) - want).abs().max())
+    tol = 2e-3
+    record("T16 one adapter, untrimmed, is S", d1 < tol, f"KuroSiwo's S seed 42 merged alone into N6's map base: largest logit "
+           f"difference {d1:.1e} (limit {tol:g}, largest logit {float(want.abs().max()):.1f}) on 2 val maps, 197 positions each, "
+           f"fp32 on the CPU; argmax equal at {float((one.argmax(-1) == want.argmax(-1)).float().mean()):.4f}")
+    record("T16 control: the scale read as 1, not alpha / r = 2", d2 > 100 * tol, f"largest logit difference {d2:.2f}")
+
+    # (d) the planned merge: a second computation of three matrices and of the rows, from the files
+    ad = [ks if t == "kurosiwo" else M.load_adapter(t, ck, base, sha) for t, (ck, sha) in M.ADAPTERS.items()]
+    state, rec = M.merge(base, ad)
+    names = sorted(ad[0].changes)
+    thr = []
+    for a in ad:
+        v = np.concatenate([a.changes[n].numpy().ravel() for n in names])
+        np.abs(v, out=v)
+        k = v.size - int(v.size * M.KEEP)
+        thr.append(float(np.partition(v, k - 1)[k - 1]))
+        del v
+    off, checked = 0.0, 0
+    for nme in (names[0], names[100], names[-1]):
+        c = np.stack([a.changes[nme].numpy() for a in ad]).astype(np.float64)
+        c[np.abs(c) < np.asarray(thr)[:, None, None]] = 0.0
+        sg = np.sign(c.sum(0))
+        sg[sg == 0] = rec["majority_sign"]
+        kp = np.where(sg > 0, c > 0, c < 0)
+        w = base[nme].numpy().astype(np.float64) + (c * kp).sum(0) / np.maximum(kp.sum(0), 1)
+        off, checked = max(off, float(np.abs(w - state[nme].numpy()).max())), checked + w.size
+    table, (blo, bhi) = state[EMB], M.BEN_ROWS
+    by = {a.task: a for a in ad}
+    maps = ("pastis", "cloudsen12", "kurosiwo")
+    bo = {t: lay.bo(t) for t in maps}
+    mean_rows = torch.stack([by[t].new for t in maps]).double().mean(0)
+    shared = [i for i in range(nb, lay.total) if i not in bo.values()]
+    rows = {"BEN's 21 from BEN's adapter": torch.equal(table[blo:bhi], by["ben"].new),
+            "each task token from its own": all(torch.equal(table[i], by[t].new[i - nb]) for t, i in bo.items()),
+            "the 4,381 shared map rows the mean of three":
+                float((table[shared].double() - mean_rows[[i - nb for i in shared]]).abs().max()) < 1e-6 and len(shared) == 4381,
+            "every other row the base's": torch.equal(table[:blo], base[EMB][:blo]) and torch.equal(table[bhi:nb], base[EMB][bhi:nb])}
+    frozen = [k for k in base if k != EMB and k not in names]
+    same = all(torch.equal(state[k], base[k]) for k in frozen)
+    share = [abs(s - M.KEEP) < 1e-6 for s in rec["kept_share"]]
+    record("T16 the planned merge", off < 1e-6 and all(rows.values()) and same and all(share) and len(names) == 203
+           and rec["entries"] == 102_629_376,
+           f"{rec['entries']:,} entries in {len(names)} matrices, {[round(s, 6) for s in rec['kept_share']]} kept; three matrices "
+           f"({checked:,} entries) recomputed in float64: largest difference {off:.1e}; rows {rows}; {len(frozen)} norms the base's {same}")
+    del state, ad
+    ben_ck, ben_sha = M.ADAPTERS["ben"]
+    wrong = dict(base)
+    k0 = names[0]
+    wrong[k0] = base[k0] + 1e-4
+    refused = {"another file's hash": _refused(lambda: M.load_adapter("ben", ben_ck, base, ks_sha)),
+               "an adapter of another base": _refused(lambda: M.load_adapter("pastis", P7J, base)),
+               "one frozen matrix off by 1e-4": _refused(lambda: M.load_adapter("kurosiwo", ks_ck, wrong, ks_sha)),
+               "BEN's adapter as a map task's": _refused(lambda: M.load_adapter("pastis", ben_ck, base, ben_sha))}
+    record("T16 controls: refused", all(refused.values()), "; ".join(f"{k}: {v or 'ACCEPTED'}" for k, v in refused.items()))
+    print(f"T16: {time.time() - t0:.0f} s", flush=True)
+
+
+def t17() -> None:
+    """The reader's own test: thread1_read.py selftest (module docstring)."""
+    r = _cli(["eo/experiments/paper_c/thread1_read.py", "selftest"], timeout=1800)
+    lines = [x for x in r.stdout.splitlines() if x.startswith("[")]
+    n = {s: sum(x.startswith(f"[{s}]") for x in lines) for s in ("PASS", "FAIL", "SKIP")}
+    c14 = [x for x in lines if x.startswith("[PASS] R9")]
+    record("T17 the reader's self-test", r.returncode == 0 and n["FAIL"] == n["SKIP"] == 0 and len(c14) == 2,
+           f"exit {r.returncode}: {n}; C1.4's: {c14[0][:300] if c14 else 'missing'}")
+
+
+def t18() -> None:
+    """C1.4's training and decoding paths, end to end on the CPU (module docstring)."""
+    import yaml
+
+    from eo.data import ben_dataset as B
+    from eo.data import seg_dataset as SD
+    from eo.eval import ben as E
+    from eo.eval import seg as SEG
+    from eo.finetune.init import _load_state, _weights, build_finetuned
+    t0 = time.time()
+    R = _module("eo/experiments/paper_c/thread1_read.py")
+    pk = _packages()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    small = ["num_train_steps=2", "stop_steps=2", "num_warmup_steps=0", "lr_scheduler_kwargs.num_decay_steps=0", "save_steps=2",
+             "eval_on_start=false", "eval_steps=1000", "total_batch_size=2", "per_device_train_batch_size=2", "logging_steps=1",
+             "dataloader_num_workers=0", "precision=fp32", "weight_decay=0.1"]
+    smoke_keys = {x.split("=")[0] for x in small} | {"gradient_accumulation_steps", "wandb", "seg.root", "ben.root", "ben.dihedral",
+                                                     "plateau_stop.enable", "hydra.run.dir"}
+
+    def run(tag, config, init, extra):
+        return _pretrain(f"gate_thread1/{stamp}_{tag}", config, [f"finetune.init_from={init}", "model_config.vocab_size=85680",
+                                                                 *small, *extra], timeout=3600)
+
+    def trained(out: Path, package: Path, lo: int, hi: int) -> tuple:
+        """(problems, finetune_init.json, recorded config) of a 2-step run: what was frozen is the package's, what trains moved."""
+        ck = out / "checkpoint-2"
+        after, before = _load_state(_weights(ck)), _load_state(_weights(package))
+        p, emb = [], before[EMB]
+        parts = {"old": emb[:lo], "new": emb[lo:hi], "tail": emb[hi:]}
+        for k, v in after.items():
+            part = k.split(".")[-1] if "embed_tokens." in k else None
+            if "lora_" in k or part == "new":
+                continue
+            ref = parts[part] if part in parts else before.get(k.replace(".base.weight", ".weight"))
+            if ref is None or not torch.equal(v, ref):
+                p.append(f"{k} is not the package's")
+        new = after.get("model.embed_tokens.new")
+        if new is None or new.shape[0] != hi - lo or torch.equal(new, parts["new"]):
+            p.append(f"rows [{lo}, {hi}) did not train")
+        b = [k for k in after if k.endswith("lora_B")]
+        if len(b) != 203 or not all(after[k].abs().sum() > 0 for k in b):
+            p.append(f"{sum(bool(after[k].abs().sum() > 0) for k in b)} of {len(b)} adapters moved, not 203")
+        return p, json.loads((out / "finetune_init.json").read_text()), yaml.safe_load((out / "finetune_config.yaml").read_text())
+
+    def beyond(cfg: dict, task: str) -> dict:
+        """The recorded config against S seed 42's, the smoke's own settings aside: C1.4's changes alone must be left."""
+        s = yaml.safe_load((R.RUNS / R.S_RUN[task].format(42) / "finetune_config.yaml").read_text())
+        return {k: v[1] for k, v in R.recipe_changes(cfg, s).items() if k not in smoke_keys}
+
+    # the curve at 1% from M0's package
+    nb, total = MV.LAYOUT_C.base_vocab, MV.LAYOUT_C.total
+    r, out = run("t18_curve", CURVE["0.01"], pk["M0"], ["learning_rate=3e-3", "plateau_stop.enable=false"])
+    if r.returncode != 0:
+        record("T18 the curve at 1% from M0's package", False, f"exit {r.returncode}: {_tail(r, 4)}; {out}")
+        return
+    p, fi, cfg = trained(out, pk["M0"], nb, total)
+    log = r.stdout + r.stderr
+    said = "subset eo/data/subsets/kurosiwo_1pct.json" in log and "40 samples, 4000 examples an epoch" in log
+    left = beyond(cfg, "kurosiwo")
+    ok = (not p and said and fi["weights_sha256"] == R.C14_STARTS["M0"] and fi["init_kind"] == "continued"
+          and left == {"seg.subset_sha256": R.C14_SUBSETS["0.01"]})
+    record("T18 the curve at 1% from M0's package", ok, f"2 LoRA steps through pretrain.py: problems {p or 'none'}; the log names the "
+           f"subset {said}; start {fi['weights_sha256'][:12]} ({fi['init_kind']}); beyond S's config: {left}; {out}")
+    ov = [f"finetune.init_from={pk['M0']}", "model_config.vocab_size=85680"]
+    m, c = build_finetuned(CURVE["0.01"], str(out / "checkpoint-2"), device="cpu", overrides=ov)
+    ds = SD.SegDataset(SD.spec_from_cfg(c, "eval"), max_length=None, seed=42)
+    g = SEG.generate_views(m.float(), ds, ds.views.view.values[:1], "full", 1, False, 1.0, 0, 1, "cpu", autocast=None)
+    record("T18 the curve's save decodes", g["codes"].shape == (1, 1, 196) and int(g["codes"].max()) < 4375 and len(ds) == 1000,
+           f"eval_seg.py's path on the curve's config: {len(ds)} val views, one map of {g['codes'].shape[-1]} codes in the slot")
+    del m
+
+    # BEN at 85,680 from M1's package, its rows kept
+    blo, bhi = R._merge_module().BEN_ROWS
+    r, out = run("t18_ben", BEN_S, pk["M1+L"], ["+finetune.reset=false"])
+    if r.returncode != 0:
+        record("T18 BEN from M1's package", False, f"exit {r.returncode}: {_tail(r, 4)}; {out}")
+        return
+    p, fi, cfg = trained(out, pk["M1+L"], blo, bhi)
+    left = beyond(cfg, "ben")
+    ok = (not p and fi["weights_sha256"] == R.C14_STARTS["M1+L"] and (fi.get("reset") or {}).get("skipped") is True
+          and left == {"model_config.vocab_size": 85680, "finetune.reset": False})
+    record("T18 BEN from M1's package", ok, f"2 LoRA steps through pretrain.py at 85,680: problems {p or 'none'} (rows [{blo}, {bhi}) "
+           f"train, the {total - bhi:,} after them frozen); start {fi['weights_sha256'][:12]}, reset {fi.get('reset')}; beyond S's "
+           f"config: {left}; {out}")
+    ov = [f"finetune.init_from={pk['M1+L']}", "model_config.vocab_size=85680", "+finetune.reset=false"]
+    m, c = build_finetuned(BEN_S, str(out / "checkpoint-2"), device="cpu", overrides=ov)
+    d = B.from_config(c, "val", condition="S2", gen_s2=None)
+    prompts = torch.stack([d.prompt(i, "S2") for i in range(4)])
+    cc = E.cache_check(m.float(), prompts, autocast=None)
+    res = E.decode_labels(m, prompts, k_samples=2, greedy=True, seed=0, autocast=None)
+    truth = np.stack([np.isin(np.arange(19), d.classes(int(d.rows[i]))) for i in range(4)])
+    f_ok = np.isfinite(res["marginal"]).all() and cc["max_ulp_diff"] <= E.CACHE_ULPS and d.V is E.layout_of(m)
+    record("T18 BEN's save decodes", bool(f_ok), f"eval_ben.py's path at 85,680: cache check {cc['max_ulp_diff']:.1f} rounding steps, "
+           f"marginals finite, {int(((res['marginal'] > 0.5) == truth).sum())} of {truth.size} labels right on 4 val patches (M1' "
+           f"had trained BEN), slot mass {float(res['slot_mass'].mean()):.4f}")
+    del m
+    r, outc = run("t18_ctl", BEN_S, pk["M0"], ["+finetune.reset=false"])
+    record("T18 control: BEN's rows kept from M0, which never trained them", r.returncode != 0
+           and not (outc / "checkpoint-2").exists(), f"exit {r.returncode}: "
+           + " | ".join(x for x in (r.stdout + r.stderr).splitlines() if "finetune.reset false" in x)[-200:])
+    print(f"T18: {time.time() - t0:.0f} s", flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
@@ -1826,11 +2348,17 @@ def main():
               "T3": t3, "T4": t4, "T5": t5, "T6": t6, "T7": t7, "T8": t8, "T11": t11,
               "T10b": lambda: t10b(a.t12_run),
               "T10": lambda: t10(device, a.precision, a.expect_gpu, a.views, a.k, a.batch),
-              "T10t": lambda: t10t(a.expect_gpu), "T10tc": t10tc}
+              "T10t": lambda: t10t(a.expect_gpu), "T10tc": t10tc,
+              "T14": t14, "T15": t15, "T16": t16, "T17": t17, "T18": t18}
     only = a.only.split(",") if a.only else list(checks)
     t0 = time.time()
-    for c in only:
-        checks[c]()
+    try:
+        for c in only:
+            checks[c]()
+    finally:
+        if "c14" in RUNS:                                      # the packages T14, T15 and T18 share (1.8 GB)
+            import shutil
+            shutil.rmtree(RUNS["c14"], ignore_errors=True)
     n = {s: sum(1 for r in RESULTS if r[1] == s) for s in ("PASS", "FAIL", "SKIP")}
     print(f"\n{len(RESULTS)} checks: {n['PASS']} pass, {n['FAIL']} fail, {n['SKIP']} skip ({time.time() - t0:.0f} s)")
     if a.out:
