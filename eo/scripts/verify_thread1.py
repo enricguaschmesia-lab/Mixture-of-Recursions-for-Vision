@@ -13,6 +13,7 @@ at one precision (a card for the record; CPU works). T9 and T10b read T12's run 
         --precision fp32 --expect-gpu "GTX TITAN X" --out <dir>/t10.json
     CUDA_VISIBLE_DEVICES= python eo/scripts/verify_thread1.py --only T10tc --out <dir>/t10tc.json
     CUDA_VISIBLE_DEVICES= python eo/scripts/verify_thread1.py --only T14,T15,T16,T17,T18 --out <dir>/c14.json
+    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_thread1.py --only T19,T19t,T19r,T20 --out <dir>/c15.json
     flock /data/enric/reports/temporal/step9/.titanx.lock env CUDA_DEVICE_ORDER=PCI_BUS_ID \\
         CUDA_VISIBLE_DEVICES=<titanx> python eo/scripts/verify_thread1.py --only T10t --expect-gpu "GTX TITAN X" \\
         --out <dir>/t10t.json
@@ -106,6 +107,21 @@ at one precision (a card for the record; CPU works). T9 and T10b read T12's run 
       its rows kept: what is frozen is the package's bit for bit, what trains moved, and the recorded config differs from
       S's only where C1.4 changes it. Each save then decodes through its decode's path
                                      | BEN's rows kept from M0, which never trained them
+  T19 C1.5's seeds 43-46 (fixed by Enric, 11 Dec): eo_thread1/m1 with R's overrides at 3,068 updates, decay 584 and
+      +thread1.replay.seed=42. At every seed: six task slots an update, the spare ones served as replay, every stream
+      exactly its total; N6's record holds (the replay at seed 42, the run at its own); the LR warms to 3e-4 at 153,
+      stays flat through 2,484 (a save and an eval) and falls linearly to 0 at 3,068; preflight passes. Seed 42
+      without the key reads M1''s own data record (site paths aside) and schedule 400750481da7
+                                     | each seed at 3,067 updates; seed 43 without the key (the record check, and
+                                       preflight); seed 42 with the key (its record changes); R's decay of 583
+  T19t T3's rule on seed 43's mixture: its tasks' examples are their specialists' at seed 43
+                                     | the specialist at seed 44
+  T19r T4's comparison on seed 43's mixture: its replay is N6's micro-batches at seed 42, from draw epoch 28
+                                     | seed 43's mixture with the key unset (and no record named): its replay differs
+  T20 pretrain.py on the CPU, 2 updates of eo_thread1/m1_cpu_smoke, from cc0936e's tree (the code M1' ran) and from
+      this one: weights, optimizer state, losses, grad norms, LRs and data record equal bit for bit. At seed 43 with
+      the key, the run records the replay at seed 42 and its own seed 43
+                                     | seed 43's smoke against seed 42's: the weights differ
 
   T1  The table (eo/data/map_vocab.py, THE COMPACT LAYOUT). map_c's ranges (the base, b4375_224's codes, EO_MAP, the
       eight BO_MAP_<task>) follow one another from 0 with no gap or overlap and end at 85,680; for_total(85,680) returns
@@ -915,8 +931,9 @@ def _save_dir() -> Path:
     return Path(save)
 
 
-def _pretrain(rel: str, config: str, overrides=(), resume: bool = False, timeout: int = 10800):
-    """pretrain.py on the CPU at THREADS threads into SAVE_DIR/pretrain/<rel>: (CompletedProcess, run directory)."""
+def _pretrain(rel: str, config: str, overrides=(), resume: bool = False, timeout: int = 10800, repo: Path = REPO):
+    """pretrain.py on the CPU at THREADS threads into SAVE_DIR/pretrain/<rel>: (CompletedProcess, run directory).
+    `repo`: the tree whose pretrain.py runs (T20 runs the code M1' ran beside this one)."""
     out = _save_dir() / "pretrain" / rel
     env = dict(os.environ, WANDB_MODE="disabled", TOKENIZERS_PARALLELISM="false", CUDA_VISIBLE_DEVICES="",
                OMP_NUM_THREADS=str(THREADS), MKL_NUM_THREADS=str(THREADS))
@@ -925,7 +942,7 @@ def _pretrain(rel: str, config: str, overrides=(), resume: bool = False, timeout
            f"hydra.run.dir={out}/hydra{'_resume' if resume else ''}"] + list(overrides)
     if resume:
         cmd.append("resume_from_checkpoint=true")
-    r = subprocess.run(cmd, cwd=str(REPO), env=env, capture_output=True, text=True, timeout=timeout)
+    r = subprocess.run(cmd, cwd=str(repo), env=env, capture_output=True, text=True, timeout=timeout)
     out.mkdir(parents=True, exist_ok=True)
     (out / ("pretrain_resume.log" if resume else "pretrain.log")).write_text(r.stdout + r.stderr)
     return r, out
@@ -1145,13 +1162,13 @@ def _m_plan(arm: str, overrides=()):
     return _CACHE[key]
 
 
-def _mixture(config: str):
+def _mixture(config: str, overrides=()):
     """A Thread 1 training set as pretrain.py builds it (thread1_mix.build_train), cached."""
     from eo.data import thread1_mix as TM
-    key = ("mixture", config)
+    key = ("mixture", config, tuple(overrides))
     if key not in _CACHE:
         _save_dir()
-        _CACHE[key] = TM.build_train(TM.compose(config))
+        _CACHE[key] = TM.build_train(TM.compose(config, list(overrides)))
     return _CACHE[key]
 
 
@@ -1192,11 +1209,15 @@ def _picks(st) -> list:
 def t3() -> None:
     """Each task's examples are its specialist's (module docstring)."""
     _save_dir()                                  # .env before lm_dataset's roots are read
+    t0 = time.time()
+    _t3_on(_mixture(M_ARMS["m1"]), _m_plan("m1"), "T3")
+    print(f"T3: {time.time() - t0:.0f} s", flush=True)
+
+
+def _t3_on(ds, p, label: str) -> None:
+    """T3's rule on one mixture and its plan, at the plan's seed; the control, the specialist at the next seed."""
     from eo.data import thread1_mix as TM
     from lm_dataset.load_dataset import load_dataset_from_config
-    t0 = time.time()
-    ds = _mixture(M_ARMS["m1"])
-    p = _m_plan("m1")
     pad = MV.for_total(p.vocab).pad_id
     for entry in p.tc.tasks:
         spec = load_dataset_from_config(TM.task_config(entry, p.seed, p.vocab))       # the specialist's training set
@@ -1233,14 +1254,13 @@ def t3() -> None:
                     epochs.add(e)
         need_conds = 3 if entry.name == "ben" else 0
         ok = not bad and n_ex >= 64 and len(epochs) >= 2 and len(conds) >= need_conds and high < p.vocab
-        record(f"T3 {entry.name}: the mixture's examples are its specialist's", ok,
+        record(f"{label} {entry.name}: the mixture's examples are its specialist's", ok,
                f"{n_ex} examples in {len(_picks(ds.streams[TM.stream_of_task(entry.name)[0]]))}+ micro-batches over "
                f"epochs {sorted(epochs)[:3]}..{max(epochs)}, five keys equal to {entry.config}'s training set at seed "
                f"{p.seed} and {p.vocab} ids ({len(bad)} off: {bad[:2]})"
                + (f"; conditions {sorted(conds)}" if entry.name == "ben" else "") + f"; ids < {high + 1}")
-        record(f"T3 control {entry.name}: the view seed changed", differ > 0,
+        record(f"{label} control {entry.name}: the view seed changed", differ > 0,
                f"{differ} of {n_ex} examples differ from {entry.config}'s at seed {p.seed + 1}")
-    print(f"T3: {time.time() - t0:.0f} s", flush=True)
 
 
 # ---------------------------------------------------------------- T4
@@ -2329,6 +2349,280 @@ def t18() -> None:
     print(f"T18: {time.time() - t0:.0f} s", flush=True)
 
 
+# ---------------------------------------------------------------- T19, T20: C1.5's seeds (2026-12-11)
+C15_SEEDS = (43, 44, 45, 46)
+C15_UPDATES, C15_WARM, C15_STABLE, C15_DECAY, C15_PEAK = 3068, 153, 2484, 584, 3e-4
+R_OVR = ["thread1.task_slots=6", "thread1.updates=3067", "num_train_steps=3067", "stop_steps=3067",
+         "num_warmup_steps=153", "lr_scheduler_kwargs.num_decay_steps=583", "save_steps=207", "eval_steps=207"]
+C15_OVR = ["thread1.task_slots=6", f"thread1.updates={C15_UPDATES}", f"num_train_steps={C15_UPDATES}",
+           f"stop_steps={C15_UPDATES}", f"num_warmup_steps={C15_WARM}",
+           f"lr_scheduler_kwargs.num_decay_steps={C15_DECAY}", "save_steps=207", "eval_steps=207",
+           "+thread1.replay.seed=42"]
+M1R_RUN = PC / "t1m1r_s42_20261208_1943"                 # M1' (seed 42): its data record and its schedule's hash
+M1R_SCHEDULE = "400750481da7"
+TWIN_T1M = Path("/data/enric/code_snapshots/code_t1m/Mixture-of-Recursions-for-Vision")   # cc0936e, the code M1' ran
+SITE_KEYS = ("ben.root=", "ben.dihedral=", "seg.root=")
+
+
+def _c15(seed: int, pin: bool = True) -> list:
+    """C1.5's overrides at one seed; pin False leaves thread1.replay.seed unset (the controls)."""
+    return [o for o in C15_OVR if pin or not o.startswith("+thread1.replay.seed")] + [f"seed={seed}"]
+
+
+def _desite(d):
+    """A data record less its site paths: the roots a job passes as task overrides, and the directory of the replay's
+    record (its run and file kept). M1' ran on lts4; the gate reads the workstation's copies."""
+    def strip(x):
+        if isinstance(x, dict):
+            return {k: strip(v) for k, v in x.items()}
+        if isinstance(x, list):
+            return [strip(v) for v in x if not (isinstance(v, str) and v.startswith(SITE_KEYS))]
+        return x
+    out = strip(copy.deepcopy(d))
+    rep = (out.get("thread1") or {}).get("replay") or {}
+    if rep.get("record"):
+        rep["record"] = "/".join(Path(rep["record"]).parts[-2:])
+    return out
+
+
+def _c15_schedule_problems(p, slots: int = 6) -> list:
+    """No update holds more than `slots` task micro-batches, and the spare task slots (slots x updates less the tasks'
+    micro-batches) are replay; every stream is served exactly its total (each task's exposure exact, each example
+    once); the two replay kinds within one of each other in every update."""
+    from eo.data import thread1_mix as TM
+    M, U = p.microbatches, p.schedule.updates
+    codes = np.asarray(p.schedule.codes).reshape(U, M)
+    tasks = [x for x in p.schedule.totals if x not in TM.REPLAY]
+    per_update = np.isin(codes, [TM.STREAMS.index(x) for x in tasks]).sum(1)
+    spare = slots * U - sum(int(p.schedule.totals[x]) for x in tasks)
+    probs = []
+    if spare < 0 or (per_update > slots).any():
+        probs.append(f"more task micro-batches than {slots} slots an update")
+    if int((slots - per_update).sum()) != spare:
+        probs.append(f"{int((slots - per_update).sum())} task slots served as replay, not {spare}")
+    for x, n in p.schedule.totals.items():
+        got = int((codes == TM.STREAMS.index(x)).sum())
+        if got != int(n):
+            probs.append(f"{x}: {got} slots for {n} micro-batches")
+    apart = np.abs((codes == TM.STREAMS.index("single")).sum(1) - (codes == TM.STREAMS.index("temporal")).sum(1))
+    if (apart > 1).any():
+        probs.append(f"the replay kinds {int(apart.max())} apart in an update")
+    return probs
+
+
+def _lr_curve(c: dict, n: int) -> np.ndarray:
+    """The LR at every update 0..n as HF steps it (pretrain.py's TrainingArguments: type, kwargs, warm-up)."""
+    from transformers import get_scheduler
+    opt = torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=float(c["learning_rate"]))
+    sch = get_scheduler(c.get("lr_scheduler_type", "cosine_with_min_lr"), optimizer=opt,
+                        num_warmup_steps=int(c["num_warmup_steps"]), num_training_steps=int(c["num_train_steps"]),
+                        scheduler_specific_kwargs=dict(c.get("lr_scheduler_kwargs", {"min_lr_rate": 0.1})))
+    out = []
+    for _ in range(n + 1):
+        out.append(opt.param_groups[0]["lr"])
+        opt.step()
+        sch.step()
+    return np.array(out)
+
+
+def _c15_lr_problems(cfg) -> tuple:
+    """C1.5's LR: warm-up to the peak at 153, flat through 2,484, linear to 0 at 3,068; 2,484 a save and an eval; no
+    save deleted. (problems, facts)"""
+    from omegaconf import OmegaConf
+    c = OmegaConf.to_container(cfg, resolve=True)
+    T, W, S = C15_UPDATES, C15_WARM, C15_STABLE
+    if int(c["num_train_steps"]) != T or int(c["stop_steps"]) != T:
+        return [f"num_train_steps {c['num_train_steps']}, stop_steps {c['stop_steps']}, not {T}"], {}
+    lr = _lr_curve(c, T)
+    probs = []
+    if not np.isclose(lr[W], C15_PEAK, rtol=1e-9, atol=0) or not (lr[:W] < C15_PEAK).all():
+        probs.append(f"the peak not first reached at {W} (lr[{W}] {lr[W]:.3e})")
+    if not np.allclose(lr[W:S + 1], C15_PEAK, rtol=1e-12, atol=0):
+        probs.append(f"not flat at the peak over {W}-{S}")
+    if not lr[S + 1] < C15_PEAK:
+        probs.append(f"still at the peak at {S + 1}: the decay does not start at {S}")
+    d = np.diff(lr[S:T + 1])
+    if not (np.allclose(d, d[0], rtol=1e-6) and d[0] < 0 and abs(lr[T]) < 1e-12):
+        probs.append(f"not linear to 0 over {S}-{T} (lr[{T}] {lr[T]:.3e})")
+    ss, es = int(c["save_steps"]), int(c["eval_steps"])
+    if S % ss or S % es:
+        probs.append(f"{S} is not a save and an eval (save_steps {ss}, eval_steps {es})")
+    if c.get("save_total_limit") is not None:
+        probs.append(f"save_total_limit {c.get('save_total_limit')}: saves may be deleted")
+    facts = {"type": c.get("lr_scheduler_type"), "kwargs": c.get("lr_scheduler_kwargs"),
+             "lr at": {k: float(lr[k]) for k in (0, W - 1, W, S, S + 1, T)}, "saves": len(range(ss, T, ss)) + 1,
+             "eval rounds": len(range(es, T, es)) + 1 + bool(c.get("eval_on_start"))}
+    return probs, facts
+
+
+def t19() -> None:
+    """C1.5's seeds 43-46 on the CPU: schedule, replay record, seed 42 unchanged, LR, preflight (module docstring)."""
+    _save_dir()
+    import shutil
+    import yaml
+    from eo.data import thread1_mix as TM
+    from eo.train import preflight as PF
+    t0 = time.time()
+    plans = {sd: _m_plan("m1", tuple(_c15(sd))) for sd in C15_SEEDS}
+    facts, off = {}, []
+    for sd, p in plans.items():
+        probs = _c15_schedule_problems(p)
+        n_task = sum(int(v) for k, v in p.schedule.totals.items() if k not in TM.REPLAY)
+        facts[sd] = f"{n_task} task micro-batches, {6 * p.schedule.updates - n_task} spare, {p.schedule.sha256()[:12]}"
+        if p.schedule.updates != C15_UPDATES or probs:
+            off.append((sd, p.schedule.updates, probs[:2]))
+    record("T19 seeds 43-46: 3,068 updates of six task slots, the spare ones replay, every exposure exact", not off,
+           f"{facts}; off: {off or 'none'}")
+    short = {}
+    for sd in C15_SEEDS:
+        try:
+            TM.plan(TM.compose(M_ARMS["m1"], [o.replace(f"={C15_UPDATES}", "=3067") for o in _c15(sd)]))
+            short[sd] = "built"
+        except ValueError:
+            short[sd] = "refused"
+    record("T19 control: each seed at 3,067 updates", set(short.values()) == {"refused"}, f"{short}")
+
+    seeds = {sd: (p.replay_settings.get("seed"), p.settings["seed"], p.settings["thread1"]["replay"].get("seed"))
+             for sd, p in plans.items()}
+    record("T19 replay: N6's record holds at every seed, the replay at seed 42 and the run at its own",
+           all(v == (42, sd, 42) for sd, v in seeds.items()),
+           f"(replay, run, recorded thread1.replay.seed) by seed {seeds}; each plan checked its replay's settings "
+           f"against N6's record")
+    try:
+        TM.plan(TM.compose(M_ARMS["m1"], _c15(43, pin=False)))
+        record("T19 control: seed 43 without thread1.replay.seed", False, "it built")
+    except RuntimeError as e:
+        record("T19 control: seed 43 without thread1.replay.seed", "is not N6's data" in str(e), str(e)[:200])
+
+    rec = json.loads((M1R_RUN / "temporal_data.json").read_text())
+    p42 = _m_plan("m1", tuple(R_OVR))
+    h, same = p42.schedule.sha256()[:12], _desite(p42.settings) == _desite(rec)
+    record("T19 seed 42 unchanged: M1''s recipe reads M1''s own data record (site paths aside) and schedule",
+           same and h == M1R_SCHEDULE, f"{M1R_RUN / 'temporal_data.json'} less its lts4 roots equals this code's plan's "
+           f"settings: {same}; schedule {h} (M1''s {M1R_SCHEDULE})")
+    p42p = _m_plan("m1", tuple(R_OVR + ["+thread1.replay.seed=42"]))
+    record("T19 control: seed 42 with thread1.replay.seed set", _desite(p42p.settings) != _desite(rec),
+           f"its record's thread1.replay is {p42p.settings['thread1']['replay']}")
+
+    probs, f = _c15_lr_problems(TM.compose(M_ARMS["m1"], _c15(43)))
+    record("T19 LR: warm-up to 3e-4 at 153, flat through 2,484 (a save and an eval), linear to 0 at 3,068", not probs,
+           f"{probs or 'every rule holds'}; {f}")
+    probs_c, _ = _c15_lr_problems(TM.compose(M_ARMS["m1"], [o.replace(f"num_decay_steps={C15_DECAY}", "num_decay_steps=583")
+                                                             for o in _c15(43)]))
+    record("T19 control: R's decay of 583 at 3,068", bool(probs_c), f"{probs_c[:2]}")
+
+    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="0")
+    tmp = Path(tempfile.mkdtemp(prefix="t19_pf_"))
+
+    def ctx(ovr):
+        d = {}
+        for o in ovr:                                       # as preflight's --override reads them
+            k, _, v = o.partition("=")
+            try:
+                d[k] = yaml.safe_load(v)
+            except Exception:
+                d[k] = v
+        return PF.PreflightContext(gpu_alias="a100", run_dir=Path(tempfile.mkdtemp(dir=tmp)) / "fresh",
+                                   config_path=REPO / "conf/pretrain_vision" / f"{M_ARMS['m1']}.yaml", overrides=d,
+                                   env=env, check_torch=False)
+    res = {sd: PF.check_thread1_data(ctx(_c15(sd))) for sd in C15_SEEDS}
+    oks = {sd: r.ok for sd, r in res.items()}
+    record("T19 preflight: check_thread1_data passes seeds 43-46", all(oks.values()), f"{oks}; {res[43].detail[:260]}")
+    rc = PF.check_thread1_data(ctx(_c15(43, pin=False)))
+    record("T19 control: preflight refuses seed 43 without thread1.replay.seed", not rc.ok, rc.detail[:220])
+    shutil.rmtree(tmp, ignore_errors=True)
+    print(f"T19: {time.time() - t0:.0f} s", flush=True)
+
+
+def t19t() -> None:
+    """C1.5: seed 43's task examples are its specialists' at seed 43 (T3's rule on seed 43's mixture)."""
+    _save_dir()
+    t0 = time.time()
+    _t3_on(_mixture(M_ARMS["m1"], tuple(_c15(43))), _m_plan("m1", tuple(_c15(43))), "T19t")
+    print(f"T19t: {time.time() - t0:.0f} s", flush=True)
+
+
+def t19r() -> None:
+    """C1.5: seed 43's replay is N6's micro-batches at seed 42 (T4's comparison on seed 43's mixture)."""
+    _save_dir()
+    from eo.data import temporal_dataset as TD
+    from eo.data import thread1_mix as TM
+    from lm_dataset.load_dataset import MULTIMODAL_DATASETS
+    t0 = time.time()
+    key = tuple(_c15(43))
+    ds = _mixture(M_ARMS["m1"], key)
+    rec = json.loads((N6_RUN / TD.DATA_RECORD).read_text())
+    n6 = TM.compose(N6_ARM)                    # N6's arm as shipped
+    changes = TD.data_record_changes(rec, TD.data_settings(n6))
+    ref = TD.build_train(n6, MULTIMODAL_DATASETS["terramesh_temporal"]["root_dir"])
+    first = int(ds.tc.first_epoch)
+    bad, wants, totals = [], {}, dict(ds.schedule.totals)
+    for kind in TM.REPLAY:
+        per = int(ref.n_single if kind == "single" else ref.n_temporal)
+        for q in sorted({0, 1, per - 2, per - 1, per, per + 1, int(totals[kind]) - 1}):
+            e_want = first + q // per
+            a = ref.assignment(e_want)
+            i_want = int((np.flatnonzero(a < 0) if kind == "single" else np.flatnonzero(a >= 0))[q % per])
+            i = _index_of(ds, kind, q)
+            (e, k), = ds.describe(i)["members"]
+            got = ds[i]
+            ref.set_draw_epoch(e_want)
+            want = ref[i_want]
+            wants[(kind, q)] = want
+            if (e, k) != (e_want, i_want) or not all(torch.equal(got[x], want[x]) for x in TM.KEYS):
+                bad.append((kind, q, (e, k), (e_want, i_want)))
+    record("T19r seed 43's replay: N6's micro-batches at seed 42, from draw epoch 28", not changes and not bad,
+           f"{len(wants)} micro-batches (single and four-date: the first of draw epoch {first}, both sides of its "
+           f"boundary with {first + 1}, the last of seed 43's {totals['single']} + {totals['temporal']}) equal, five "
+           f"keys, to the temporal dataset built from {N6_ARM}, whose settings equal N6's record ({len(changes)} "
+           f"changes); off: {bad[:2]}; {time.time() - t0:.0f} s")
+    del ref, ds                                # at most two replays in memory at once
+    _CACHE.pop(("mixture", M_ARMS["m1"], key), None)
+    free = TM.build_train(TM.compose(M_ARMS["m1"], _c15(43, pin=False) + ["thread1.replay.record=null"]))
+    same = sum(all(torch.equal(free[_index_of(free, kind, q)][x], w[x]) for x in TM.KEYS)
+               for (kind, q), w in wants.items())
+    record("T19r control: seed 43's replay with the key unset", same < len(wants),
+           f"{len(wants) - same} of {len(wants)} micro-batches differ from N6's at the same place; "
+           f"{time.time() - t0:.0f} s")
+
+
+def t20() -> None:
+    """C1.5 through pretrain.py on the CPU: this code trains M1's smoke as cc0936e did, and thread1.replay.seed reaches
+    the run (module docstring)."""
+    t0 = time.time()
+    _save_dir()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    runs = {"cc0936e": _pretrain(f"gate_thread1/{stamp}_t20_cc0936e", SMOKE, repo=TWIN_T1M),
+            "this code": _pretrain(f"gate_thread1/{stamp}_t20_now", SMOKE),
+            "seed 43": _pretrain(f"gate_thread1/{stamp}_t20_s43", SMOKE, ["seed=43", "+thread1.replay.seed=42"])}
+    failed = {k: f"exit {r.returncode}: {_tail(r)}" for k, (r, d) in runs.items()
+              if r.returncode != 0 or not (d / "checkpoint-2").is_dir()}
+    if failed:
+        record("T20 smokes: cc0936e's, this code's and seed 43's", False, f"{failed}")
+        return
+    a, b, c = (runs[k][1] / "checkpoint-2" for k in ("cc0936e", "this code", "seed 43"))
+    dw, do = _max_diff(a, b), _opt_diff(a, b)
+    la, lb = _log_lines(a), _log_lines(b)
+
+    def key(line):
+        return (line.get("loss"), line.get("grad_norm"), line.get("learning_rate"), _streams_logged(line))
+    logs_same = sorted(la) == sorted(lb) and all(key(la[u]) == key(lb[u]) for u in la)
+    rec_same = (json.loads((runs["cc0936e"][1] / "temporal_data.json").read_text())
+                == json.loads((runs["this code"][1] / "temporal_data.json").read_text()))
+    record("T20 this code trains M1's smoke as cc0936e (the code M1' ran) does: 2 updates on the CPU, bit for bit",
+           dw == 0 and do == 0 and logs_same and rec_same,
+           f"weights max |d| {dw}, optimizer state max |d| {do}; loss, grad norm, LR and stream losses per update "
+           f"equal: {logs_same} (losses {[la[u]['loss'] for u in sorted(la)]}); data records equal: {rec_same}; "
+           f"{TWIN_T1M}")
+    td = json.loads((runs["seed 43"][1] / "temporal_data.json").read_text())
+    got = (td["thread1"]["replay"].get("seed"), td["seed"], td["replay"]["seed"])
+    record("T20 the key through pretrain.py: seed 43's smoke records the replay at seed 42 and the run at 43",
+           got == (42, 43, 42), f"(thread1.replay.seed, run seed, replay settings' seed) {got}; {runs['seed 43'][1]}")
+    dc = _max_diff(b, c)
+    record("T20 control: seed 43's smoke against seed 42's", dc > 0,
+           f"weights max |d| {dc:.3g}; {time.time() - t0:.0f} s, {THREADS} threads")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default=None)
@@ -2349,7 +2643,8 @@ def main():
               "T10b": lambda: t10b(a.t12_run),
               "T10": lambda: t10(device, a.precision, a.expect_gpu, a.views, a.k, a.batch),
               "T10t": lambda: t10t(a.expect_gpu), "T10tc": t10tc,
-              "T14": t14, "T15": t15, "T16": t16, "T17": t17, "T18": t18}
+              "T14": t14, "T15": t15, "T16": t16, "T17": t17, "T18": t18,
+              "T19": t19, "T19t": t19t, "T19r": t19r, "T20": t20}
     only = a.only.split(",") if a.only else list(checks)
     t0 = time.time()
     try:

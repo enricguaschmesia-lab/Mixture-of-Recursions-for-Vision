@@ -10,6 +10,9 @@ every micro-batch holds one stream, at most `thread1.tokens_cap` tokens (16,728 
     its two kinds interleaved at random within an epoch; here each kind is a queue read in N6's own index order, so
     the q-th single micro-batch is N6's q-th single one from epoch 28 on, built by N6's code at N6's (seed, epoch,
     index) (gate T4). `thread1.replay.record` names N6's temporal_data.json, and the replay's settings must equal it.
+    `thread1.replay.seed` (optional; Paper C C1.5, 2026-12-11) draws the replay at that seed while the tasks and the
+    trainer keep the run's: N6's own stream (seed 42) under another seed's tasks (gate T19). Unset, it is the run's
+    seed and the run's record is as before.
   * ben1, ben2: BEN's training examples with one input (S1 or S2) and with two (S2 and S1). BEN epoch b is a
     permutation of the training role keyed on (seed, BEN_KEY, b); each example is the specialist's own
     (BenTokenDataset at epoch b: its inputs, dihedral view, date block, label block and loss mask), and the epoch's
@@ -84,6 +87,7 @@ BEN_KEY = 31                                       # BEN's epoch permutation: (s
 CONF_DIR = Path(__file__).resolve().parents[2] / "conf" / "pretrain_vision"
 BLOCK_KEYS = ("updates", "tokens_cap", "task_slots", "train_tasks", "as_replay", "replay", "tasks")
 REPLAY_KEYS = ("first_epoch", "record")
+REPLAY_OPTIONAL = ("seed",)                         # C1.5: the replay's own seed; unset, the run's
 TASK_KEYS = ("config", "exposure", "overrides")
 
 
@@ -117,6 +121,7 @@ class Thread1Config:
     first_epoch: int
     replay_record: Optional[str]
     tasks: Tuple[TaskEntry, ...]
+    replay_seed: Optional[int] = None                # thread1.replay.seed; None: the run's seed
 
     @classmethod
     def from_cfg(cls, cfg) -> "Thread1Config":
@@ -132,8 +137,9 @@ class Thread1Config:
         if unknown or missing:
             raise ValueError(f"thread1: unknown keys {unknown}, missing keys {missing} (keys: {list(BLOCK_KEYS)})")
         rep = dict(raw["replay"] or {})
-        if sorted(rep) != sorted(REPLAY_KEYS):
-            raise ValueError(f"thread1.replay must hold exactly {list(REPLAY_KEYS)}, got {sorted(rep)}")
+        if not set(REPLAY_KEYS) <= set(rep) or not set(rep) <= set(REPLAY_KEYS) | set(REPLAY_OPTIONAL):
+            raise ValueError(f"thread1.replay must hold {list(REPLAY_KEYS)} and may hold {list(REPLAY_OPTIONAL)}, "
+                             f"got {sorted(rep)}")
         tasks = []
         for name, t in (raw["tasks"] or {}).items():
             t = dict(t or {})
@@ -148,7 +154,8 @@ class Thread1Config:
                   as_replay=tuple(str(x) for x in (raw["as_replay"] or ())),
                   first_epoch=_int(rep["first_epoch"], "replay.first_epoch", lo=0),
                   replay_record=None if rep["record"] is None else str(rep["record"]),
-                  tasks=tuple(sorted(tasks, key=lambda e: TASKS.index(e.name) if e.name in TASKS else 99)))
+                  tasks=tuple(sorted(tasks, key=lambda e: TASKS.index(e.name) if e.name in TASKS else 99)),
+                  replay_seed=None if rep.get("seed") is None else _int(rep["seed"], "replay.seed", lo=0))
         out.validate()
         return out
 
@@ -184,9 +191,12 @@ class Thread1Config:
         return tuple(t.name for t in self.tasks if t.name not in self.as_replay)
 
     def record(self) -> Dict:
+        replay = {"first_epoch": self.first_epoch, "record": self.replay_record}
+        if self.replay_seed is not None:                 # unset, the record is the one runs before C1.5 wrote
+            replay["seed"] = self.replay_seed
         return {"updates": self.updates, "tokens_cap": self.tokens_cap, "task_slots": self.task_slots,
                 "train_tasks": self.train_tasks, "as_replay": list(self.as_replay),
-                "replay": {"first_epoch": self.first_epoch, "record": self.replay_record},
+                "replay": replay,
                 "tasks": {t.name: {"config": t.config, "exposure": t.exposure, "overrides": list(t.overrides)}
                           for t in self.tasks}}
 
@@ -237,10 +247,14 @@ def task_config(entry: TaskEntry, seed: int, vocab_size: int):
 
 def replay_config(cfg):
     """The run's config as the temporal dataset reads it: N6's arm, which the M arms inherit, as dataset
-    terramesh_temporal."""
+    terramesh_temporal, at thread1.replay.seed when the block sets it (the replay's draws and N6's eval sets; the
+    tasks and the trainer keep the run's seed)."""
     from omegaconf import OmegaConf
     c = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
     c.dataset = "terramesh_temporal"
+    s = Thread1Config.from_cfg(cfg).replay_seed
+    if s is not None:
+        c.seed = int(s)
     return c
 
 
