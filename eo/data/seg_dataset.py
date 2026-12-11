@@ -102,6 +102,9 @@ same ids) and writes EO_MAP at 85,671 and BO_MAP_<task> at 85,672 + t. Every oth
 A TRAINING SUBSET (`seg.subset`, Paper C's C1.4, 2026-12-10): a pinned file of training samples, cycled to the full
 set's epoch by eo/data/seg_subset.py, which `build` uses when the config names one. Absent, nothing changes.
 
+MM-5B (`seg.task: mm5b`, Paper C's consistency thread, Step 4, 2026-12-11): `build` hands such a config to
+eo/data/mm5b_dataset.py, which writes MM-5B's crops in the five formats over its three levels. No other task reaches it.
+
 ⚠ A TEST SPLIT IS REFUSED unless `allow_test=True` (Step 6's protocol runs only). Never score it in Steps 3-5.
 
 Runs in `.venv`: numpy, pandas, torch. Never imports terratorch.
@@ -723,6 +726,9 @@ def spec_from_cfg(cfg, want: str, subset_ok: bool = False) -> Optional[SegSpec]:
 
 
 def build(cfg, want: str = "train") -> Optional[SegDataset]:
+    if (cfg.get("seg") or {}).get("task") == "mm5b":       # MM-5B's five formats (module docstring, MM-5B)
+        from eo.data.mm5b_dataset import build as build_mm5b   # here: mm5b_dataset imports this module
+        return build_mm5b(cfg, want)
     spec = spec_from_cfg(cfg, want, subset_ok=True)
     if spec is None:
         return None
