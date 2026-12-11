@@ -42,6 +42,10 @@ and `for_total(161,665)` the full layout; the module-level names below stay the 
 and TOTAL_VOCAB_SIZE_C (registry surface: eo/data/map_vocab_c.py). map_c's `slot` refuses every other arm and alias,
 and its `record()` names it. A second one-way door, guarded by T1, T2 and T10.
 
+TASK TAGS (`TASK_TAGS`, 2026-12-11; Paper C's consistency thread, Step 4): new names for existing task rows. A new
+task writes behind a row that no task trained beside it uses, and no id moves. `bo` resolves a tagged name to its
+row in every layout; `record()` does not name tags, so every extension.json keeps the layout it was written for.
+
 Runs in `.venv` and `a2seg`: stdlib, the contract-free vocab modules. Import does no file I/O.
 """
 from __future__ import annotations
@@ -103,6 +107,54 @@ TASKS: Tuple[str, ...] = ("LULC", "PASTIS", "CLOUDSEN12", "KUROSIWO", "BURNSCARS
 #: eo/maps' dataset names -> the task token.
 DATASET_TASK = {"lulc": "LULC", "pastis": "PASTIS", "cloudsen12": "CLOUDSEN12", "kurosiwo": "KUROSIWO",
                 "burnscars": "BURNSCARS"}
+#: Tagged names (TASK TAGS in the module docstring). "mm5b": MM-5B's three hierarchy levels (Paper C's consistency
+#: thread, Step 4, decided 2026-12-11) write behind three rows no M arm trains, so no id moves. ⚠ A row then has two
+#: names, so a run must never train two names on one row (`check_distinct_rows`): a run that trains the tag trains
+#: neither A2's LULC map task nor Burn Scars, which would need a row of its own.
+TASK_TAGS: Dict[str, Dict[str, str]] = {"mm5b": {"mm5b_l1": "SPARE1", "mm5b_l2": "LULC", "mm5b_l3": "BURNSCARS"}}
+#: Rows a tag never takes: flagship 1's two spares (BO_MAP_ICL, <SEP>) and the M arms' three map tasks.
+TAG_RESERVED: Tuple[str, ...] = ("SPARE2", "SPARE3", "PASTIS", "CLOUDSEN12", "KUROSIWO")
+#: Every tagged name -> its row.
+TAGGED_TASK: Dict[str, str] = {n: r for _tag in TASK_TAGS.values() for n, r in _tag.items()}
+
+
+def tag_problems(tags: Dict[str, Dict[str, str]]) -> List[str]:
+    """Everything wrong with a set of tags. Empty = valid. verify_mm5b_tokens.py (K5) feeds it broken ones."""
+    out = []
+    names = [n for tag in tags.values() for n in tag]
+    if len(set(names)) != len(names):
+        out.append("a tagged name appears twice")
+    for t, tag in tags.items():
+        for n, r in tag.items():
+            if n in DATASET_TASK or n in TASKS:
+                out.append(f"tag {t}: {n!r} shadows a dataset or row name")
+            if r not in TASKS:
+                out.append(f"tag {t}: {n!r} names {r!r}, which is not a task row")
+            elif r in TAG_RESERVED:
+                out.append(f"tag {t}: {n!r} takes {r}, which is reserved")
+        if len(set(tag.values())) != len(tag):
+            out.append(f"tag {t}: two names on one row")
+    return out
+
+
+def check_distinct_rows(tasks: Sequence[str]) -> Dict[str, str]:
+    """Each map task name a run trains -> the row it writes behind. Refuses an unknown name, and two names on one
+    row (a tagged name beside its row's own task, e.g. lulc beside mm5b_l2)."""
+    rows: Dict[str, str] = {}
+    for t in tasks:
+        r = DATASET_TASK.get(t) or TAGGED_TASK.get(t) or (t if t in TASKS else None)
+        if r is None:
+            raise KeyError(f"unknown map task {t!r}")
+        rows[t] = r
+    by_row: Dict[str, List[str]] = {}
+    for t, r in rows.items():
+        by_row.setdefault(r, []).append(t)
+    shared = {r: ts for r, ts in by_row.items() if len(ts) > 1}
+    if shared:
+        raise ValueError(f"two task names on one row: {shared}")
+    return rows
+
+
 MAP_MODALITY_ID = 10
 MAP = "MAP"
 N_CODES = sum(c for c, _, _ in ARMS.values())        # 80,360
@@ -151,7 +203,7 @@ class MapLayout:
         return self.slots[arm]
 
     def bo(self, task: str) -> int:
-        t = DATASET_TASK.get(task, task)
+        t = DATASET_TASK.get(task, TAGGED_TASK.get(task, task))
         if t not in self.bo_map:
             raise KeyError(f"unknown map task {task!r}: {list(self.bo_map)}")
         return self.bo_map[t]
@@ -330,6 +382,10 @@ assert not layout_problems(LAYOUT_C), layout_problems(LAYOUT_C)
 assert LAYOUT_C.slot(COMPACT_ARM) == LAYOUT.slot(COMPACT_ARM), "map_c moved b4375_224's codes"
 assert for_total(TOTAL_VOCAB_SIZE_C) == LAYOUT_C and for_total(TOTAL_VOCAB_SIZE) == LAYOUT, "for_total tells them apart"
 assert LAYOUT_C.full_ids()[LAYOUT_C.eo_map:] == [LAYOUT.eo_map] + [LAYOUT.bo_map[t] for t in TASKS], "map_c's EO/BO_MAP"
+# --- The task tags (TASK TAGS in the module docstring)
+assert not tag_problems(TASK_TAGS), tag_problems(TASK_TAGS)
+assert all(_l.bo(_n) == _l.bo_map[_r] for _l in (LAYOUT, LAYOUT_C) for _n, _r in TAGGED_TASK.items()), \
+    "a tagged name does not resolve to its row"
 
 
 def get_modality(name: str) -> ModalityInfo:
