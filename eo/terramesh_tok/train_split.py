@@ -176,9 +176,17 @@ def resolve_train_root(raw, token_set: str, allow_partial: bool = False) -> Path
     if build.get("partial") and not allow_partial:
         raise RuntimeError(f"{b}: a PARTIAL root ({build.get('shards')} of {len(canonical_shards())} shards); "
                            f"set multimodal.allow_partial_train_root only for a smoke run")
-    if token_set != "clean":
+    if token_set not in ("clean", "clean_lulcmap"):
         raise ValueError(f"multimodal.token_set={token_set!r} with split train: the train split is the fixed "
                          f"upstream version, so its held-out rows must come from val_clean (token_set: clean)")
+    # C1.U (2026-12-11): a lulcmap train root is read only under clean_lulcmap, and only a lulcmap
+    # root under it, so train and held-out LULC always come from one tokenizer.
+    is_lulcmap = (root / CL.LULCMAP_GATE_FILE).exists()
+    if token_set == "clean_lulcmap":
+        CL.check_lulcmap_gate(root, "train")
+    elif is_lulcmap:
+        raise ValueError(f"{root} is a lulcmap train root (LULC in the universal map tokenizer); "
+                         f"it needs multimodal.token_set: clean_lulcmap")
     return root
 
 

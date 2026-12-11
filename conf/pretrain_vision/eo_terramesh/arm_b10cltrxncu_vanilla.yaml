@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM B10cL-tr-x10-NC-U, STAGE 2 (Paper C, C1.U, 2026-12-11): B10cL-tr-x10-NC's stage 2 with LULC in the
+# universal map tokenizer (b4375_224, 196 codes of 4,375, in LULC's own slot: no id moves).
+#
+# ┌── THE DIFF FROM arm_b10cltrxnc_vanilla, IN FULL ───────────────────────────────────────────────────┐
+# │   multimodal.token_set   clean -> clean_lulcmap                                                    │
+# │ Nothing else: pretrain_init.from_stage1 is stage 1-U's checkpoint-330. verify_thread1u.py asserts. │
+# └────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - arm_b10cltrxnc_vanilla
+  - _self_
+
+multimodal:
+  token_set: clean_lulcmap

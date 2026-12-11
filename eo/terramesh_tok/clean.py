@@ -88,9 +88,32 @@ def load_labels(root: Path):
 
 #: `multimodal.token_set` in a run's config. The config, not the environment, says which
 #: tokens a run saw: TERRAMESH_TOK_ROOT always names the original root, and this picks.
-TOKEN_SETS = ("original", "clean")
+#: `clean_lulcmap` (Paper C, C1.U, 2026-12-11) is `clean` with LULC_tok224 replaced by LULC
+#: rendered in the universal palette and encoded by the universal map tokenizer (b4375_224):
+#: every other modality is the cleaned root's own file, linked.
+TOKEN_SETS = ("original", "clean", "clean_lulcmap")
 #: Written by `tokenize_clean.py assemble`; a cleaned root is usable only if it says "pass": true.
 GATE_FILE = "clean_build.json"
+#: The lulcmap roots: `<root>_lulcmap` beside the root they derive from (val_clean_lulcmap,
+#: train_root_lulcmap), written and gated by eo/scripts/build_lulcmap_root.py, which writes
+#: LULCMAP_GATE_FILE with "pass": true and the split last.
+LULCMAP_SUFFIX = "_lulcmap"
+LULCMAP_GATE_FILE = "lulcmap_build.json"
+
+
+def check_lulcmap_gate(root, split: str) -> dict:
+    """The gate record of a lulcmap root, or a refusal: missing, not passed, or another split."""
+    import json
+    gate = Path(root) / LULCMAP_GATE_FILE
+    if not gate.is_file():
+        raise FileNotFoundError(f"{gate} missing: {root} is not a built lulcmap root "
+                                f"(eo/scripts/build_lulcmap_root.py)")
+    doc = json.loads(gate.read_text())
+    if doc.get("pass") is not True:
+        raise RuntimeError(f"{gate} does not say pass: true; the lulcmap root failed its gate")
+    if doc.get("split") != split:
+        raise RuntimeError(f"{gate} records split {doc.get('split')!r}, not {split!r}")
+    return doc
 
 
 def resolve_token_root(base_root, token_set: str = "original") -> Path:
@@ -107,8 +130,18 @@ def resolve_token_root(base_root, token_set: str = "original") -> Path:
     if base.name == CLEAN_ROOT_NAME or (base / GATE_FILE).exists():
         raise ValueError(f"TERRAMESH_TOK_ROOT={base} is a cleaned root; point it at the original "
                          f"root and select the cleaned tokens with multimodal.token_set=clean")
+    if base.name.endswith(LULCMAP_SUFFIX) or (base / LULCMAP_GATE_FILE).exists():
+        raise ValueError(f"TERRAMESH_TOK_ROOT={base} is a lulcmap root; point it at the original "
+                         f"root and select it with multimodal.token_set=clean_lulcmap")
     if token_set == "original":
         return base
+    if token_set == "clean_lulcmap":
+        root = clean_root(base).parent / (CLEAN_ROOT_NAME + LULCMAP_SUFFIX)
+        doc = check_lulcmap_gate(root, "val")
+        if Path(doc.get("source_root", "")).name != CLEAN_ROOT_NAME:
+            raise RuntimeError(f"{root / LULCMAP_GATE_FILE} derives from {doc.get('source_root')!r}, "
+                               f"not from {CLEAN_ROOT_NAME}")
+        return root
     root = clean_root(base)
     gate = root / GATE_FILE
     if not gate.is_file():

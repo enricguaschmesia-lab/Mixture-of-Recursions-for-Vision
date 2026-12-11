@@ -1,0 +1,17 @@
+# @package _global_
+#
+# ARM B10cL-tr-x10-NC-U, STAGE 1 (Paper C, C1.U, 2026-12-11): B10cL-tr-x10-NC's stage 1 with LULC in the
+# universal map tokenizer (b4375_224, 196 codes of 4,375, in LULC's own slot: no id moves).
+#
+# ┌── THE DIFF FROM arm_b10cltrxnc_stage1, IN FULL ────────────────────────────────────────────────────┐
+# │   multimodal.token_set   clean -> clean_lulcmap (val_clean_lulcmap and, through                   │
+# │                          TERRAMESH_TRAIN_TOK_ROOT, train_root_lulcmap; eo/terramesh_tok/clean.py) │
+# │ Nothing else. On Kuma the SmolLM conversion's path is passed as pretrain_init.conversion=...       │
+# │ (its file is checked by SHA-256 there). verify_thread1u.py asserts the diff.                       │
+# └────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - arm_b10cltrxnc_stage1
+  - _self_
+
+multimodal:
+  token_set: clean_lulcmap
