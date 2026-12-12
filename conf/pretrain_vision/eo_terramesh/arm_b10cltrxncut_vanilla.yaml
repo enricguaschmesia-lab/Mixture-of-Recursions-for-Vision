@@ -1,0 +1,22 @@
+# @package _global_
+#
+# ARM B10cL-tr-x10-NC-T-U (Paper C, C1.U's U2, 2026-12-12): N6's temporal stage (arm_b10cltrxnct_vanilla) on the
+# base trained with LULC in the universal map tokenizer (b4375_224, 196 codes of 4,375, in LULC's own slot: no id
+# moves), continued on the same token set.
+#
+# ┌── THE DIFF FROM arm_b10cltrxnct_vanilla, IN FULL ──────────────────────────────────────────────────────────┐
+# │   multimodal.token_set        clean -> clean_lulcmap                                                       │
+# │   pretrain_init.conversion    b10cltrxnc_ext_temporal_nc_ckpt33000 -> b10cltrxncu_ext_temporal_nc_ckpt33000 │
+# │ The U base is U1's stage 2 checkpoint-33000 with the 108 rows appended (extend_checkpoint.py --layout       │
+# │ temporal_nc on the CPU, from arm_b10ctrxnc_vanilla with multimodal.token_set=clean_lulcmap, as N6's base    │
+# │ was built from that arm). Run as N6 ran: with stop_steps=23680. verify_thread1u.py's U8-U10 assert.         │
+# └────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - arm_b10cltrxnct_vanilla
+  - _self_
+
+multimodal:
+  token_set: clean_lulcmap
+
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/temporal/base/b10cltrxncu_ext_temporal_nc_ckpt33000

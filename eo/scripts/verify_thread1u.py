@@ -25,6 +25,24 @@ Every check is paired with a control that must FAIL (CLAUDE.md rule 2). Run from
   U6  The configs: each U overlay differs from its original in exactly multimodal.token_set, and both build
       the same model (vocab 81,188)
         | the overlay with one more override (learning_rate)
+
+U2's kit (2026-12-12): N6's temporal stage on the U base (arm_b10cltrxncut_vanilla).
+  U7  The temporal index: it loads, checked, from both lulcmap roots, and is the source roots' own (the same files);
+      LULC is present at every date of every location of both; preflight's temporal-index and temporal-data checks
+      pass on the overlay with the lulcmap train root
+        | a copy of the lulcmap train root whose tok_index.parquet is val's: the index is refused
+  U8  The config: the U2 overlay differs from arm_b10cltrxnct_vanilla in exactly multimodal.token_set and
+      pretrain_init.conversion, the latter naming the U base (vocab 81,296)
+        | the overlay with one more override (learning_rate)
+  U9  The U base (--u-base): verify_init passes at 81,296; its extension.json names U1's checkpoint-33000 by the
+      SHA-256 of its weights, the token set clean_lulcmap, N6's base's arm and extension (seed, noise, layout), and
+      only the token-set override; preflight's pretrain-init check passes on the overlay
+        | N6's own base held to the same record
+  U10 The stream: micro-batches 0..--micro-1 of the training set at draw epoch 0, and the first eval micro-batches
+      of the temporal eval set, built under the overlay (lulcmap roots) and under N6's arm (clean roots): every
+      tensor equal in shape, attention mask, positions and modality ids equal, and input ids and labels equal at
+      every position outside LULC; LULC's positions hold ids in LULC's slot and differ
+        | the overlay's micro-batch i against N6's i + 1
 """
 from __future__ import annotations
 
@@ -245,6 +263,117 @@ def u6():
     diff = sorted(k for k in set(fu) | set(fo) if fu.get(k) != fo.get(k))
     record("U6 control: one stray override", diff != ["multimodal.token_set"] and "learning_rate" in diff, f"{diff}")
 
+UT = ("arm_b10cltrxncut_vanilla", "arm_b10cltrxnct_vanilla")
+
+
+def u7(tm: Path, tr: Path, trl: Path, tmp: Path):
+    from eo.data.temporal_index import index_dir, load_temporal_index, presence_report
+    from eo.train.preflight import PreflightContext, check_temporal_data, check_temporal_index
+    detail, ok = [], True
+    for name, root, src in (("train", trl, tr), ("val", tm / "val_clean_lulcmap", tm / "val_clean")):
+        ix = load_temporal_index(root)
+        same = os.path.samefile(index_dir(root), index_dir(src))
+        pres = presence_report(root, ix.locations, ("LULC",))
+        ok &= same and pres["passed"]
+        detail.append(f"{name}: {len(ix):,} locations, the source's index {same}, LULC absent at "
+                      f"{pres['rows_absent']['LULC']} rows")
+    record("U7 the temporal index on the lulcmap roots", ok, "; ".join(detail))
+    env = {**os.environ, "TERRAMESH_TOK_ROOT": str(tm / "val"), "TERRAMESH_TRAIN_TOK_ROOT": str(trl)}
+    ctx = PreflightContext(gpu_alias="titanx", run_dir=tmp / "run7", config_path=CONF / f"{UT[0]}.yaml", env=env,
+                           check_torch=False)
+    a, b = check_temporal_index(ctx), check_temporal_data(ctx)
+    record("U7 preflight: temporal index and data", a.ok and b.ok, f"{a.detail[:200]} | {b.detail[:200]}")
+    bad = link_copy(trl, tmp / "u7" / "train_root_lulcmap",
+                    replace={"tok_index.parquet": (tm / "val_clean/tok_index.parquet").resolve()})
+    why = refused(load_temporal_index, bad)
+    record("U7 control: another tok_index.parquet", why is not None, f"{why}")
+
+
+def u8():
+    over = {"pretrain_init.conversion": "/x/b10cltrxncu_ext_temporal_nc_ckpt33000"}
+    fu, fo = flat(compose(UT[0])), flat(compose(UT[1]))
+    diff = sorted(k for k in set(fu) | set(fo) if fu.get(k) != fo.get(k))
+    ok = (diff == ["multimodal.token_set", "pretrain_init.conversion"] and fu["multimodal.token_set"] == "clean_lulcmap"
+          and Path(fu["pretrain_init.conversion"]).name == "b10cltrxncu_ext_temporal_nc_ckpt33000"
+          and Path(fo["pretrain_init.conversion"]).name == "b10cltrxnc_ext_temporal_nc_ckpt33000"
+          and fu["model_config.vocab_size"] == 81296 and fu["precision"] == "bf16")
+    record("U8 the U2 overlay against N6's arm", ok, f"{diff}; conversion {Path(fu['pretrain_init.conversion']).name}")
+    fu = flat(compose(UT[0], {**over, "learning_rate": 1e-3}))
+    diff = sorted(k for k in set(fu) | set(fo) if fu.get(k) != fo.get(k))
+    record("U8 control: one stray override", "learning_rate" in diff, f"{diff}")
+
+
+def base_problems(base: Path, u1_ckpt: Path, n6_base: Path) -> list:
+    from eo.scripts.build_lulcmap_root import sha256
+    d, n6 = (json.loads((b / "extension.json").read_text()) for b in (base, n6_base))
+    want = {"source_weights_sha256": sha256(u1_ckpt / "model.safetensors"), "token_set": "clean_lulcmap",
+            "arm_config": n6["arm_config"], "extension": n6["extension"], "layout": n6["layout"],
+            "temporal_vocab": n6["temporal_vocab"], "arm_overrides": ["multimodal.token_set=clean_lulcmap"]}
+    return [k for k, v in want.items() if d.get(k) != v]
+
+
+def u9(u_base: Path, u1_ckpt: Path, n6_base: Path, tm: Path, trl: Path, tmp: Path):
+    from eo.train.clevr_init import CONTINUE, verify_init
+    from eo.train.preflight import PreflightContext, check_pretrain_init
+    doc = verify_init({"variant": CONTINUE, "conversion": u_base}, 81296)
+    bad = base_problems(u_base, u1_ckpt, n6_base)
+    record("U9 the U base", not bad, f"verify_init passed (identity {doc['identity']['max_abs_diff']:.2e}, weights "
+           f"{doc['weights_sha256'][:12]}); record differs from the rule in {bad}")
+    env = {**os.environ, "TERRAMESH_TOK_ROOT": str(tm / "val"), "TERRAMESH_TRAIN_TOK_ROOT": str(trl)}
+    ctx = PreflightContext(gpu_alias="titanx", run_dir=tmp / "run9", config_path=CONF / f"{UT[0]}.yaml", env=env,
+                           overrides={"pretrain_init.conversion": str(u_base)}, check_torch=False)
+    c = check_pretrain_init(ctx)
+    record("U9 preflight: pretrain init", c.ok and doc["weights_sha256"][:10] in c.detail, c.detail[:220])
+    bad = base_problems(n6_base, u1_ckpt, n6_base)
+    record("U9 control: N6's base held to the U record", bool(bad), f"differs in {bad}")
+
+
+def same_but_lulc(a: dict, b: dict, mid: int, lo: int) -> tuple:
+    """(problems outside LULC, LULC positions, LULC positions that differ, LULC ids outside LULC's slot)."""
+    import torch
+    if any(a[k].shape != b[k].shape for k in a) or set(a) != set(b):
+        return ["shapes or keys differ"], 0, 0, 0
+    prob = [k for k in ("attention_mask", "position_ids", "modality_ids") if not torch.equal(a[k], b[k])]
+    lulc = a["modality_ids"] == mid
+    for k in ("input_ids", "labels"):
+        if not torch.equal(a[k][~lulc], b[k][~lulc]):
+            prob.append(f"{k} outside LULC")
+    ids = a["input_ids"][lulc]
+    return prob, int(lulc.sum()), int((ids != b["input_ids"][lulc]).sum()), int(((ids < lo) | (ids >= lo + 4375)).sum())
+
+
+def u10(tm: Path, tr: Path, trl: Path, n: int):
+    from omegaconf import OmegaConf
+    from eo.data import temporal_dataset as T
+    from eo.data import temporal_vocab_nc as TV
+    mid, lo = TV.MODALITY_TO_ID["LULC"], TV.MODALITIES["LULC"].codebook_offset
+    built = {}
+    for arm, root in ((UT[0], trl), (UT[1], tr)):
+        os.environ["TERRAMESH_TRAIN_TOK_ROOT"] = str(root)
+        c = OmegaConf.create(compose(arm))
+        ds = T.build_train(c, str(tm / "val"))
+        ds.set_draw_epoch(0)
+        mm, tcfg = T._settings(c)
+        seed = int(c.get("seed", 42))
+        vroot = Path(CL.resolve_token_root(tm / "val", mm.get("token_set")))
+        ix = T.load_temporal_index(vroot)
+        tl = T.TemporalLocations(T._base(vroot, "val", mm, tcfg, seed), ix, T.val_dev_location_ids(ix), tcfg, seed)
+        ev = T.TemporalEval(tl, tcfg.eval_locations_per_microbatch, tcfg.eval_dates, tcfg.eval_seed)
+        built[arm] = (ds, ev)
+    os.environ["TERRAMESH_TRAIN_TOK_ROOT"] = str(tr)
+    (du, eu), (do, eo_) = built[UT[0]], built[UT[1]]
+    for what, xu, xo, m in (("train", du, do, n), ("temporal eval", eu, eo_, min(8, len(eu)))):
+        probs, npos, ndiff, nout = [], 0, 0, 0
+        for i in range(m):
+            p, k, d, o = same_but_lulc(xu[i], xo[i], mid, lo)
+            probs += [f"{i}: {x}" for x in p]
+            npos, ndiff, nout = npos + k, ndiff + d, nout + o
+        record(f"U10 {what}: U2's micro-batches are N6's but for LULC", not probs and npos > 0 and ndiff > 0 and nout == 0,
+               f"{m} micro-batches; problems {probs[:3]}; LULC positions {npos:,}, differing {ndiff:,} "
+               f"({ndiff / max(npos, 1):.3f}), outside LULC's slot {nout}")
+    bad = [i for i in range(min(n, 8)) if same_but_lulc(du[i], do[i + 1], mid, lo)[0]]
+    record("U10 control: micro-batch i against N6's i + 1", len(bad) == min(n, 8), f"{len(bad)} of {min(n, 8)} differ outside LULC")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -254,7 +383,14 @@ def main() -> int:
     ap.add_argument("--items", type=int, default=64, help="items per split for U4")
     ap.add_argument("--u0-reports", type=Path, default=Path("/data/enric/reports/paper_c/c1u/final"),
                     help="U0's verify_{train,val}_final.json and local_sha256.txt")
-    ap.add_argument("--only", default=None, help="comma list of U1..U6")
+    ap.add_argument("--u-base", type=Path,
+                    default=Path("/data/enric/runs/pretrain/temporal/base/b10cltrxncu_ext_temporal_nc_ckpt33000"))
+    ap.add_argument("--n6-base", type=Path,
+                    default=Path("/data/enric/runs/pretrain/temporal/base/b10cltrxnc_ext_temporal_nc_ckpt33000"))
+    ap.add_argument("--u1-checkpoint", type=Path,
+                    default=Path("/data/enric/runs/pretrain/paper_c_u/c1u_s2_20261211_1342/checkpoint-33000"))
+    ap.add_argument("--micro", type=int, default=48, help="training micro-batches for U10")
+    ap.add_argument("--only", default=None, help="comma list of U1..U10")
     ap.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     tm = a.tm
@@ -264,7 +400,10 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="vt1u_") as t:
         tmp = Path(t)
         steps = {"U1": lambda: u1(tm, tr, trl, tmp), "U2": lambda: u2(tm, tr, trl, tmp), "U3": lambda: u3(tm, tr, trl, a.u0_reports),
-                 "U4": lambda: u4(tm, trl, tr, a.items), "U5": lambda: u5(tm, trl, tmp), "U6": u6}
+                 "U4": lambda: u4(tm, trl, tr, a.items), "U5": lambda: u5(tm, trl, tmp), "U6": u6,
+                 "U7": lambda: u7(tm, tr, trl, tmp), "U8": u8,
+                 "U9": lambda: u9(a.u_base, a.u1_checkpoint, a.n6_base, tm, trl, tmp),
+                 "U10": lambda: u10(tm, tr, trl, a.micro)}
         for k, f in steps.items():
             if only is None or k in only:
                 f()
