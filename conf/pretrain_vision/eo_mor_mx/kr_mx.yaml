@@ -1,0 +1,12 @@
+# @package _global_
+#
+# ARM KR-mx: R-mx (the random router) with recursive KV sharing, seed 42 (M-A4d). The diff from r_mx IN FULL: the
+# three kv_sharing keys of k_mx.yaml.
+defaults:
+  - r_mx
+  - _self_
+
+kv_sharing:
+  enable: true
+  num_recursion: 3
+  sharing: middle_cycle

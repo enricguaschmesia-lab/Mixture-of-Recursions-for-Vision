@@ -98,6 +98,11 @@ def build_model(config_name: str, checkpoint: Optional[str], device: str = "cuda
     model = load_model_from_config(cfg)
     if cfg.recursive.get("enable"):
         model, _ = SHARING_STRATEGY[cfg.model](cfg, model)
+    if "kv_sharing" in cfg and cfg.kv_sharing.get("enable"):
+        # As pretrain.py: the model's forward then builds a RecursiveDynamicCache, under which the shared block's
+        # passes 2-3 attend to pass 1's keys and values (MoR's recursive KV sharing). Without it a sharing model is
+        # scored with fresh keys at passes 2-3, which it never trained with (M-A4d, 2026-12-12). No-op otherwise.
+        model.set_kv_sharing_config(cfg)
     if "mor" in cfg and cfg.mor.get("enable"):
         if cfg.mor.type == "expert":
             model.transform_layer_to_mor_expert(cfg)

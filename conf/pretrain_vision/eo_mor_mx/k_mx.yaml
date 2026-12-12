@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM K-mx: A-mx with recursive KV sharing, seed 42 (docs/plans/paper_c_mor_analyses.md, M-A4d, M-A4's reading 3).
+# The diff from a_mx IN FULL: kv_sharing enable true, num_recursion 3, sharing middle_cycle. With it, every pass runs
+# the shared block over every position and only the positions routed there keep its output
+# (model/mor_model/token_choice_router.py), so a deep position sees every earlier position at passes 2-3.
+# Gate: eo/scripts/verify_mor_kv.py (K1-K8).
+defaults:
+  - a_mx
+  - _self_
+
+kv_sharing:
+  enable: true
+  num_recursion: 3
+  sharing: middle_cycle
