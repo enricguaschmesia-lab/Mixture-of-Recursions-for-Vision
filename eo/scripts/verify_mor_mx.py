@@ -21,7 +21,7 @@ at fp16, under the shared lock). Definitions fixed in the plan on 2026-12-07 at 
       recount from checkpoint-1 (router-only top-1 on update 2's 16 micro-batches, counted by stream and class), exactly
                                      | the same top-1s counted under shuffled stream labels
   MX3 The balancing loss under per-micro-batch weighting (M3). (a) The default path (HF's num_items_in_batch) gives
-      HEAD's router file's numbers bit for bit on a cell batch (arm A, 87,556), loss, balancing, z-loss and logits;
+      the pre-P0 router file's numbers bit for bit on a cell batch (arm A, 87,556), loss, balancing, z-loss and logits;
       without num_items_in_batch it still raises. (b) Under training.loss_per_microbatch each micro-batch's LM loss,
       balancing term and z-loss equal (mean CE, sum_d P_d f_d, mean lse^2) by hand, and one update's gradient through
       MoRTrainer equals sum_m grad(CE_m + 0.1 B_m + 0.001 Z_m) / 16 to 1e-6, for balancing_scope micro_batch and
@@ -35,8 +35,8 @@ at fp16, under the shared lock). Definitions fixed in the plan on 2026-12-07 at 
       (c) pretrain.py, 2 updates on the CPU at fp32 of A-mx, A-mx-upd, R-mx, U2-mx and V5-mx (smoke micro-batches):
       exit 0, finite losses and grad norms, every scheduled stream logged, 85,680 ids saved, a depth_shares line per
       update (MoR). (g) The same at fp16 on the GTX Titan X
-                                     | (a) arm A's own config read as A-mx; (b) HEAD's router file (row 0's rotary
-                                       for every row)
+                                     | (a) arm A's own config read as A-mx; (b) the pre-P0 router file
+                                       (2a58c53^'s; row 0's rotary for every row)
   MX5 The depth table from step 0, nine slots (M5). U2-mx's runs put every slot position, in every stream, at depth 2
       and dates, task tokens, delimiters and padding at 3, from update 1; its checkpoints carry the mixture's table
       record; the key (u) puts image inputs of task streams in their modality's slot, map codes in their task's
@@ -176,14 +176,29 @@ def _mor_layer(model):
     return layers[0]
 
 
+# The router file as it stood before P0's edits: model/mor_model/token_choice_router.py at 2a58c53^. P0's edits and this
+# gate were committed together in 2a58c53, so HEAD's file is the edited one on every later tree; the blob is pinned by
+# its hash so the reference cannot move with HEAD. Read through git (GIT_DIR, if set, names the repository, for a tree
+# exported without .git).
+PRE_P0_ROUTER_BLOB = "187caa9d558733116bd5d728d11ec73d52c347e0"
+
+
 def _head_layer_class():
-    """MoRLlamaDecoderLayer as HEAD has it (before P0's edits), loaded from git into a module of its own."""
+    """MoRLlamaDecoderLayer as it was before P0's edits (blob PRE_P0_ROUTER_BLOB), loaded into a module of its own."""
     if "head_cls" not in _CACHE:
-        src = subprocess.check_output(["git", "show", "HEAD:model/mor_model/token_choice_router.py"], cwd=str(REPO),
-                                      text=True)
-        p = TMP / "head_token_choice_router.py"
+        try:
+            src = subprocess.check_output(["git", "cat-file", "blob", PRE_P0_ROUTER_BLOB], cwd=str(REPO), text=True,
+                                          stderr=subprocess.PIPE)
+        except (subprocess.CalledProcessError, FileNotFoundError) as e:
+            raise SystemExit(f"the pre-P0 router file (blob {PRE_P0_ROUTER_BLOB}) cannot be read from git at {REPO}: "
+                             f"set GIT_DIR to the fork's .git ({getattr(e, 'stderr', '') or e})")
+        live = (REPO / "model/mor_model/token_choice_router.py").read_text()
+        if src == live:
+            raise SystemExit("the pre-P0 router file equals this tree's: MX3a and MX4b's control would compare the "
+                             "file with itself")
+        p = TMP / "pre_p0_token_choice_router.py"
         p.write_text(src)
-        spec = importlib.util.spec_from_file_location("head_token_choice_router", p)
+        spec = importlib.util.spec_from_file_location("pre_p0_token_choice_router", p)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         _CACHE["head_cls"] = mod.MoRLlamaDecoderLayer
@@ -319,7 +334,7 @@ def mx3() -> None:
     _env()
     import torch.nn.functional as F
     t0 = time.time()
-    # (a) the default path against HEAD's router file, on the cell (arm A at 87,556)
+    # (a) the default path against the pre-P0 router file, on the cell (arm A at 87,556)
     cfg = _compose(ARM_A)
     model, _ = _model(cfg)
     model.train()
@@ -337,7 +352,7 @@ def mx3() -> None:
             for k in ("loss", "balancing_loss", "router_z_loss", "logits")}
     raised = _raises(lambda: _forward(model, b))
     n_pos, n_lab = int(b["input_ids"].numel()), int((b["labels"][:, 1:] != -100).sum())
-    record("MX3a the default path is HEAD's, bit for bit", all(same.values()) and raised,
+    record("MX3a the default path is the pre-P0 router's, bit for bit", all(same.values()) and raised,
            f"arm A at 87,556, 4 cell rows, train mode, num_items_in_batch {int(N)}: equal {same}; without "
            f"num_items_in_batch: {'raises' if raised else 'DOES NOT RAISE'}; the cell's balancing weight against the LM "
            f"loss is 0.1 x n_positions/n_labelled = 0.1 x {n_pos}/{n_lab} = 0.1 x {n_pos / n_lab:.4f} (reported, not "
@@ -584,7 +599,7 @@ def mx4b() -> None:
     record("MX4b lattice position ids: a row's hidden states alone equal the batch's", ok,
            f"A-mx's model (random init, fp32, CPU), full-size micro-batches, rows whose position ids differ from row 0: "
            f"max |dh| {res}; {time.time() - t0:.0f} s")
-    record("MX4b control: HEAD's router file (row 0's rotary for every row)", all(v > 1e-2 for v in ctl.values()),
+    record("MX4b control: the pre-P0 router file (row 0's rotary for every row)", all(v > 1e-2 for v in ctl.values()),
            f"max |dh| {ctl}")
 
 
