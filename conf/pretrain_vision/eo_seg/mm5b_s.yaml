@@ -1,0 +1,44 @@
+# @package _global_
+#
+# Paper C, the consistency test, Step 4's build step 4 (2026-12-12; rules written before any of its numbers): MM-5B's
+# specialist S. It is S's map recipe unchanged, with all five formats of eo/data/mm5b_dataset.py in their mix, from
+# N6 final's map base at 85,680 ids (b10cltrxnct_n6_ext_map_c_ckpt23680, built with the compact table map_c), the
+# base Paper C Thread 1's map specialists started from. Seeds 42 and 43 on the command line (seed=...).
+#
+# The recipe is CloudSen12's specialist as Thread 1 ran it: s70j3_c12_b4375 with learning_rate=3e-3 and
+# model_config.vocab_size=85680, both written here, so only the seed comes from the command line. It differs from that
+# run's composed config in exactly the task (seg.task, seg.root, seg.format, seg.eval_format), max_length and the
+# schedule keys below (gate G1, eo/scripts/verify_mm5b_specialist.py).
+#
+# MM-5B (HieraRS): one S2 crop, then one to three map levels behind their task tokens (SPARE1, LULC and BURNSCARS rows,
+# map_vocab.TASK_TAGS["mm5b"]). Train: 5,297 crops, one example each an epoch, cut to 5,280 at batch 32: 165 steps.
+# Its format mix splits every epoch exactly: a sixth for each direct level, a quarter the chain, a quarter F's 15
+# orders. The eval is the selection split (the root's val role: 15 scenes, 1,026 views), its formats dealt on a fixed
+# key, so both seeds select on the same sequences; the trainer's eval_loss there is the map CE, all formats pooled.
+# MM-5B's test role is never read in training (the dataset refuses it).
+#
+# The schedule is Step 4.1's in MM-5B's epochs: up to 50 epochs (8,250 steps), warmup one epoch, the last 20 % decaying,
+# an eval and a save every epoch, and the plateau stop (r0_s41) on the selection CE. The kept save (step41_select.py:
+# the lowest selection CE) fixes MM-5B's exposure in H-full.
+#   launch (lts4):  bash eo/scripts/train_eo.sh --gpu a100 --arm mm5bs --config eo_seg/mm5b_s \
+#                       --init-from <N6's map base> seg.root=<the site's directory holding mm5b/> seed=42
+defaults:
+  - s70j3_c12_b4375
+  - _self_
+
+seg:
+  task: mm5b
+  root: /data/enric/data         # holds mm5b/tok (eo/experiments/paper_c/mm5b_root.py)
+  format: mix                    # training: D1-D3 1/6 each, C 1/4, F's 15 orders 1/60 each
+  eval_format: mix               # the selection set, dealt on the eval key
+model_config:
+  vocab_size: 85680              # map_c: N6's map base
+max_length: 792                  # the chain: four blocks of 198
+learning_rate: 3.0e-3            # S's maps (Thread 1's C1.0 passed it on the command line)
+num_train_steps: 8250            # 50 epochs x 165 steps
+stop_steps: 8250
+num_warmup_steps: 165            # one epoch
+lr_scheduler_kwargs:
+  num_decay_steps: 1650          # the last 20 %, linear
+save_steps: 165                  # every epoch
+eval_steps: 165
