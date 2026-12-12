@@ -1,0 +1,17 @@
+# @package _global_
+#
+# Paper C, the consistency test, gate H7 (eo/scripts/verify_hfull.py): H-full's wiring through pretrain.py on a CPU,
+# 2 updates. It is Thread 1's M1 smoke (eo_thread1/m1_cpu_smoke) with MM-5B as a fifth task. The smoke keeps:
+#   * tokens_cap 1,700 and the other exposures cut to about a tenth;
+#   * one location or one scene a replay micro-batch;
+#   * fp32, no evals, a stop after 2 updates.
+# For MM-5B, a micro-batch at that cap holds 2 of its examples. Its exposure is cut to 2,222 examples, 1,111
+# micro-batches over the smoke's 2,222 updates, which puts one in update 1 and none in update 2, so the log must
+# show loss_stream_mm5b at step 1 and not at step 2 (H7, from Thread 1's review, 12 Dec 12:16).
+defaults:
+  - /eo_thread1/m1_cpu_smoke
+  - _self_
+
+thread1:
+  tasks:
+    mm5b: {config: eo_seg/mm5b_s, exposure: 2222, overrides: []}     # update 1 serves one micro-batch, update 2 none

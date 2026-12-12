@@ -20,6 +20,11 @@ every micro-batch holds one stream, at most `thread1.tokens_cap` tokens (16,728 
   * pastis, cloudsen12, kurosiwo: the specialist's own epochs. Epoch e is SegDataset.order(e), keyed on (seed, e)
     and cut to the specialist's batch, each example in its view drawn at e: exactly the examples, in the order, that
     the specialist (S, same seed) trains on (gate T3).
+  * mm5b (Paper C's consistency thread, Step 4's H-full, 2026-12-12; only when thread1.tasks names it): MM-5B's
+    specialist's own epochs, as for the three maps above, from eo/data/mm5b_dataset.py (its five formats, format mix).
+    Its examples have three lengths (396, 594 or 792 tokens), so a micro-batch holds tokens_cap // 792 of them, cut to
+    its longest (gate verify_hfull.py H2). TASKS, SEG_TASKS, TASK_STREAMS and STREAMS keep M1's values, which the gates
+    and scripts read; the mixture's own code reads the ALL_ tuples, which end with mm5b, so every stream keeps its code.
   Each task stream's examples follow one another across its epochs, `per` = tokens_cap // L to a micro-batch (L the
   stream's longest example: every map example of a task has one length; BEN's longest is its date block, its inputs and
   the training role's largest label block), so a stream's last micro-batch may be partial. The exposure (examples over
@@ -48,7 +53,7 @@ The builder refuses num_train_steps > U (HF would start the mixture again).
 EVAL (`build_eval`). N6's five temporal sets (temporal_dataset.build_eval on the run's config) and each task's val set
 as its specialist builds it (fixed views; BEN at epoch 0), in micro-batches of at most tokens_cap tokens:
 eval_<name>_loss for single, temporal, temporal_S2L2A, temporal_S1GRD, temporal_S2L2A_S1GRD, ben, pastis, cloudsen12,
-kurosiwo.
+kurosiwo, and mm5b when the block names it (MM-5B's selection set: the val role, format mix).
 
 THE RECORD. `data_settings` (written by pretrain.py as temporal_data.json beside pretrain_init.json; a resume that
 changes it is refused): the thread1 block, the replay's own settings, each task's composed settings and the
@@ -84,6 +89,11 @@ TASK_STREAMS = BEN_STREAMS + SEG_TASKS
 STREAMS = REPLAY + TASK_STREAMS                    # a stream's code is its index here
 SPARE = "spare"                                    # the leftover task slots of an int task_slots: replay
 BEN_KEY = 31                                       # BEN's epoch permutation: (seed, BEN_KEY, epoch)
+MM5B = "mm5b"                                      # Paper C consistency, H-full: MM-5B (eo/data/mm5b_dataset.py)
+EXTRA_TASKS = (MM5B,)                              # tasks beyond M1's four, reached only through thread1.tasks
+ALL_TASKS = TASKS + EXTRA_TASKS                    # the mixture's own lists (module docstring, mm5b): a stream's
+ALL_TASK_STREAMS = TASK_STREAMS + EXTRA_TASKS      # code is its index in ALL_STREAMS, so M1's are unchanged
+ALL_STREAMS = STREAMS + EXTRA_TASKS
 CONF_DIR = Path(__file__).resolve().parents[2] / "conf" / "pretrain_vision"
 BLOCK_KEYS = ("updates", "tokens_cap", "task_slots", "train_tasks", "as_replay", "replay", "tasks")
 REPLAY_KEYS = ("first_epoch", "record")
@@ -98,7 +108,7 @@ def stream_of_task(task: str) -> Tuple[str, ...]:
 def task_of_stream(stream: str) -> Optional[str]:
     if stream in BEN_STREAMS:
         return "ben"
-    return stream if stream in SEG_TASKS else None
+    return stream if stream in SEG_TASKS or stream in EXTRA_TASKS else None
 
 
 # --------------------------------------------------------------------------- the block
@@ -154,16 +164,16 @@ class Thread1Config:
                   as_replay=tuple(str(x) for x in (raw["as_replay"] or ())),
                   first_epoch=_int(rep["first_epoch"], "replay.first_epoch", lo=0),
                   replay_record=None if rep["record"] is None else str(rep["record"]),
-                  tasks=tuple(sorted(tasks, key=lambda e: TASKS.index(e.name) if e.name in TASKS else 99)),
+                  tasks=tuple(sorted(tasks, key=lambda e: ALL_TASKS.index(e.name) if e.name in ALL_TASKS else 99)),
                   replay_seed=None if rep.get("seed") is None else _int(rep["seed"], "replay.seed", lo=0))
         out.validate()
         return out
 
     def validate(self) -> None:
         names = [t.name for t in self.tasks]
-        bad = [n for n in names if n not in TASKS]
+        bad = [n for n in names if n not in ALL_TASKS]
         if bad:
-            raise ValueError(f"thread1.tasks: unknown tasks {bad} (known: {list(TASKS)})")
+            raise ValueError(f"thread1.tasks: unknown tasks {bad} (known: {list(ALL_TASKS)})")
         if not names:
             raise ValueError("thread1.tasks is empty: every arm evaluates its tasks, and M1's schedule is theirs")
         for t in self.tasks:
@@ -230,7 +240,7 @@ def task_overrides(entry: TaskEntry, seed: int, vocab_size: int) -> List[str]:
     (the size names the map layout, map_vocab.for_total). BEN's ids are ben_vocab_nc's at any size. Then the entry's
     own (site roots, say)."""
     out = [f"seed={int(seed)}"]
-    if entry.name in SEG_TASKS:
+    if entry.name in SEG_TASKS or entry.name == MM5B:
         out.append(f"model_config.vocab_size={int(vocab_size)}")
     return out + list(entry.overrides)
 
@@ -240,7 +250,7 @@ def task_config(entry: TaskEntry, seed: int, vocab_size: int):
     want = "ben_multimodal" if entry.name == "ben" else "geobench_seg"
     if tcfg.get("dataset") != want:
         raise ValueError(f"thread1.tasks.{entry.name}: {entry.config} is dataset {tcfg.get('dataset')!r}, not {want}")
-    if entry.name in SEG_TASKS and str((tcfg.get("seg") or {}).get("task")) != entry.name:
+    if (entry.name in SEG_TASKS or entry.name == MM5B) and str((tcfg.get("seg") or {}).get("task")) != entry.name:
         raise ValueError(f"thread1.tasks.{entry.name}: {entry.config} is task {(tcfg.get('seg') or {}).get('task')!r}")
     return tcfg
 
@@ -406,7 +416,7 @@ class BenStream:
 # --------------------------------------------------------------------------- the schedule
 @dataclass
 class Schedule:
-    codes: np.ndarray          # (U * M,) int8: STREAMS index of each micro-batch, in index order
+    codes: np.ndarray          # (U * M,) int8: ALL_STREAMS index of each micro-batch, in index order
     ordinals: np.ndarray       # (U * M,) int64: its ordinal within its stream
     task_slots: np.ndarray     # (U,) task slots of each update (before as_replay)
     totals: Dict[str, int]     # micro-batches each stream serves
@@ -449,7 +459,7 @@ def build_schedule(task_totals: Mapping[str, int], updates: int, microbatches: i
     """The (update, slot) -> stream table (module docstring, THE SCHEDULE). `task_totals`: micro-batches per task
     stream (TASK_STREAMS names), including the as_replay tasks', whose slots become replay."""
     U, M = int(updates), int(microbatches)
-    names = [s for s in TASK_STREAMS if s in task_totals]
+    names = [s for s in ALL_TASK_STREAMS if s in task_totals]
     weights = [int(task_totals[s]) for s in names]
     T = int(sum(weights)) if train_tasks else 0
     if not train_tasks:
@@ -484,16 +494,16 @@ def build_schedule(task_totals: Mapping[str, int], updates: int, microbatches: i
             if name is None:
                 name = REPLAY[r % 2]
                 r += 1
-            codes[u * M + k] = STREAMS.index(name)
+            codes[u * M + k] = ALL_STREAMS.index(name)
     ordinals = np.empty(U * M, dtype=np.int64)
     totals = {}
-    for c, s in enumerate(STREAMS):
+    for c, s in enumerate(ALL_STREAMS):
         at = np.flatnonzero(codes == c)
         ordinals[at] = np.arange(len(at))
         if len(at):
             totals[s] = int(len(at))
     for s in names:
-        if s in STREAMS and s not in relabel and train_tasks and totals.get(s, 0) != int(task_totals[s]):
+        if s in ALL_STREAMS and s not in relabel and train_tasks and totals.get(s, 0) != int(task_totals[s]):
             raise RuntimeError(f"stream {s}: {totals.get(s, 0)} slots for {task_totals[s]} micro-batches")
     return Schedule(codes=codes, ordinals=ordinals, task_slots=n_u, totals=totals, updates=U, microbatches=M)
 
@@ -530,7 +540,7 @@ class Thread1Mixture(Dataset):
     def stream_at(self, i: int) -> Tuple[str, int]:
         if not 0 <= int(i) < len(self):
             raise IndexError(i)
-        return STREAMS[int(self.schedule.codes[int(i)])], int(self.schedule.ordinals[int(i)])
+        return ALL_STREAMS[int(self.schedule.codes[int(i)])], int(self.schedule.ordinals[int(i)])
 
     def describe(self, i: int) -> Dict:
         """Index i's update, slot, stream, ordinal and members: (N6 epoch, N6 index) for replay, (epoch, sample or
@@ -648,6 +658,18 @@ def build_tasks(cfg, tc: Thread1Config, seed: int, vocab: int) -> Tuple[Dict[str
             for c in (1, 2):
                 streams[f"ben{c}"] = bs.stream(c)
             records["ben"] = {"config": entry.config, "overrides": task_overrides(entry, seed, vocab), **bs.record()}
+        elif entry.name == MM5B:                         # MM-5B's five formats (module docstring, mm5b)
+            from eo.data import mm5b_dataset as M5
+            spec = M5.spec_from_cfg(tcfg, "train")
+            seg = M5.MM5BDataset(spec, max_length=None, seed=int(tcfg.get("seed", 42)),
+                                 batch=int(tcfg.get("total_batch_size") or 1))
+            if int(seg.lay.total) != vocab:
+                raise RuntimeError(f"{entry.name}: the specialist's map layout is {seg.lay.name} ({seg.lay.total}), "
+                                   f"not the run's {vocab}")
+            st = SegStream(seg, entry.exposure, cap)
+            streams[entry.name] = st
+            records[entry.name] = {"config": entry.config, "overrides": task_overrides(entry, seed, vocab),
+                                   **st.record()}
         else:
             spec = SD.spec_from_cfg(tcfg, "train")
             seg = SD.SegDataset(spec, max_length=None, seed=int(tcfg.get("seed", 42)),
@@ -663,7 +685,7 @@ def build_tasks(cfg, tc: Thread1Config, seed: int, vocab: int) -> Tuple[Dict[str
 
 
 def task_totals(streams: Mapping[str, object]) -> Dict[str, int]:
-    return {s: int(streams[s].total) for s in TASK_STREAMS if s in streams}
+    return {s: int(streams[s].total) for s in ALL_TASK_STREAMS if s in streams}
 
 
 def check_replay_record(tc: Thread1Config, settings: Mapping) -> Optional[Dict]:
@@ -774,6 +796,12 @@ def build_eval(cfg) -> Dict[str, Dataset]:
             if role is None:
                 raise ValueError(f"{entry.config} has no ben.eval_role")
             ds = B.from_config(tcfg, role, max_length=int(tcfg.max_length))
+        elif entry.name == MM5B:                         # MM-5B's selection set: the val role, format mix
+            from eo.data import mm5b_dataset as M5
+            spec = M5.spec_from_cfg(tcfg, "eval")
+            if spec is None:
+                raise ValueError(f"{entry.config} has no seg.eval_split")
+            ds = M5.MM5BDataset(spec, max_length=None, seed=int(tcfg.get("seed", 42)), batch=1)
         else:
             spec = SD.spec_from_cfg(tcfg, "eval")
             if spec is None:

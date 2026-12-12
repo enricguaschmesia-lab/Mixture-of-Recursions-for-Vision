@@ -161,6 +161,11 @@ def untrained_map_rows(data: Dict, lay) -> set:
     if (data or {}).get("dataset") != "thread1_mix" or not isinstance(t1.get("train_tasks"), bool):
         raise RuntimeError(f"a map row reset needs a thread1_mix run's data record, got dataset "
                            f"{(data or {}).get('dataset')!r}")
+    other = sorted(t for t in (t1.get("tasks") or {}) if t1["train_tasks"] and t != "ben" and t not in MAP_TASKS
+                   and t not in (t1.get("as_replay") or []))
+    if other:   # Paper C consistency, H-full (2026-12-12): a task whose rows this function does not know (mm5b's tag)
+        raise RuntimeError(f"the run trained {other}, whose map rows untrained_map_rows does not know (MAP_TASKS "
+                           f"{MAP_TASKS}): refused rather than read as untrained")
     trained = [t for t in MAP_TASKS if t1["train_tasks"] and t in (t1.get("tasks") or {})
                and t not in (t1.get("as_replay") or [])]
     if not trained:

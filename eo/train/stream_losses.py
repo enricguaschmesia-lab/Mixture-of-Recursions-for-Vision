@@ -5,6 +5,8 @@ Every micro-batch of the mixture holds one stream, and the stream is read from i
 keys (a sixth would reach model.forward):
   * ben         BEN's ids (ben_vocab_nc: 81,188-81,208, its classes, BO_BEN and EO_BEN);
   * pastis, cloudsen12, kurosiwo   the task's BO_MAP token (eo/data/map_vocab.py);
+  * mm5b        any of the map_vocab tag mm5b's three rows (MM-5B's L1, L2 and L3 tokens; Paper C's consistency
+                thread, H-full), which no M arm writes;
   * temporal    no task id, and some sequence holds one image modality's BO twice (a location's dates);
   * single      no task id, every image modality at most once a sequence (a Major TOM scene).
 Anything else would be "mixed", which the mixture never serves (gate T12).
@@ -20,9 +22,10 @@ from typing import Dict, Optional
 
 import torch
 
-STREAM_NAMES = ("single", "temporal", "ben", "pastis", "cloudsen12", "kurosiwo", "mixed")
+STREAM_NAMES = ("single", "temporal", "ben", "pastis", "cloudsen12", "kurosiwo", "mm5b", "mixed")
 IMAGE_MODALITIES = ("S2L2A", "S1GRD", "S1RTC", "DEM", "NDVI", "LULC")
 TASK_TOKENS = {"pastis": "PASTIS", "cloudsen12": "CLOUDSEN12", "kurosiwo": "KUROSIWO"}
+TASK_TAGS = {"mm5b": "mm5b"}        # a stream written behind a map_vocab tag: any of the tag's rows names it
 
 
 def enabled(cfg) -> bool:
@@ -39,6 +42,8 @@ class StreamClassifier:
         lay = MV.for_total(int(vocab_size))
         self.ben = (int(B.BASE), int(B.EO_BEN))
         self.tasks = {name: int(lay.bo(tok)) for name, tok in TASK_TOKENS.items()}
+        self.tagged = {name: torch.tensor([int(lay.bo(n)) for n in MV.TASK_TAGS[tag]], dtype=torch.long)
+                       for name, tag in TASK_TAGS.items()}
         self.bos = [int(TV.get_modality(m).bo_id) for m in IMAGE_MODALITIES]
 
     @torch.no_grad()
@@ -47,14 +52,15 @@ class StreamClassifier:
         lo, hi = self.ben
         rows = [((ids >= lo) & (ids <= hi)).any()]
         rows += [(ids == t).any() for t in self.tasks.values()]
+        rows += [torch.isin(ids, t.to(ids.device)).any() for t in self.tagged.values()]
         counts = torch.stack([(ids == b).sum(dim=1) for b in self.bos], dim=1)
         rows.append((counts > 1).any())
         vals = torch.stack(rows).tolist()
-        return dict(zip(("ben",) + tuple(self.tasks) + ("repeated",), (bool(v) for v in vals)))
+        return dict(zip(("ben",) + tuple(self.tasks) + tuple(self.tagged) + ("repeated",), (bool(v) for v in vals)))
 
     def classify(self, input_ids: torch.Tensor) -> str:
         f = self.flags(input_ids)
-        hits = [k for k in ("ben",) + tuple(self.tasks) if f[k]]
+        hits = [k for k in ("ben",) + tuple(self.tasks) + tuple(self.tagged) if f[k]]
         if len(hits) > 1:
             return "mixed"
         if hits:

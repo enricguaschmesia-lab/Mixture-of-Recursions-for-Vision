@@ -1,0 +1,32 @@
+# @package _global_
+#
+# Paper C, the consistency test, H-full (docs plan paper_c_consistency.md, 4.9 item 12 and 4.16). It is M1''s recipe as
+# Thread 1's C1.5 ran it, with MM-5B (eo/data/mm5b_dataset.py, its five formats) as a fifth task:
+#   * the recipe: eo_thread1/m1 from N6's stable save, six task slots an update, R's fractions of the run, LR 3e-4;
+#   * MM-5B: its specialist eo_seg/mm5b_s's examples, in its order, for as many epochs as the later of the specialist's
+#     two seeds' kept saves.
+# Seeds 42 and 43. At seed 43, pass +thread1.replay.seed=42, so the replay stays N6's own stream (C1.5).
+#
+# The numbers, by 4.16's rule (as amended 12 Dec, 11:53), from the specialist's kept saves:
+#   kept saves: seed 42 checkpoint-5280 (epoch 32), seed 43 checkpoint-6435 (epoch 39);
+#   exposure X = 39 x 5,280 = 205,920 examples, so ceil(X / 21) = 9,806 micro-batches of at most 21;
+#   updates U = the larger over the seeds of ceil((M1''s task micro-batches + 9,806) / 6) = ceil(28,214 / 6) = 4,703,
+#     at seed 43;
+#   warm-up 235; the stable end 3,804 (12 x 317), which is a save; decay 899; saves and evals every 317, and at U.
+# Gate: eo/scripts/verify_hfull.py (H1-H7).
+defaults:
+  - /eo_thread1/m1
+  - _self_
+
+thread1:
+  updates: 4703
+  task_slots: 6
+  tasks:
+    mm5b: {config: eo_seg/mm5b_s, exposure: 205920, overrides: []}     # 39 epochs of 5,280
+num_train_steps: 4703
+stop_steps: 4703
+num_warmup_steps: 235
+lr_scheduler_kwargs:
+  num_decay_steps: 899
+save_steps: 317
+eval_steps: 317
