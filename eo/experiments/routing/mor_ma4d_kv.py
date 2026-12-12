@@ -81,7 +81,8 @@ def cmd_run(a):
     assert layer.eo_table is None
     sharing = bool(cfg.get("kv_sharing") and cfg.kv_sharing.get("enable"))
     assert sharing == a.model.startswith("K"), (a.model, sharing)
-    assert (model.model.config.kv_sharing is not None and model.model.config.kv_sharing.get("enable")) == sharing
+    kv = getattr(model.model.config, "kv_sharing", None)       # set only by set_kv_sharing_config
+    assert bool(kv is not None and kv.get("enable")) == sharing, (a.model, kv)
     # learned routers through DepthOverride's assign mode with an all-zero assignment (the router's own choice), as
     # M-A4c's routed arm ran them, so the statistic is that arm's bit for bit (K8)
     ov = TF.install_override(model, "assign") if hasattr(layer, "mor_router") else None

@@ -41,6 +41,13 @@ RecursiveDynamicCache, which hands the block's layers at passes 2-3 the keys and
      weights, to 1e-5
                                    | build_temporal's model without the sharing config (the path before the fix in
                                      eo/generate/conditional.build_model)
+  K9 The data are the references' (added 12 Dec, 15:34, before any K run): the arms train and are scored on this
+     tree, the references on code_mx (/data/enric/rcp_mormx/p2/tree_mx, cc0936e plus P0's files), and the data path
+     has changed since (MM-5B, the replay's seed, C1.4). Each tree in its own process: the training micro-batches
+     0-47 and 52 spread over the run (every 1,013th), and the first two micro-batches of each eval set, hashed over
+     input ids, labels, attention mask, position ids and modality ids: K-mx on this tree equals A-mx on code_mx,
+     K-mx s43 A-mx s43's and KR-mx R-mx's
+                                   | K-mx's micro-batch i against A-mx's i + 1
 """
 from __future__ import annotations
 
@@ -360,7 +367,68 @@ def k7() -> None:
            f"max |no config - config| {ctl}")
 
 
-CHECKS = {"K1": k1, "K2": k2, "K3": k3, "K4": k4, "K5": k5, "K6c": k6c, "K7": k7}
+TREE_MX = "/data/enric/rcp_mormx/p2/tree_mx"
+_DUMP = r"""
+import hashlib, json, os, sys
+tree, conf, out = sys.argv[1:4]
+sys.path[:0] = [tree, tree + "/eo/scripts"]
+os.chdir(tree)
+from util.env import load_dotenv
+load_dotenv()
+os.environ.setdefault("TERRAMESH_TRAIN_TOK_ROOT", "/data/enric/data/TerraMesh/train_root")
+import numpy as np, torch
+from eo.data import thread1_mix as TM
+from verify_mor_mx_eval import compose_cfg
+KEYS = ("input_ids", "labels", "attention_mask", "position_ids", "modality_ids")
+def h(b):
+    m = hashlib.sha256()
+    for k in KEYS:
+        t = torch.as_tensor(b[k]).long().contiguous()
+        m.update(k.encode()); m.update(str(tuple(t.shape)).encode()); m.update(t.numpy().tobytes())
+    return m.hexdigest()
+ds = TM.build_train(TM.compose(conf, []))
+n = len(ds)
+idx = list(range(48)) + list(range(1013, n, 1013))[:52]
+train = {int(i): h(ds[int(i)]) for i in idx}
+ev = TM.build_eval(compose_cfg(conf, ["thread1.replay.record=null"]))
+evh = {k: [h(v[0]), h(v[1])] for k, v in ev.items()}
+json.dump({"tree": tree, "conf": conf, "n": n, "train": train, "eval": evh}, open(out, "w"))
+print("dumped", conf, "from", tree, n, "micro-batches", flush=True)
+"""
+
+
+def _dump(tree: str, conf: str, tag: str) -> dict:
+    import subprocess
+    out = V.TMP / f"k9_{tag}.json"
+    f = V.TMP / "k9_dump.py"
+    f.write_text(_DUMP)
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", PYTHONPATH="")
+    r = subprocess.run([sys.executable, str(f), tree, conf, str(out)], env=env, capture_output=True, text=True,
+                       timeout=7200)
+    if r.returncode != 0:
+        raise SystemExit(f"K9 dump {tag} failed: {(r.stdout + r.stderr)[-2000:]}")
+    return json.loads(out.read_text())
+
+
+def k9() -> None:
+    t0 = time.time()
+    pairs = {"k_mx": "a_mx", "k_mx_s43": "a_mx_s43", "kr_mx": "r_mx"}
+    res, ctl = {}, None
+    for k, ref in pairs.items():
+        new = _dump(str(REPO), V.ARMS[k], f"new_{k}")
+        old = _dump(TREE_MX, V.ARMS[ref], f"old_{ref}")
+        res[k] = {"n": (new["n"], old["n"]), "train_equal": new["train"] == old["train"],
+                  "train_compared": len(new["train"]), "eval_equal": new["eval"] == old["eval"],
+                  "eval_sets": sorted(new["eval"])}
+        if k == "k_mx":
+            ctl = sum(new["train"][str(i)] == old["train"].get(str(i + 1)) for i in range(47))
+    ok = all(v["train_equal"] and v["eval_equal"] and v["n"][0] == v["n"][1] for v in res.values())
+    record("K9 the sharing arms' micro-batches on this tree equal their references' on code_mx", ok,
+           f"{res}; {time.time() - t0:.0f} s")
+    record("K9 control: K-mx's micro-batch i against A-mx's i + 1", ctl == 0, f"{ctl} of 47 equal")
+
+
+CHECKS = {"K1": k1, "K2": k2, "K3": k3, "K4": k4, "K5": k5, "K6c": k6c, "K7": k7, "K9": k9}
 
 
 def main() -> int:
