@@ -110,7 +110,9 @@ def views_of(task: str, split: str, rec: dict):
 
 
 SAVE_EVERY = int(os.environ.get("C15V_SAVE_EVERY", 5))       # partial counts saved every SAVE_EVERY samples
-VCHUNK = {"cloudsen12": 64, "kurosiwo": 250}                  # samples a validity chunk (whole tiles for CloudSen12)
+# Samples a validity chunk: a multiple of eo.eval.seg.score's own chunk (CloudSen12 4 tiles, KuroSiwo 64 samples), so
+# every decoder batch holds the same maps in the same places as in the counting pass (as in T1's one-call validity).
+VCHUNK = {"cloudsen12": 64, "kurosiwo": 256}
 
 
 def save_npy(p: Path, arr) -> None:
@@ -224,6 +226,8 @@ def cmd_counts(a) -> int:
             samples = list(dict.fromkeys(views.sample_id.tolist()))
             pos = views.sample_id.map({s_: n for n, s_ in enumerate(samples)}).to_numpy()
             vch = int(os.environ.get("C15V_VCHUNK", VCHUNK[task]))
+            if "C15V_VCHUNK" not in os.environ and vch % {"cloudsen12": 4, "kurosiwo": 64}[task]:
+                raise RuntimeError(f"validity chunk {vch} is not a multiple of the scorer's chunk")
             starts = list(range(0, len(samples), vch))
             chk = {}
             for nm, kk, arr in (("k8", 8, cE), (f"k{K}", K, cK)):
