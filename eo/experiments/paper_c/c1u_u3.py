@@ -357,6 +357,9 @@ def cmd_score(a) -> int:
     if a.maps_root:
         from eo.maps import sets
         sets.ROOT = a.maps_root
+        sets.MANIFEST = a.maps_root / "manifest.json"    # derived from ROOT at import (the scoring gate's first run, 13 Dec)
+        if not sets.MANIFEST.is_file():
+            raise SystemExit(f"no manifest under {a.maps_root}")
         for ent in sets.HELD_OUT.values():
             for k in ("labels", "ids"):
                 ent[k] = str(a.maps_root / Path(ent[k]).name)
