@@ -33,6 +33,7 @@ import argparse
 import copy
 import hashlib
 import json
+import os
 import re
 import sys
 import time
@@ -108,6 +109,49 @@ def views_of(task: str, split: str, rec: dict):
     return views
 
 
+SAVE_EVERY = int(os.environ.get("C15V_SAVE_EVERY", 5))       # partial counts saved every SAVE_EVERY samples
+VCHUNK = {"cloudsen12": 64, "kurosiwo": 250}                  # samples a validity chunk (whole tiles for CloudSen12)
+
+
+def save_npy(p: Path, arr) -> None:
+    tmp = p.with_name(p.name + ".tmp")
+    with open(tmp, "wb") as f:
+        np.save(f, arr)
+    os.replace(tmp, p)
+
+
+def save_state(part: Path, st: dict) -> None:
+    tmp = part / "progress.json.tmp"
+    tmp.write_text(json.dumps(st, indent=1) + "\n")
+    os.replace(tmp, part / "progress.json")
+
+
+def resume_state(part: Path, dec: Path, gpu: str) -> dict:
+    """A unit's partial progress (CloudSen12, KuroSiwo), if it is this decode's on this kind of card; else a fresh one.
+    A TITAN V hang (the queue's watchdog aborts it) then costs at most SAVE_EVERY samples or one validity chunk."""
+    part.mkdir(parents=True, exist_ok=True)
+    want = {"codes_sha256": sha_file(dec / "codes.npy"), "record_sha256": sha_file(dec / "record.json"), "gpu": gpu}
+    p = part / "progress.json"
+    if p.exists():
+        st = json.loads(p.read_text())
+        if all(st.get(k) == v for k, v in want.items()):
+            st.setdefault("resumed", []).append({"at": time.strftime("%Y-%m-%d %H:%M:%S"), "j_done": st["j_done"],
+                                                 "validity": json.loads(json.dumps(st["validity"]))})
+            return st
+        print(f"  {part}: a partial of another decode or card ({ {k: st.get(k) for k in want} }): starting afresh",
+              flush=True)
+    st = {**want, "j_done": 0, "validity": {}}
+    save_state(part, st)
+    return st
+
+
+def die_hook(var: str, n: int) -> None:
+    """The kit's resumption tests only: exit as a killed unit would, after the n-th sample or validity chunk."""
+    if os.environ.get(var) and int(os.environ[var]) == n:
+        print(f"  {var}={n}: exiting here (a test of the resumption)", flush=True)
+        os._exit(3)
+
+
 def cmd_counts(a) -> int:
     from eo.eval import seg as SEG
     from eo.maps import frozen
@@ -149,10 +193,16 @@ def cmd_counts(a) -> int:
                            return_pred=True)
             chk = {"k8": bool(np.array_equal(sc["pred"], np.stack([T1.pred_of(c, np.ones(nc)) for c in k8])))}
             sids = v0.sample_id.tolist()
+            resumed = []
         else:
             K = codes.shape[1]
-            cK = cE = None
-            for j in range(K):
+            part = out / "partial"
+            st = resume_state(part, dec, gpu)
+            cK = np.load(part / f"cK_{st['j_done']:02d}.npy") if st["j_done"] > 0 else None
+            cE = np.load(part / "cE.npy") if st["j_done"] >= 8 else None
+            if st["j_done"]:
+                print(f"  {dec}: resumed after sample {st['j_done']}/{K}, validity {st['validity']}", flush=True)
+            for j in range(st["j_done"], K):
                 pr = SEG.score(task, T1.ARM, np.ascontiguousarray(codes[:, j:j + 1]), views, device="cuda", tok=tok,
                                return_pred=True)["pred"]
                 if cK is None:
@@ -161,15 +211,42 @@ def cmd_counts(a) -> int:
                     cK[:, c] += (pr == c)
                 if j == 7:
                     cE = cK.copy()
+                    save_npy(part / "cE.npy", cE)
+                if (j + 1) % SAVE_EVERY == 0 or j + 1 == K:
+                    save_npy(part / f"cK_{j + 1:02d}.npy", cK)       # named by its count: the state names the file
+                    st["j_done"] = j + 1
+                    save_state(part, st)
+                    for f in part.glob("cK_*.npy"):
+                        if f.name != f"cK_{j + 1:02d}.npy":
+                            f.unlink()
                 print(f"  {dec}: sample {j + 1}/{K}, {time.time() - t0:.0f} s", flush=True)
-            np.save(out / f"counts_k{K}.npy", cK)
-            np.save(out / "counts_k8.npy", cE)
+                die_hook("C15V_DIE_AFTER_SAMPLE", j + 1)
+            samples = list(dict.fromkeys(views.sample_id.tolist()))
+            pos = views.sample_id.map({s_: n for n, s_ in enumerate(samples)}).to_numpy()
+            vch = int(os.environ.get("C15V_VCHUNK", VCHUNK[task]))
+            starts = list(range(0, len(samples), vch))
             chk = {}
             for nm, kk, arr in (("k8", 8, cE), (f"k{K}", K, cK)):
-                sc = SEG.score(task, T1.ARM, np.ascontiguousarray(codes[:, :kk]), views, device="cuda", tok=tok,
-                               return_pred=True)
-                chk[nm] = bool(np.array_equal(sc["pred"], np.stack([T1.pred_of(c, np.ones(nc)) for c in arr])))
-            sids = list(dict.fromkeys(views.sample_id.tolist()))
+                v = st["validity"].setdefault(nm, {"chunks_done": 0, "equal": True})
+                for ci in range(v["chunks_done"], len(starts)):
+                    s0, s1 = starts[ci], min(starts[ci] + vch, len(samples))
+                    rows = np.flatnonzero((pos >= s0) & (pos < s1))
+                    if rows[-1] - rows[0] + 1 != len(rows):
+                        raise RuntimeError(f"the views of samples {s0}-{s1} are not one block of rows")
+                    sc = SEG.score(task, T1.ARM, np.ascontiguousarray(codes[rows, :kk]), views.iloc[rows], device="cuda",
+                                   tok=tok, return_pred=True)
+                    eq = bool(np.array_equal(sc["pred"], np.stack([T1.pred_of(arr[i], np.ones(nc)) for i in range(s0, s1)])))
+                    v["equal"] = bool(v["equal"] and eq)
+                    v["chunks_done"] = ci + 1
+                    save_state(part, st)
+                    print(f"  {dec}: validity {nm} chunk {ci + 1}/{len(starts)} equal {eq}, {time.time() - t0:.0f} s",
+                          flush=True)
+                    die_hook("C15V_DIE_AFTER_CHUNK", sum(x["chunks_done"] for x in st["validity"].values()))
+                chk[nm] = v["equal"]
+            np.save(out / f"counts_k{K}.npy", cK)
+            np.save(out / "counts_k8.npy", cE)
+            sids = samples
+            resumed = st.get("resumed", [])
     finally:
         SEG.gt_for_views = orig
     meta = {"dec": str(dec), "task": task, "split": split,
@@ -177,10 +254,12 @@ def cmd_counts(a) -> int:
                                            "variant", "root", "gpu", "seconds", "fork_commit") if k in rec},
             "record_sha256": sha_file(dec / "record.json"), "codes_sha256": sha_file(dec / "codes.npy"),
             "local_root": str(ROOT[(split, task)]), "samples": [str(s) for s in sids],
-            "validity4_plain_equals_scorer": chk, "pass": bool(all(chk.values())), "gpu": gpu,
+            "validity4_plain_equals_scorer": chk, "pass": bool(all(chk.values())), "gpu": gpu, "resumed": resumed,
             "seconds": time.time() - t0, "written": time.strftime("%Y-%m-%d %H:%M:%S"),
             "script_sha256": sha_file(Path(__file__)), "t1_test_read_sha256": sha_file(Path(T1.__file__))}
     (out / "counts.json").write_text(json.dumps(meta, indent=1) + "\n")
+    for f in (out / "partial").glob("c[KE]*.npy"):              # the counts are written: the partial arrays go
+        f.unlink()
     print(json.dumps({k: v for k, v in meta.items() if k != "samples"}), flush=True)
     return 0 if meta["pass"] else 1
 
