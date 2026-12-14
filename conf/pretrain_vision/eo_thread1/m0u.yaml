@@ -1,0 +1,10 @@
+# @package _global_
+#
+# Paper C Thread 1, C1.U's U4: arm M0 on the U chain. m1u with replay only, as m0 is m1 with replay only: differs from
+# m1u in exactly thread1.train_tasks (gate eo/experiments/paper_c/c1u_u4.py).
+defaults:
+  - m1u
+  - _self_
+
+thread1:
+  train_tasks: false

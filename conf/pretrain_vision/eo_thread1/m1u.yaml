@@ -1,0 +1,26 @@
+# @package _global_
+#
+# Paper C Thread 1, C1.U's U4 (docs/plans/paper_c_thread1.md, C1.U): arm M1 on the U chain, LULC in the universal map
+# tokenizer. Differs from m1 in exactly the four keys below (gate eo/experiments/paper_c/c1u_u4.py):
+#   multimodal.token_set           clean -> clean_lulcmap (U2's replay data: LULC_tok224 holds b4375_224's codes)
+#   thread1.replay.record          N6's temporal_data.json -> U2's (c1u_u2_20261212_1628)
+#   thread1.replay.lulc_rows       (unset) -> map: the replay's LULC ids move by +4,496 into map_c's b4375_224 slot
+#   pretrain_init.conversion       N6's map_c start -> U's: U2's checkpoint-20720 extended to map_c exactly as N6's 20720
+#                                  was, then LULC's slot [76,800, 81,175) and the map slot [81,296, 85,671) exchanged in
+#                                  the tied table (c1u_u3.py swap)
+# So the task maps and LULC share LULC's trained rows, the design's `map_cu`, up to a permutation of the table's rows;
+# every map, BEN and decode tool reads map_c unchanged. C1.3's R overrides come on the command line, as for M1'.
+defaults:
+  - m1
+  - _self_
+
+multimodal:
+  token_set: clean_lulcmap
+
+thread1:
+  replay:
+    record: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/paper_c_u/c1u_u2_20261212_1628/temporal_data.json
+    lulc_rows: map
+
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/paper_c_u/base/c1u_n6u_ext_map_cu_ckpt20720

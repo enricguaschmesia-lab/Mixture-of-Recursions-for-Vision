@@ -1,0 +1,10 @@
+# @package _global_
+#
+# Paper C Thread 1, C1.U's U4: arm M1-K on the U chain. m1u with KuroSiwo's slots served as replay, as m1k is m1 with
+# them: differs from m1u in exactly thread1.as_replay (gate eo/experiments/paper_c/c1u_u4.py).
+defaults:
+  - m1u
+  - _self_
+
+thread1:
+  as_replay: [kurosiwo]

@@ -61,6 +61,10 @@ schedule's hash. Site paths (BEN's and GEO-Bench-2's roots) are left out, so a r
 
 Ids: the model is the compact map layout's (85,680, eo/data/map_vocab_c.py). The replay's ids are temporal_vocab_nc's
 and BEN's ben_vocab_nc's, both inside the 81,296-row base that map_c keeps unchanged; the maps' are map_c's.
+`thread1.replay.lulc_rows: map` (optional; Paper C, C1.U's U4, 2026-12-14) moves the replay's LULC ids, in training and
+in the five temporal eval sets, by a fixed shift onto map_c's b4375_224 slot (LULC's 4,375 codes there are the universal
+map tokenizer's on the U chain), so that LULC and the task maps share rows; input_ids and labels only, the other keys as
+served (`LulcRowsToMap`). Unset, every record and draw is as before.
 
 Runs in `.venv`, and in `mor-eo` on RCP: numpy, torch, hydra; never terratorch.
 """
@@ -97,7 +101,8 @@ ALL_STREAMS = STREAMS + EXTRA_TASKS
 CONF_DIR = Path(__file__).resolve().parents[2] / "conf" / "pretrain_vision"
 BLOCK_KEYS = ("updates", "tokens_cap", "task_slots", "train_tasks", "as_replay", "replay", "tasks")
 REPLAY_KEYS = ("first_epoch", "record")
-REPLAY_OPTIONAL = ("seed",)                         # C1.5: the replay's own seed; unset, the run's
+REPLAY_OPTIONAL = ("seed", "lulc_rows")            # C1.5: the replay's own seed; unset, the run's. C1.U: lulc_rows
+LULC_ROWS = ("map",)                                # thread1.replay.lulc_rows: LULC's ids on map_c's map slot
 TASK_KEYS = ("config", "exposure", "overrides")
 
 
@@ -132,6 +137,7 @@ class Thread1Config:
     replay_record: Optional[str]
     tasks: Tuple[TaskEntry, ...]
     replay_seed: Optional[int] = None                # thread1.replay.seed; None: the run's seed
+    replay_lulc_rows: Optional[str] = None           # thread1.replay.lulc_rows; None: LULC's own rows
 
     @classmethod
     def from_cfg(cls, cfg) -> "Thread1Config":
@@ -165,7 +171,8 @@ class Thread1Config:
                   first_epoch=_int(rep["first_epoch"], "replay.first_epoch", lo=0),
                   replay_record=None if rep["record"] is None else str(rep["record"]),
                   tasks=tuple(sorted(tasks, key=lambda e: ALL_TASKS.index(e.name) if e.name in ALL_TASKS else 99)),
-                  replay_seed=None if rep.get("seed") is None else _int(rep["seed"], "replay.seed", lo=0))
+                  replay_seed=None if rep.get("seed") is None else _int(rep["seed"], "replay.seed", lo=0),
+                  replay_lulc_rows=None if rep.get("lulc_rows") is None else str(rep["lulc_rows"]))
         out.validate()
         return out
 
@@ -187,6 +194,8 @@ class Thread1Config:
             raise ValueError("thread1.train_tasks false (replay only) takes no as_replay and task_slots null")
         if self.task_slots is not None and self.task_slots < 1:
             raise ValueError("thread1.task_slots must be null or >= 1")
+        if self.replay_lulc_rows is not None and self.replay_lulc_rows not in LULC_ROWS:
+            raise ValueError(f"thread1.replay.lulc_rows must be unset or one of {list(LULC_ROWS)}, not {self.replay_lulc_rows!r}")
 
     def task(self, name: str) -> TaskEntry:
         for t in self.tasks:
@@ -204,6 +213,8 @@ class Thread1Config:
         replay = {"first_epoch": self.first_epoch, "record": self.replay_record}
         if self.replay_seed is not None:                 # unset, the record is the one runs before C1.5 wrote
             replay["seed"] = self.replay_seed
+        if self.replay_lulc_rows is not None:            # unset, the record is the one runs before C1.U's U4 wrote
+            replay["lulc_rows"] = self.replay_lulc_rows
         return {"updates": self.updates, "tokens_cap": self.tokens_cap, "task_slots": self.task_slots,
                 "train_tasks": self.train_tasks, "as_replay": list(self.as_replay),
                 "replay": replay,
@@ -269,13 +280,50 @@ def replay_config(cfg):
 
 
 # --------------------------------------------------------------------------- streams
+class LulcRowsToMap:
+    """thread1.replay.lulc_rows: map (module docstring, Ids): a replay micro-batch with LULC's ids moved onto map_c's
+    b4375_224 slot, in input_ids and labels; the other keys as served."""
+
+    def __init__(self):
+        from eo.data import map_vocab as MV
+        from eo.data import temporal_vocab_nc as TV
+        m = TV.get_modality("LULC")
+        off, n = MV.LAYOUT_C.slot(MV.COMPACT_ARM)
+        if int(m.codebook_size) != int(n):
+            raise RuntimeError(f"LULC holds {m.codebook_size} codes, map_c's {MV.COMPACT_ARM} slot {n}: no shared rows")
+        self.lo, self.n, self.shift = int(m.codebook_offset), int(n), int(off) - int(m.codebook_offset)
+
+    def __call__(self, mb: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        out = dict(mb)
+        for k in ("input_ids", "labels"):
+            t = mb[k]
+            out[k] = torch.where((t >= self.lo) & (t < self.lo + self.n), t + self.shift, t)
+        return out
+
+
+class LulcRowsEval(Dataset):
+    """A temporal eval set served through LulcRowsToMap."""
+
+    def __init__(self, ds, remap: LulcRowsToMap):
+        super().__init__()
+        self.ds, self.remap = ds, remap
+        if hasattr(ds, "collate_fn"):
+            self.collate_fn = ds.collate_fn
+
+    def __len__(self) -> int:
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        return self.remap(self.ds[i])
+
+
 class ReplayQueue:
     """N6's micro-batches of one kind from draw epoch `first` on, in N6's index order (module docstring)."""
 
-    def __init__(self, mm, kind: str, first_epoch: int):
+    def __init__(self, mm, kind: str, first_epoch: int, remap: Optional[LulcRowsToMap] = None):
         if kind not in REPLAY:
             raise ValueError(kind)
-        self.mm, self.kind, self.first = mm, kind, int(first_epoch)
+        self.mm, self.kind, self.first, self.remap = mm, kind, int(first_epoch), remap
         self.per_epoch = int(mm.n_single if kind == "single" else mm.n_temporal)
         if self.per_epoch < 1:
             raise ValueError(f"N6's epoch holds no {kind} micro-batch")
@@ -299,7 +347,8 @@ class ReplayQueue:
     def microbatch(self, q: int) -> Dict[str, torch.Tensor]:
         e, i = self.locate(q)
         self.mm.set_draw_epoch(e)
-        return self.mm[i]
+        out = self.mm[i]
+        return out if self.remap is None else self.remap(out)
 
 
 class SegStream:
@@ -760,7 +809,8 @@ def build_train(cfg) -> Thread1Mixture:
     mm = T.build_train(p.replay_cfg, MULTIMODAL_DATASETS["terramesh_temporal"]["root_dir"])
     if int(mm.microbatches_per_step) != M:
         raise RuntimeError(f"the replay's epoch is built for {mm.microbatches_per_step} micro-batches a step, not {M}")
-    streams: Dict[str, object] = {k: ReplayQueue(mm, k, tc.first_epoch) for k in REPLAY}
+    remap = LulcRowsToMap() if tc.replay_lulc_rows == "map" else None
+    streams: Dict[str, object] = {k: ReplayQueue(mm, k, tc.first_epoch, remap) for k in REPLAY}
     streams.update(p.task_streams)
     records = p.task_records
     ds = Thread1Mixture(tc, sched, streams)
@@ -787,6 +837,10 @@ def build_eval(cfg) -> Dict[str, Dataset]:
     _, _, vocab = _check_run(cfg, tc)
     seed = int(cfg.get("seed", 42))
     out = dict(_build_temporal(replay_config(cfg), want="eval"))
+    if tc.replay_lulc_rows == "map":
+        rm = LulcRowsToMap()
+        out = {k: LulcRowsEval(v, rm) for k, v in out.items()}
+        print(f"Thread 1 eval: the temporal sets' LULC ids moved by +{rm.shift} onto map_c's map slot (thread1.replay.lulc_rows)")
     for entry in tc.tasks:
         if entry.name in out:
             raise RuntimeError(f"eval set {entry.name} named twice")
