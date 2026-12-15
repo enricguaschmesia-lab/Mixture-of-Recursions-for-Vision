@@ -497,8 +497,10 @@ def rd6():
         RA.build = keep
     if len(RA.RESULTS) == n0:
         record("RD6_ra4", False, {"error": "RA4 recorded nothing"})
-    for r in RA.RESULTS[n0:]:
-        record(f"RD6_{r['check']}", r["ok"], dict(r["detail"], arm=ARM), control=r["control"])
+    for r in RA.RESULTS[n0:]:             # router-attn records a control as ok when it detects what it must; here a
+        ok = (not r["ok"]) if r["control"] else r["ok"]   # control records the check's criterion, which must fail
+        record(f"RD6_{r['check']}", ok, dict(r["detail"], arm=ARM, ra_control_detected=r["ok"] if r["control"] else None),
+               control=r["control"])
 
 
 CHECKS = {"RD1": rd1, "RD2": rd2, "RD3": rd3, "RD4": rd4, "RD5": rd5, "RD6": rd6}
