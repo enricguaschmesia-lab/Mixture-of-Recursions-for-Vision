@@ -50,8 +50,25 @@ class MoRLlamaDecoderLayer(nn.Module):
         torch_dtype = get_param_dtype(cfg)
         
         if not cfg.mor.rand_router:
-            self.mor_router = ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion).to(torch_dtype)
-        
+            # EO (router-attn, 2026-12-15): mor.router_type attn_mlp is eo/routing/attn_router.py's router (its own causal
+            # attention before arm A's MLP); build_router returns None, allocating nothing, for every other type.
+            from eo.routing.attn_router import build_router
+            _router = build_router(config, cfg, self.num_recursion)
+            self.mor_router = (_router if _router is not None else
+                               ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion)).to(torch_dtype)
+        # EO (router-attn): a router that reads the layer's mask and rotary rows exposes `eo_ctx`; the layer fills it
+        # before each call. A plain attribute: nothing in the state dict. None for arm A's routers.
+        self.eo_router_ctx = getattr(getattr(self, "mor_router", None), "eo_ctx", None)
+        # EO (router-attn): mor.token.route_after 1 routes on the state AFTER pass 1 instead of the state entering it.
+        # Pass 1 runs over every position whatever the router says (index 0 keeps top >= 0), so it is computed once
+        # before the router and replayed by the loop: the same packing, the same compute. 0/absent: upstream's order.
+        self.eo_route_after = int(self.cfg.mor.token.get("route_after", 0) or 0)
+        if self.eo_route_after not in (0, 1):
+            raise ValueError(f"mor.token.route_after {self.eo_route_after}: 0 or 1")
+        if self.eo_route_after and (cfg.mor.rand_router or ('kv_sharing' in cfg and cfg.kv_sharing.enable)
+                                    or str(cfg.mor.token.get("balancing_scope", "micro_batch")) != "micro_batch"):
+            raise ValueError("mor.token.route_after 1 needs a learned router, no kv_sharing, balancing_scope micro_batch")
+
         if self.cfg.mor.token.balancing == "loss_free":
             self.register_parameter("router_bias", torch.nn.Parameter(torch.zeros(self.num_recursion), requires_grad=False))
                 
@@ -306,10 +323,21 @@ class MoRLlamaDecoderLayer(nn.Module):
             self.training_step += 1
                     
         final_x, updates = x.clone(), x.clone()
-        
+
+        # EO (router-attn): late routing runs pass 1 first (eo/routing/late_route.pass_one); blocks is what the loop runs
+        r_in, blocks = x, self.block_list
+        if self.eo_route_after:
+            from eo.routing.late_route import pass_one
+            r_in, blocks = pass_one(self, x, attention_mask, position_ids, past_key_value, output_attentions, use_cache,
+                                    cache_position, position_embeddings, **kwargs)
+        if self.eo_router_ctx is not None:
+            self.eo_router_ctx.set(attention_mask, position_embeddings, cache_position)
+
         if not self.cfg.mor.rand_router:
             # Top-1 token-choice routing
-            router_weights = self.mor_router(x / self.cfg.mor.temp) 
+            router_weights = self.mor_router(r_in / self.cfg.mor.temp)
+            if self.eo_router_ctx is not None:
+                self.eo_router_ctx.clear()
             if "router_func" in self.cfg.mor.token and self.cfg.mor.token.router_func == "sigmoid":
                 router_probs = _router_probs = F.sigmoid(router_weights) * self.cfg.mor.token.get("alpha", 0.1) 
             else:
@@ -378,7 +406,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                         ent = -(logp.exp() * logp).sum(-1)
                         self.eo_router_entropy = ((ent * body).sum(), body.sum())
 
-        for index, block in enumerate(self.block_list): 
+        for index, block in enumerate(blocks):
                         
             if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
                 batched_x = x.clone()
