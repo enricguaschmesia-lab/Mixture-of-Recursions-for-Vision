@@ -166,6 +166,8 @@ def cmd_capture(a):
     ce_full = {pname(d, s): [] for d, s in PASSES}
     norms = {"r1": [], "r2": [], "cos": [], "x0n": []}
     h2_ref, ref_hash = [], None
+    mark = d_out / ".passes"                          # arms the queue's power watchdog only while the card works
+    mark.touch()
     try:
         with torch.no_grad():
             for pi, (depth, seed) in enumerate(PASSES):
@@ -277,6 +279,7 @@ def cmd_capture(a):
                 stats["chg" + kname[1:]][ix] = (stats[f"arg_{pa}"][ix] != stats[f"arg_{pb}"][ix]).astype(np.float32)
             del logp
     out.update(stats)
+    mark.unlink()
     checks["slot_labels_inside"] = bool(in_slot)
     checks["slot_control_hits_other_slot"] = wrong_slot_hits
     restr_ok = []
