@@ -42,6 +42,11 @@ trainer's _dense_*). `.venv`, CPU, fp32. Every check ships with a deliberately b
   RD6 Arm (b) only (--arm eo_mor_mx/dense_late_mx): router-attn's RA4 (late routing: the router sees pass 1 and only
       through it, its input equals pass 1 by hand, pass 1 runs once, replay = recompute and cache on = off) on this
       arm's model in place of late_mx, with RA4's own controls (A-mx; the loop without the replay).
+  RD7 Under an empty row (row 0 pushed to depth 1 by +50 on its depth-1 logit, so passes 2-3 skip it): (a) the layer
+      reports the trigger and mor.token.row_index batch gives other logits than upstream's packed indexing (> 1e-3);
+      (b) RD2 and (c) RD3 again, with the empty row: exploration (also of row 0's positions) leaves the realised forward
+      unchanged, and each exit is the forced-depth forward.
+                                     | (a) no empty row: batch and packed agree (logits equal); (b), (c) RD2's and RD3's
 """
 from __future__ import annotations
 
@@ -504,7 +509,56 @@ def rd6():
                control=r["control"])
 
 
-CHECKS = {"RD1": rd1, "RD2": rd2, "RD3": rd3, "RD4": rd4, "RD5": rd5, "RD6": rd6}
+
+# ====================================================================================================== RD7
+def _empty_row0(_m, _a, o):
+    o = o.clone()
+    o[0, :, 0] += 50.0
+    return o
+
+
+@guarded
+def rd7():
+    keep = globals()["build"]
+
+    def hooked(arm, head=False, seed=0):
+        m, cfg = keep(arm, head, seed)
+        mor_layer(m).mor_router.register_forward_hook(_empty_row0)
+        return m, cfg
+
+    def batch_vs_packed(m):
+        lay, worst, trig = mor_layer(m), 0.0, []
+        m.eval()
+        for _, mb in batches():
+            with torch.no_grad():
+                lb = m(**inputs(mb)).logits
+                trig.append(bool(lay.eo_row_trigger))
+                lay.eo_row_index = "packed"
+                try:
+                    lp_ = m(**inputs(mb)).logits
+                finally:
+                    lay.eo_row_index = "batch"
+            worst = max(worst, float((lb - lp_).abs().max()))
+        return worst, trig
+    m, _ = hooked(ARM, seed=3)
+    if mor_layer(m).eo_row_index != "batch":
+        raise ValueError(f"{ARM} does not set mor.token.row_index batch")
+    d, trig = batch_vs_packed(m)
+    record("RD7_empty_row_trigger_and_fix", all(trig) and d > 1e-3, {"batch_vs_packed_max_abs": d, "trigger": trig})
+    d0, trig0 = batch_vs_packed(keep(ARM, seed=3)[0])
+    record("RD7_empty_row_trigger_and_fix", d0 > 1e-3, {"no_empty_row_batch_vs_packed_max_abs": d0, "trigger": trig0},
+           control=True)
+    globals()["build"] = hooked
+    n0 = len(RESULTS)
+    try:
+        rd2()
+        rd3()
+    finally:
+        globals()["build"] = keep
+    for r in RESULTS[n0:]:
+        r["check"] = "RD7_" + r["check"]
+
+CHECKS = {"RD1": rd1, "RD2": rd2, "RD3": rd3, "RD4": rd4, "RD5": rd5, "RD6": rd6, "RD7": rd7}
 
 
 def main():

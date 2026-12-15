@@ -751,6 +751,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         ctx, layer.eo_dense_out, layer.eo_dense_explore = layer.eo_dense_out, None, None
         if ctx is None:
             raise RuntimeError("router-dense: the MoR layer left no exits on a training forward")
+        trig, layer.eo_row_trigger = layer.eo_row_trigger, None   # mor.token.row_index batch (read_block requires it)
+        if trig is None:
+            raise RuntimeError("router-dense: the MoR layer reported no row-index trigger (mor.token.row_index batch)")
         res = DE.score(self.accelerator.unwrap_model(model), ctx, labels)
         dn["term"] = res["loss"]
         with torch.no_grad():
@@ -785,11 +788,15 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             byc[:, 1 + 2 * D].index_add_(0, ce_c, ce[ar, top])
             byc = byc.cpu()
             if dn["acc"] is None:
-                dn["acc"] = {"sum": row, "check": chk, "by_class": byc}
+                dn["acc"] = {"sum": row, "check": chk, "by_class": byc, "micro": 0, "row_trigger": 0}
             else:
                 dn["acc"]["sum"] += row
                 dn["acc"]["by_class"] += byc
                 dn["acc"]["check"] = max(dn["acc"]["check"], chk)
+            # micro-batches of the update, and those where upstream's packed-row indexing would have read another row's
+            # depths (a row empty in a deeper pass ahead of a non-empty one; model/mor_model/token_choice_router.py)
+            dn["acc"]["micro"] += 1
+            dn["acc"]["row_trigger"] += int(bool(trig))
 
     def _dense_term(self):
         dn = self._dense
@@ -808,11 +815,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         n = v[0]
         D = (len(v) - 5) // 3
         if not n > 0:
-            return {"n": 0, "check": a["check"]}
+            return {"n": 0, "check": a["check"], "micro": a["micro"], "row_trigger": a["row_trigger"]}
         r = lambda x: round(x / n, 6)
         return {"n": int(n), "ce": [r(x) for x in v[1:1 + D]], "ce_routed": r(v[1 + D]), "ce_best": r(v[2 + D]),
                 "marginal": r(v[3 + D]), "marginal_uniform": r(v[4 + D]), "pi": [r(x) for x in v[5 + D:5 + 2 * D]],
                 "routed": [r(x) for x in v[5 + 2 * D:5 + 3 * D]], "check": round(a["check"], 6),
+                "micro": a["micro"], "row_trigger": a["row_trigger"],
                 "by_class": {str(i): [int(b[0])] + [round(x, 4) for x in b[1:1 + D]] + [int(x) for x in b[1 + D:1 + 2 * D]]
                              + [round(b[1 + 2 * D], 4)] for i, b in enumerate(a["by_class"].tolist()) if b[0] > 0}}
 

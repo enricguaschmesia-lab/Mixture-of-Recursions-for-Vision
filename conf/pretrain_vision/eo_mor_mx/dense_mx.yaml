@@ -13,6 +13,10 @@
 #   * mor.token.balancing compute (no balancing loss): B1's price on the body positions' soft depth, the controller
 #     reading the HARD body mean (image, BEN, map positions; eo/train/compute_target.body_classes) at a target of 2.0
 #     passes, U2's compute; gains scaled to a price in nats (the notes, section 2).
+#   * mor.token.row_index batch (added 2026-12-15 21:30, before any GPU run): passes 2-3 read each packed row's depths
+#     and gate weights by its own index, not upstream's packed index, which misreads every row after one with no token
+#     in that pass (A-mx at 3300 had no such row in 20 micro-batches; arm (b)'s smoke had one after one update). Needed
+#     so that exploration leaves the realised forward unchanged; the run logs how often upstream's would have differed.
 # Unchanged: the router (MLPRouter on the raw layer-0 residual, temp 1, alpha 1), the z-loss, the body, the data and the
 # schedule.
 defaults:
@@ -22,6 +26,7 @@ defaults:
 mor:
   token:
     gating: one
+    row_index: batch
     balancing: compute
     compute:
       target: 2.0

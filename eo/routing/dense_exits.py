@@ -93,6 +93,9 @@ def read_block(cfg) -> Optional[Dict]:
         p.append("mor.token.gating one (an exit is x_in + h_d; the gate would be a second path to the router)")
     if _get(tok, "balancing") != "compute":
         p.append("mor.token.balancing compute (the price holds the compute; the marginal alone prefers depth)")
+    if str(_get(tok, "row_index", "packed")) != "batch":
+        p.append("mor.token.row_index batch (upstream's packed-row indexing misreads rows after an empty one, and "
+                 "exploration changes which rows are empty: the realised forward would move)")
     kv = _get(cfg, "kv_sharing") or {}
     if _get(kv, "enable"):
         p.append("kv_sharing off (exploration packs the passes)")

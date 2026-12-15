@@ -69,6 +69,16 @@ class MoRLlamaDecoderLayer(nn.Module):
                                     or str(cfg.mor.token.get("balancing_scope", "micro_batch")) != "micro_batch"):
             raise ValueError("mor.token.route_after 1 needs a learned router, no kv_sharing, balancing_scope micro_batch")
 
+        # EO (router-dense, 2026-12-15): upstream's loop reads a packed row's depths and gate weights by its PACKED index
+        # (top_expert_indices[i], weights[i]), but select_tokens_and_batch_with_padding skips rows with no token in a
+        # pass, so after an empty row every later row of passes 2-3 reads another row's. mor.token.row_index 'batch'
+        # reads them by the row's own index (batch_idx); 'packed' (the default, absent) keeps upstream's indexing, bit
+        # for bit. eo_row_trigger: True when this forward had such an empty row (upstream's indexing would misread).
+        self.eo_row_index = str(self.cfg.mor.token.get("row_index", "packed") or "packed")
+        if self.eo_row_index not in ("packed", "batch"):
+            raise ValueError(f"mor.token.row_index {self.eo_row_index!r}: 'packed' (upstream) or 'batch'")
+        self.eo_row_trigger = None
+
         if self.cfg.mor.token.balancing == "loss_free":
             self.register_parameter("router_bias", torch.nn.Parameter(torch.zeros(self.num_recursion), requires_grad=False))
                 
@@ -482,6 +492,15 @@ class MoRLlamaDecoderLayer(nn.Module):
         if self.eo_dense_explore is not None:
             explore, run_top, exit_h = self._eo_dense_begin(top_expert_indices)
 
+        if self.eo_row_index == "batch":
+            with torch.no_grad():                # rows with no token in pass k >= 1 ahead of a row with one (realised depths)
+                trig = False
+                for k in range(1, self.num_recursion):
+                    has = (top_expert_indices >= k).any(-1)
+                    empty = torch.nonzero(~has).flatten()
+                    if empty.numel() and bool(has[int(empty[0]) + 1:].any()):
+                        trig = True
+                self.eo_row_trigger = trig
         for index, block in enumerate(blocks):
                         
             if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
@@ -542,7 +561,8 @@ class MoRLlamaDecoderLayer(nn.Module):
                 
                 processed_indices = selected_seq_indices[i] 
                 processed_unpad_x = batched_x_processed[i, :processed_indices.numel()] 
-                processed_expert_indices = torch.gather(top_expert_indices[i], dim=0, index=processed_indices)
+                ri = batch_idx if self.eo_row_index == "batch" else i     # see __init__ (mor.token.row_index)
+                processed_expert_indices = torch.gather(top_expert_indices[ri], dim=0, index=processed_indices)
                 if explore is not None:
                     self._eo_dense_record(exit_h, index, explore, batch_idx, processed_indices, processed_unpad_x)
                 
@@ -550,7 +570,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                 finished_indices_in_total = processed_indices[finished_indices]
                 
                 finished_x = torch.gather(processed_unpad_x, dim=0, index=finished_indices.view(-1, 1).expand(-1, hidden_dim)) 
-                finished_w = torch.gather(weights[i], dim=0, index=finished_indices_in_total.view(-1, 1)) 
+                finished_w = torch.gather(weights[ri], dim=0, index=finished_indices_in_total.view(-1, 1)) 
                 finished_src = finished_x * finished_w if self.cfg.mor.token.get("gating", "weighted") == "weighted" else finished_x
             
                 final_x[batch_idx] = torch.scatter_add(
@@ -562,7 +582,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                 
                 if index < self.num_recursion - 1:
                     processed_run = processed_expert_indices if explore is None else \
-                        torch.gather(run_top[i], dim=0, index=processed_indices)
+                        torch.gather(run_top[ri], dim=0, index=processed_indices)
                     unfinished_indices = torch.where(processed_run > index)[0]
                     unfinished_indices_in_total = processed_indices[unfinished_indices]
                     
