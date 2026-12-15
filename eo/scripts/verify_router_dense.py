@@ -38,6 +38,9 @@ trainer's _dense_*). `.venv`, CPU, fp32. Every check ships with a deliberately b
       and the training-mode forward with exploration give the same logits (<= 1e-5), on two streams.
                                      | A-mx's smoke router (/data/enric/runs/pretrain/mor_mx/m6/m6_a_mx) read as moved?
                                      | (its checkpoint-1 against itself: not moved)
+  RD6 Arm (b) only (--arm eo_mor_mx/dense_late_mx): router-attn's RA4 (late routing: the router sees pass 1 and only
+      through it, its input equals pass 1 by hand, pass 1 runs once, replay = recompute and cache on = off) on this
+      arm's model in place of late_mx, with RA4's own controls (A-mx; the loop without the replay).
 """
 from __future__ import annotations
 
@@ -462,7 +465,22 @@ def rd5():
            {**det, "missing": missing, "unexpected": unexpected})
 
 
-CHECKS = {"RD1": rd1, "RD2": rd2, "RD3": rd3, "RD4": rd4, "RD5": rd5}
+# ====================================================================================================== RD6
+def rd6():
+    import verify_router_attn as RA
+    keep, n0 = RA.build, len(RA.RESULTS)
+    RA.build = lambda arm, head=False, seed=0: keep(ARM if arm == "eo_mor_mx/late_mx" else arm, head, seed)
+    try:
+        RA.ra4()                          # guarded in its own module: a crash is recorded there as a failed check
+    finally:
+        RA.build = keep
+    if len(RA.RESULTS) == n0:
+        record("RD6_ra4", False, {"error": "RA4 recorded nothing"})
+    for r in RA.RESULTS[n0:]:
+        record(f"RD6_{r['check']}", r["ok"], dict(r["detail"], arm=ARM), control=r["control"])
+
+
+CHECKS = {"RD1": rd1, "RD2": rd2, "RD3": rd3, "RD4": rd4, "RD5": rd5, "RD6": rd6}
 
 
 def main():
@@ -475,7 +493,7 @@ def main():
     torch.set_num_threads(int(__import__("os").environ.get("OMP_NUM_THREADS", "3")))
     import verify_mor_mx as V
     V._env()
-    want = [c for c in a.only.split(",") if c] or list(CHECKS)
+    want = [c for c in a.only.split(",") if c] or [c for c in CHECKS if c != "RD6" or "late" in ARM]
     for c in want:
         CHECKS[c]()
     main_ok = all(r["ok"] for r in RESULTS if not r["control"])
