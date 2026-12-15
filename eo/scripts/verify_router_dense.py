@@ -27,7 +27,8 @@ trainer's _dense_*). `.venv`, CPU, fp32. Every check ships with a deliberately b
   RD4 On: the router's gradient is the marginal's. (a) the LM loss gives the router no gradient under gating one;
       (b) the marginal's gradient on the router's logits is pi - posterior (posterior_d = pi_d p_d / sum pi p), checked
       through the router's parameters against a hand backward of sum(logits * (pi - posterior)) / n; (c) the marginal
-      gives no gradient to any parameter outside the router (p_d is held fixed); (d) the full micro-batch loss (LM +
+      gives no gradient to the scored path (the recursion blocks, the last layer, the norm: p_d is held fixed); what it
+      does reach besides the router is listed (layer 0 and the embeddings, through the router's input, as A's terms); (d) the full micro-batch loss (LM +
       price * soft depth + marginal + z) gives the router exactly the gradient of price * soft + marginal + z.
                                      | (a) A-mx (gating weighted): the LM loss reaches the router; (b) the hand backward
                                      | with the exits permuted (p_{d+1}) differs
@@ -365,7 +366,14 @@ def rd4():
         return max(float((a[k] - b[k]).abs().max()) / max(float(b[k].abs().max()), 1e-30) for k in rp)
     rb, rperm = rel(g_mg, g_hand), rel(g_perm, g_hand)
     nonzero = max(float(g_mg[k].abs().max()) for k in rp)
-    body_none = all(v is None or float(v.abs().max()) == 0.0 for k, v in g_mg.items() if k not in rp)
+    # (c) p_d held fixed: no gradient through the scored path (the recursion blocks, the last layer, the norm). The
+    # router's input (layer 0's output) carries the router's terms into layer 0 and the embeddings, as A's do.
+    last = len(m.model.layers) - 1
+    scored_path = [k for k in g_mg if k not in rp and (k.startswith("model.layers.1.") or
+                                                        k.startswith(f"model.layers.{last}.") or k.startswith("model.norm") or k.startswith("lm_head"))]
+    body_none = bool(scored_path) and all(g_mg[k] is None or float(g_mg[k].abs().max()) == 0.0 for k in scored_path)
+    upstream = sorted({k.split(".")[0] + "." + k.split(".")[1] + ("." + k.split(".")[2] if k.startswith("model.layers") else "")
+                       for k, v in g_mg.items() if k not in rp and v is not None and float(v.abs().max()) > 0})
     # (d) the full loss's router gradient = price * soft + marginal + z
     price = 0.37
     m.train()
@@ -391,7 +399,8 @@ def rd4():
     m.eval()
     record("RD4_router_gradient_is_marginal", lm_none and rb <= 1e-5 and nonzero > 0 and body_none and rd <= 1e-6,
            {"lm_grad_to_router_zero": lm_none, "marginal_vs_pi_minus_posterior_rel": rb, "router_grad_max": nonzero,
-            "marginal_grad_outside_router_zero": body_none, "full_vs_price_marginal_z_rel": rd,
+            "marginal_grad_on_scored_path_zero": body_none, "scored_path_tensors": len(scored_path),
+            "marginal_grad_reaches": upstream, "full_vs_price_marginal_z_rel": rd,
             "soft_body_mean": float(soft), "body_positions": float(cnt), "explored": n})
     # controls: A-mx's gate gives the router an LM gradient; the permuted exits give another gradient
     a, _ = build("a_mx", seed=3)
