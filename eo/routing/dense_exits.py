@@ -9,8 +9,9 @@ share of the positions every exit is scored, and the router learns from
 
     L_router = mean over explored positions of  -log sum_d pi_d * p_d(y)          (pi = softmax of the router's logits)
 
-with p_d held fixed (no graph): the body trains on the realised forward's LM loss alone, as in every other arm, and the
-router gets a counterfactual signal about depth and nothing else. Under `gating: one` the router has no other LM path.
+with p_d held fixed (no graph): nothing on the scored path (the recursion blocks, the last layer, the norm, the head) learns
+from it, and the router gets a counterfactual signal about depth. Under `gating: one` the router has no other LM path. Like
+A's router terms (gate, balancing, z), the loss also reaches layer 0 and the embeddings through the router's input.
 A compute price (eo/train/compute_target.py, B1's controller) on the body positions' soft depth holds the hard mean.
 
 WHAT IS EXACT. Each explored position's exits are its single-token counterfactuals: the forward with THAT position alone
