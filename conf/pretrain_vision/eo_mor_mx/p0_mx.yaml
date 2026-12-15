@@ -1,0 +1,16 @@
+# @package _global_
+#
+# ARM P0-mx (MoR router inputs, router-pos, 2026-12-15): the CONTROL for P1. A-mx's learned router reading RMSNorm(x)
+# (a learned-gain LlamaRMSNorm, gain 1 at init) in place of the raw residual x, and nothing else: it isolates the
+# normalisation that P1 also applies. eo/train/router_inputs.py; gate eo/scripts/verify_router_inputs.py.
+# The diff from a_mx IN FULL: mor.token.router_inputs.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  token:
+    router_inputs:
+      norm: rms
+      features: []
+      code: learned

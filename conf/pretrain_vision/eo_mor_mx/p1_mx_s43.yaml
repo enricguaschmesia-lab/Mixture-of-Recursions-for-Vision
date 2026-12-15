@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM P1-mx seed 43 (MoR router inputs, router-pos, 2026-12-15): A-mx's learned router given explicit position and target. It
+# reads RMSNorm(x) + learned embeddings of the token's own class (modality, map codes by task), its row and column in the
+# 14 x 14 block, the block's order in the sequence, and the class, row and column of the token it predicts as the layout
+# fixes them from the prefix (eo/train/router_inputs.py's module docstring). Gate eo/scripts/verify_router_inputs.py.
+# The diff from p1_mx IN FULL: seed 43 and the replay record, as a_mx_s43 from a_mx.
+defaults:
+  - p1_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

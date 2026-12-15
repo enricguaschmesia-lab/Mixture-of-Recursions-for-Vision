@@ -51,6 +51,14 @@ class MoRLlamaDecoderLayer(nn.Module):
         
         if not cfg.mor.rand_router:
             self.mor_router = ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion).to(torch_dtype)
+        # EO (router inputs, 2026-12-15; eo/train/router_inputs.py): mor.token.router_inputs makes the router read
+        # norm(x) + embeddings of the token's own and target position and modality, computed from the forward's input
+        # ids (eo_router_ids, set by MoRLlamaModel.forward). Absent: nothing is built and the router reads x as before.
+        self.eo_router_ids = None
+        _ri = cfg.mor.token.get("router_inputs", None)
+        if _ri is not None:
+            from eo.train import router_inputs as RI
+            self.mor_router_in = RI.RouterInputs(config, RI.read_block(cfg)).to(torch_dtype)
         
         if self.cfg.mor.token.balancing == "loss_free":
             self.register_parameter("router_bias", torch.nn.Parameter(torch.zeros(self.num_recursion), requires_grad=False))
@@ -309,7 +317,8 @@ class MoRLlamaDecoderLayer(nn.Module):
         
         if not self.cfg.mor.rand_router:
             # Top-1 token-choice routing
-            router_weights = self.mor_router(x / self.cfg.mor.temp) 
+            _rin = self.mor_router_in(x, self.eo_router_ids) if hasattr(self, "mor_router_in") else x
+            router_weights = self.mor_router(_rin / self.cfg.mor.temp) 
             if "router_func" in self.cfg.mor.token and self.cfg.mor.token.router_func == "sigmoid":
                 router_probs = _router_probs = F.sigmoid(router_weights) * self.cfg.mor.token.get("alpha", 0.1) 
             else:

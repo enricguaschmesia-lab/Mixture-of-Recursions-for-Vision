@@ -233,6 +233,11 @@ class MoRLlamaModel(LlamaModel):
         balancing_loss = torch.tensor(0.0, device=hidden_states.device)
         balancing_ratio = torch.tensor(0.0, device=hidden_states.device)
         router_z_loss = torch.tensor(0.0, device=hidden_states.device)
+        # EO (router inputs, 2026-12-15): a token-choice layer under mor.token.router_inputs reads its features from this
+        # forward's input ids (eo/train/router_inputs.py). Only such a layer has mor_router_in: otherwise nothing is set.
+        for _l in self.layers:
+            if hasattr(_l, "mor_router_in"):
+                _l.eo_router_ids = input_ids
         
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:            
             if output_hidden_states:
