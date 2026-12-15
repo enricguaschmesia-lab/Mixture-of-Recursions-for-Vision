@@ -163,7 +163,7 @@ def same_sd(a, b):
 # ====================================================================================================== RD1
 @guarded
 def rd1():
-    for arm in ("a_mx", "r_mx", "u2_mx", "k_mx"):
+    for arm in ("a_mx", "r_mx", "u2_mx", "eo_mor_mx/k_mx"):
         mine, _ = build(arm)
         ref, _ = build(arm, head=True)
         eq = same_sd(mine, ref)
