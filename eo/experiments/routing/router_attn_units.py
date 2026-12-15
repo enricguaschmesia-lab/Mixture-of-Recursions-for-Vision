@@ -11,8 +11,8 @@ and the read. `.venv` (workstation) or the mor-eo env (RCP pod). Notes and the r
 
 The statistic is mor_ma4d_kv.py's (M-A4c's routed arm) unchanged: for each row of PASTIS (482), CloudSen12 (4,815) and
 KuroSiwo (1,000) in thread1_mix.build_eval's map sets, the mean CE of the 196 map-cell predictions, the model's own
-routing (a learned router through DepthOverride's `assign` mode with an all-zero assignment, as M-A4c ran it; equal to
-the plain forward bit for bit, gate RA5), torch.manual_seed(42) at each set's start. A table model (U2) is keyed as the
+routing (a learned router through DepthOverride's `assign` mode with an all-zero assignment, as M-A4c ran it: the plain
+forward's depths exactly, the gate moved by its 1e-4 margin, as in A's stored units; gate RA5), torch.manual_seed(42) at each set's start. A table model (U2) is keyed as the
 trainer's evaluation keys it (depth_table.slot_key_for, draw_seed(seed, 'eval', index, 0)). fp32, TF32 off.
 --check: the unit equals M-A4c's stored TITAN X unit (ma4c/units/A42_<ckpt>.npz, arm 0) to |mean diff| < 1e-4 per
 set (the rule's cross-card check); recorded, exit 1 if not.

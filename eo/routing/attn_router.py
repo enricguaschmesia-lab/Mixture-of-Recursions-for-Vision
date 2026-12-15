@@ -31,6 +31,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from transformers.models.llama.modeling_llama import LlamaRMSNorm
+
 from model.mor_model.util import MLPRouter
 
 
@@ -59,28 +61,15 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x2, x1), dim=-1)
 
 
-class _RMSNorm(nn.Module):
-    """LlamaRMSNorm's arithmetic (fp32 variance, weight times the normalised input in the input's dtype)."""
-
-    def __init__(self, hidden: int, eps: float):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden))
-        self.eps = eps
-
-    def forward(self, x):
-        dt = x.dtype
-        h = x.to(torch.float32)
-        h = h * torch.rsqrt(h.pow(2).mean(-1, keepdim=True) + self.eps)
-        return self.weight * h.to(dt)
-
-
 class RouterAttention(nn.Module):
     def __init__(self, config, heads: int = 2, head_dim: Optional[int] = None):
         super().__init__()
         h = config.hidden_size
         self.heads = int(heads)
         self.head_dim = int(head_dim or getattr(config, "head_dim", None) or h // config.num_attention_heads)
-        self.norm = _RMSNorm(h, float(getattr(config, "rms_norm_eps", 1e-6)))
+        # LlamaRMSNorm itself, not a copy: HF's get_decay_parameter_names exempts norms by class
+        # (ALL_LAYERNORM_LAYERS), so its gain stays out of weight decay like every norm of the model (gate RA6)
+        self.norm = LlamaRMSNorm(h, eps=float(getattr(config, "rms_norm_eps", 1e-6)))
         self.q_proj = nn.Linear(h, self.heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(h, self.heads * self.head_dim, bias=False)
         self.v_proj = nn.Linear(h, self.heads * self.head_dim, bias=False)

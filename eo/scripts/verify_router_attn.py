@@ -28,7 +28,8 @@ with its own causal attention) and eo_mor_mx/late_mx (eo/routing/late_route.py, 
       eval_checkpoint's build_temporal, strict load, and teacher_forced.run_pass against a hand CE) and B
       (MoRTrainer.evaluate on the 9 eval sets against a hand CE), each with its own control; plus train-mode logits
       equal eval-mode logits, and DepthOverride's `assign` mode with an all-zero assignment (the router's own choice,
-      as M-A4c/M-A4d's units run a learned router) equals the plain forward bit for bit
+      as M-A4c/M-A4d's units run a learned router) takes exactly the plain forward's depths, with logits within 1e-3
+      (its documented 1e-4 margin on the chosen logit moves the gate; A-mx's units carry the same, 8.9e-5 on its smoke)
                                      | DepthOverride force2 moves the logits
   RA6 The smoke runs: exit 0, finite losses and grad norms, a depth_shares line per update; the router's new
       parameters moved between checkpoint-1 and -2, and sit in A's optimizer groups (decay: A's + 4 matrices for
@@ -364,11 +365,21 @@ def ra5():
             lt = m(**inputs(mb), labels=mb["labels"]).logits
             m.eval()
         record(f"RA5_train_mode_equals_eval_{tag}", torch.equal(le, lt), {"max_abs": float((le - lt).abs().max())})
+        layer = TF.find_mor_layers(m)[0]
+        st = {}
+        hk = layer.register_forward_hook(lambda _m, _i, o: st.__setitem__("d", o.token_expert_indices.clone()))
+        with torch.no_grad():
+            m(**inputs(mb))
+        dp = st["d"]
         ov = TF.install_override(m, "assign")
         ov.set_assignment(torch.zeros(mb["input_ids"].shape, dtype=torch.long))
         with torch.no_grad():
             la = m(**inputs(mb)).logits
-        record(f"RA5_assign_zero_equals_plain_{tag}", torch.equal(le, la), {"max_abs": float((le - la).abs().max())})
+        da = st["d"]
+        hk.remove()
+        mx = float((le - la).abs().max())
+        record(f"RA5_assign_zero_equals_plain_{tag}", torch.equal(dp, da) and mx <= 1e-3,
+               {"depths_equal": torch.equal(dp, da), "max_abs_logits": mx})
         ov.mode = "force2"
         with torch.no_grad():
             lf = m(**inputs(mb)).logits
