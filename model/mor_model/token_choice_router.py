@@ -108,6 +108,18 @@ class MoRLlamaDecoderLayer(nn.Module):
         self.eo_update_counts = None
         self.eo_expect_top1 = None      # P0 M8: the pre-pass's top-1 for this forward, set by the trainer
         self.eo_top1_mismatch = None    # P0 M8: positions where this forward's top-1 differed from it
+        # EO (router-passemb, 2026-12-15): mor.token.pass_signal "adaln" gives the shared block its pass index, as a
+        # learned per-(pass, layer) modulation (router-ideas idea 5: a loop-index AdaLN): gains on each layer's two norm
+        # outputs and scales on its attention and MLP outputs, (1 + delta) with delta zero at init, so the model starts
+        # as the plain one. One table here, none in the tied blocks. The name holds "layernorm" so HF's optimizer groups
+        # leave it out of weight decay, as the norm gains it modulates. Absent/null: no parameter, upstream's forward.
+        _ps = self.cfg.mor.token.get("pass_signal", None)
+        if _ps not in (None, "adaln"):
+            raise ValueError(f"mor.token.pass_signal {_ps!r}: adaln or null")
+        self.eo_pass_adalayernorm = None
+        if _ps == "adaln":
+            self.eo_pass_adalayernorm = nn.Parameter(torch.zeros(
+                self.num_recursion, len(block_list[0]), 4, config.hidden_size, dtype=torch_dtype))
 
     def _eo_table_draw(self, r: torch.Tensor) -> torch.Tensor:
         """B1 Step 8: each position's depth from the table, by the slot of the token it predicts (eo/train/depth_table.py);
@@ -126,6 +138,11 @@ class MoRLlamaDecoderLayer(nn.Module):
         out = torch.zeros_like(r)
         out.scatter_(-1, dep.unsqueeze(-1), w.clamp_min(1e-4).to(r.dtype).unsqueeze(-1))
         return out
+
+    def _eo_pass_kwargs(self, index: int, j: int) -> dict:
+        """router-passemb: pass `index`'s modulation for the block's layer j. A pass past the trained ones (eval's
+        extended block list) takes the last trained pass's row, as it takes the last trained block."""
+        return {"eo_pass_mod": 1.0 + self.eo_pass_adalayernorm[min(index, self.eo_pass_adalayernorm.shape[0] - 1), j]}
 
     def reset_parameters(self):
         for block in self.block_list:
@@ -403,7 +420,8 @@ class MoRLlamaDecoderLayer(nn.Module):
                 if batched_x is None:
                     continue
             
-            for blk in block: 
+            for j, blk in enumerate(block):
+                pk = {} if self.eo_pass_adalayernorm is None else self._eo_pass_kwargs(index, j)
                 outputs = blk(
                     batched_x,
                     attention_mask=new_attention_mask,
@@ -413,6 +431,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                     use_cache=use_cache,
                     cache_position=new_cache_position,
                     position_embeddings=new_position_embeddings,
+                    **pk,
                     **kwargs
                 )
                 batched_x = outputs[0]

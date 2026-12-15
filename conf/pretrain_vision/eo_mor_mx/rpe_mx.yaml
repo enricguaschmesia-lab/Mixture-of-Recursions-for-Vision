@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM R-PE (router-passemb, 2026-12-15; router-ideas idea 5): R-mx with a learned per-pass signal in the shared
+# recursion block, seed 42. The diff from r_mx IN FULL: mor.token.pass_signal adaln (model/mor_model/token_choice_router.py:
+# per (pass, layer) gains on the two norm outputs and scales on the attention and MLP outputs, 1 + delta, delta zero at
+# init, no weight decay). Notes and reading rule: /data/enric/reports/paper_c/mor_router_inputs/notes/router-passemb.md.
+# Gate: eo/scripts/verify_pass_signal.py.
+defaults:
+  - r_mx
+  - _self_
+
+mor:
+  token:
+    pass_signal: adaln

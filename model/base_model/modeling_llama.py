@@ -303,9 +303,15 @@ class LlamaDecoderLayer(nn.Module):
         position_embeddings: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # necessary, but kept here for BC
         **kwargs: Unpack[FlashAttentionKwargs],
     ) -> Tuple[torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]]:
+        # EO (router-passemb, 2026-12-15): mor.token.pass_signal hands a shared recursion block its pass's (4, hidden)
+        # modulation (token_choice_router.py): gains on the two norms' outputs and scales on the attention and MLP
+        # outputs. Absent (every other caller): None, and the code below is upstream's unchanged.
+        mod = kwargs.pop("eo_pass_mod", None)
         residual = hidden_states
 
         hidden_states = self.input_layernorm(hidden_states)
+        if mod is not None:
+            hidden_states = hidden_states * mod[0]
 
         # Self Attention
         hidden_states, self_attn_weights = self.self_attn(
@@ -319,12 +325,18 @@ class LlamaDecoderLayer(nn.Module):
             position_embeddings=position_embeddings,
             **kwargs,
         )
+        if mod is not None:
+            hidden_states = hidden_states * mod[1]
         hidden_states = residual + hidden_states
 
         # Fully Connected
         residual = hidden_states
         hidden_states = self.post_attention_layernorm(hidden_states)
+        if mod is not None:
+            hidden_states = hidden_states * mod[2]
         hidden_states = self.mlp(hidden_states)
+        if mod is not None:
+            hidden_states = hidden_states * mod[3]
         hidden_states = residual + hidden_states
 
         outputs = (hidden_states,)
