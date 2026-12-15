@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ctxd_mx at seed 43 (router-ctxbias). The diff from ctxd_mx IN FULL: seed 43 and N6's replay record off, as a_mx_s43.
+defaults:
+  - ctxd_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

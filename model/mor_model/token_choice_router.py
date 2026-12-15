@@ -108,6 +108,15 @@ class MoRLlamaDecoderLayer(nn.Module):
         self.eo_update_counts = None
         self.eo_expect_top1 = None      # P0 M8: the pre-pass's top-1 for this forward, set by the trainer
         self.eo_top1_mismatch = None    # P0 M8: positions where this forward's top-1 differed from it
+        # EO (router-ctxbias, 2026-12-15): mor.token.ctx_bias (eo/routing/ctx_bias.py) runs every pass over every position
+        # with the router's probability as a key bias at passes 2-3 (soft in training, hard at evaluation). The trainer
+        # sets eo_ctx_step (its update count) on every training forward. Absent = upstream's loop, untouched.
+        self.eo_ctx = None
+        self.eo_ctx_step = None
+        if self.cfg.mor.token.get("ctx_bias", None) is not None:
+            from eo.routing import ctx_bias as _CB
+            self.eo_ctx = _CB.read(cfg)
+            self._eo_ctx_run = _CB.run_passes
 
     def _eo_table_draw(self, r: torch.Tensor) -> torch.Tensor:
         """B1 Step 8: each position's depth from the table, by the slot of the token it predicts (eo/train/depth_table.py);
@@ -378,7 +387,11 @@ class MoRLlamaDecoderLayer(nn.Module):
                         ent = -(logp.exp() * logp).sum(-1)
                         self.eo_router_entropy = ((ent * body).sum(), body.sum())
 
-        for index, block in enumerate(self.block_list): 
+        if self.eo_ctx is not None:     # router-ctxbias (see __init__): replaces the loop below
+            final_x, outputs = self._eo_ctx_run(self, x, router_weights, top_expert_indices, weights, attention_mask,
+                                                position_ids, past_key_value, output_attentions, use_cache,
+                                                cache_position, position_embeddings, kwargs)
+        for index, block in enumerate(self.block_list if self.eo_ctx is None else ()): 
                         
             if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
                 batched_x = x.clone()

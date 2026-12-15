@@ -1,0 +1,19 @@
+# @package _global_
+#
+# ARM C-mx (router-ctxbias, 2026-12-15; router-ideas idea 1): A-mx with the router's probability as a key bias in the
+# deeper passes (eo/routing/ctx_bias.py), seed 42. The diff from a_mx IN FULL: mor.token.ctx_bias. In training every
+# pass runs over every position and pass k (k = 2, 3) adds log P_tau(depth >= k) of each key to its attention logits,
+# tau annealed geometrically from 1.0 to 0.05 over the first 2,970 updates (the WSD decay's start) and held at 0.05
+# for the last 330; at evaluation the bias is hard (a key routed shallower than k is masked, A's packing semantics).
+# The gate, balancing and z-loss are A's. Gate: eo/scripts/verify_ctx_bias.py.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  token:
+    ctx_bias:
+      tau_start: 1.0
+      tau_end: 0.05
+      anneal_steps: 2970
+      detach: false

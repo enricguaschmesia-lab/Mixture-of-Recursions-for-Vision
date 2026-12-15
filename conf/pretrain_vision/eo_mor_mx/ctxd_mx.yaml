@@ -1,0 +1,13 @@
+# @package _global_
+#
+# ARM CD-mx (router-ctxbias, 2026-12-15): C-mx's control, seed 42. The diff from ctx_mx IN FULL: ctx_bias.detach true.
+# The same forward (the soft key bias, the same anneal, hard at evaluation), but no gradient reaches the router
+# through the bias: the router learns only from A's gate, balancing and z-loss (RMoE's detached-state ablation).
+defaults:
+  - ctx_mx
+  - _self_
+
+mor:
+  token:
+    ctx_bias:
+      detach: true

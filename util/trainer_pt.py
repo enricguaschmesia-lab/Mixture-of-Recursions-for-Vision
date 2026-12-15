@@ -1685,6 +1685,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         mx = getattr(self, "_mx", None) if train_fwd else None
         if mx is not None:
             self._mx_before_forward()
+        # router-ctxbias (eo/routing/ctx_bias.py): a ctx_bias layer anneals its tau by the update count, set here on every
+        # training forward and cleared on every other; a model without such a layer is untouched.
+        if getattr(self, "_eo_ctx_layers", None) is None:
+            self._eo_ctx_layers = [m for m in model.modules() if getattr(m, "eo_ctx", None) is not None]
+        for _l in self._eo_ctx_layers:
+            _l.eo_ctx_step = int(self.state.global_step) if train_fwd else None
         if eo_depth is not None:
             layer = eo_depth["layer"]
             layer.eo_n_classes = len(eo_depth["classes"])
