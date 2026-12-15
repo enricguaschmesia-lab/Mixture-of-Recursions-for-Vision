@@ -1,0 +1,12 @@
+# @package _global_
+#
+# ARM ATTN-mx (row_index batch), seed 43: attnb_mx with a_mx_s43's diff (seed 43, thread1.replay.record null). Run only
+# if seed 42 passes the screen in notes/router-attn.md.
+defaults:
+  - attnb_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

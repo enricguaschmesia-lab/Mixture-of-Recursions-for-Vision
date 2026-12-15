@@ -198,7 +198,7 @@ def cmd_read(a):
     res["gaps_logged"] = gaps
     f4 = lambda d: f"{d['mean']:+.4f} [{d['lo']:+.4f}, {d['hi']:+.4f}]"
     L = ["# router-attn read", "", f"Rule: {res['rule']}. Units: {units}.", ""]
-    for arm in ("ATTN", "LATE"):
+    for arm in ("ATTN", "ATTNB", "LATE"):       # ATTNB: attnb_mx (row_index batch), read by the same rule
         seeds = [s for s in (42, 43) if f"{arm}{s}" in runs]
         if not seeds:
             continue
@@ -294,11 +294,11 @@ def cmd_read(a):
         for m, p in BASE_SHARES.items():
             uc[f"table_share_{m}"] = table_share(p)[0]
             uc[f"table_share_{m}_last33"] = table_share(p, 33)[0]
-        if arm == "ATTN":
+        if arm in ("ATTN", "ATTNB"):
             for s in seeds:
                 ab = {}
                 for t in K.SETS:
-                    full, zero = unit_rows(units, f"ATTN{s}", 3300, t), unit_rows(units, f"ATTN{s}", 3300, t, "_attn0")
+                    full, zero = unit_rows(units, f"{arm}{s}", 3300, t), unit_rows(units, f"{arm}{s}", 3300, t, "_attn0")
                     if full is None or zero is None:
                         continue
                     ab[t] = {"depth_changed_queries": float((full["dq"] != zero["dq"]).mean()),

@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM ATTN-mx with each row's own depths and gate weights (MoR router inputs, router-attn, 2026-12-15): attn_mx with
+# mor.token.row_index batch (model/mor_model/token_choice_router.py; router-dense's fix of upstream's packed-row
+# indexing, notes/router-dense.md §2.1). Where no row of a micro-batch is empty in a deeper pass, it computes what attn_mx
+# computes; where one is, it runs MoR as intended. Each update's depth_shares.jsonl line carries row_trigger
+# [micro-batches where upstream's indexing would have misread, micro-batches]. The diff from attn_mx IN FULL:
+# mor.token.row_index. Notes: /data/enric/reports/paper_c/mor_router_inputs/notes/router-attn.md
+defaults:
+  - attn_mx
+  - _self_
+
+mor:
+  token:
+    row_index: batch
