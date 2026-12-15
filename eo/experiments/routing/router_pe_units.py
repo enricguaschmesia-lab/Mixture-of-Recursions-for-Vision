@@ -13,7 +13,7 @@ router-ctxbias's router_ctx_units.py (8577cd0), itself router-attn's units, with
 --force-depth D (B0 Step 6's forced-depth curve: every position, query and source, at D passes; a learned router through
 teacher_forced.install_learned_depth, a random one through install_random_depth with gate seed 0, a table model through
 its table's CDF made one-hot at D for every slot, so the table's draw and gate are its own); and the meta records the
-pass-signal table's mean |delta| per pass. The statistic is mor_ma4d_kv.py's (M-A4c's routed arm): for each row of
+pass-signal table's mean |delta| per pass; a random router unforced runs its own draw (M-A4c's R units). The statistic is mor_ma4d_kv.py's (M-A4c's routed arm): for each row of
 PASTIS (482), CloudSen12 (4,815) and KuroSiwo (1,000) in thread1_mix.build_eval's map sets, the mean CE of the 196
 map-cell predictions, torch.manual_seed(42) at each set's start. fp32, TF32 off. --check: the unit equals M-A4c's stored
 TITAN X unit (ma4c/units/A42_<ckpt>.npz, arm 0) to |mean diff| < 1e-4 per set; recorded, exit 1 if not.
@@ -75,8 +75,7 @@ def cmd_run(a):
             layer.eo_table_cdf = c
         else:                                               # random: the forced draw, gate seed 0
             rf = TF.install_random_depth(model, d, seed=0)
-    elif ov is None and table is None:
-        raise SystemExit("a random router without a table: routed units are M-A4c's (R42/R43); force a depth here")
+    # a random router unforced: its own draw, under torch.manual_seed(42) at each set's start (M-A4c's R units)
     pe = getattr(layer, "eo_pass_adalayernorm", None)
     meta_pe = None if pe is None else [float(pe[k].detach().abs().mean()) for k in range(pe.shape[0])]
     st = {}
