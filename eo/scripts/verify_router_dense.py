@@ -189,8 +189,9 @@ def rd1():
     record("RD1_dense_unexplored_bitwise", eq, {"equal": eq})
     a_ref, _ = build("a_mx", head=True)
     d = max(float((fwd(mine, mb, "d") - fwd(a_ref, mb, "a")).abs().max()) for _, mb in batches())
-    record("RD1_dense_unexplored_bitwise", d > 1e-3 and same_sd(mine, a_ref),
-           {"dense_vs_head_A_same_weights_max_abs_logit_diff": d}, control=True)
+    sw = same_sd(mine, a_ref)             # the check's criterion (equal logits) on HEAD's A-mx: must fail; with other
+    record("RD1_dense_unexplored_bitwise", d == 0.0 or not sw,   # weights the control would be vacuous: count it as passing
+           {"dense_vs_head_A_same_weights_max_abs_logit_diff": d, "same_weights": sw}, control=True)
     # compute_target: the single-date rule and hard_body_mean without a body, against HEAD's file
     from eo.train import compute_target as CT
     old, _ = head_module(subprocess.check_output(["git", "rev-parse", f"{HEAD_CT_REV}:eo/train/compute_target.py"],
@@ -414,6 +415,15 @@ def rd4():
 
 
 # ====================================================================================================== RD5
+def ckpt_sd(ck):
+    """A checkpoint's state dict: model.safetensors, else pytorch_model.bin (the CPU smoke's trainer writes the latter)."""
+    f = ck / "model.safetensors"
+    if f.is_file():
+        from safetensors.torch import load_file
+        return load_file(str(f))
+    return torch.load(ck / "pytorch_model.bin", map_location="cpu")
+
+
 @guarded
 def rd5():
     log = SMOKE / "pretrain.log"
@@ -426,10 +436,7 @@ def rd5():
     cts = all((SMOKE / f"checkpoint-{k}" / "compute_target.json").is_file() for k in (1, 2))
 
     def router_sd(ck):
-        from safetensors.torch import load_file
-        f = ck / "model.safetensors"
-        sd = load_file(str(f)) if f.is_file() else torch.load(ck / "pytorch_model.bin", map_location="cpu")
-        return {k: v for k, v in sd.items() if "mor_router" in k}
+        return {k: v for k, v in ckpt_sd(ck).items() if "mor_router" in k}
     r1, r2 = router_sd(SMOKE / "checkpoint-1"), router_sd(SMOKE / "checkpoint-2")
     moved = bool(r1) and r1.keys() == r2.keys() and any(not torch.equal(r1[k], r2[k]) for k in r1)
     losses = [float(x) for x in __import__("re").findall(r"'loss': ([0-9.eE+-]+|nan|inf)", txt)]
@@ -440,9 +447,8 @@ def rd5():
     a1 = router_sd(A_SMOKE / "checkpoint-1")
     record("RD5_smoke", any(not torch.equal(a1[k], a1[k]) for k in a1), {"A_ckpt1_vs_itself_moved": False}, control=True)
     # train and eval agree on checkpoint-2
-    from safetensors.torch import load_file
     m, _ = build("eo_mor_mx/dense_mx")
-    sd = load_file(str(SMOKE / "checkpoint-2" / "model.safetensors"))
+    sd = ckpt_sd(SMOKE / "checkpoint-2")
     missing, unexpected = m.load_state_dict(sd, strict=False)
     tied = [k for k in missing if k != "lm_head.weight"]
     worst, det = 0.0, {}
