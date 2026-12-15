@@ -1141,6 +1141,45 @@ def cmd_report(a):
     print(md)
     return 0
 
+
+def cmd_blockshare(a):
+    """Notes section 4 (router-ideas' idea 6): the between-(row, block) share of the reliable gain variance, and the
+    value of a block-level oracle at equal compute against uniform 2 (whole blocks moved by their seed-0 block-mean
+    gains, read on seed 1)."""
+    out = {}
+    for m in ("R42", "R43"):
+        for st in ("e1", "pastis"):
+            U = load_unit(m, st)
+            key = U["row"].astype(np.int64) * 64 + U["tb"]
+            _, b = np.unique(key, return_inverse=True)
+            nb = np.bincount(b).astype(float)
+            r = {}
+            for g in TARGETS:
+                y0, y1 = gains(U, 0)[g], gains(U, 1)[g]
+                m0, m1 = (np.bincount(b, y0) / nb)[b], (np.bincount(b, y1) / nb)[b]
+                rv = np.mean((y0 - y0.mean()) * (y1 - y1.mean()))
+                rvb = np.mean((m0 - m0.mean()) * (m1 - m1.mean()))
+                r[g] = {"rv": float(rv), "rv_between": float(rvb), "share": float(rvb / rv)}
+            G0 = gains(U, 0)
+            p12 = (np.bincount(b, G0["g12"]) / nb)[b]
+            p23 = (np.bincount(b, G0["g23"]) / nb)[b]
+            c1, c2, c3 = U["ce1_s1"], U["ce2_s1"], U["ce3_s1"]
+            vals = {}
+            for f in FRACS:
+                o1, o3 = allocate(p12, p23, f, U["N"])        # block means tie within a block: whole blocks move
+                dl = np.zeros(U["N"])
+                dl[o1], dl[o3] = c2[o1] - c1[o1], c2[o3] - c3[o3]
+                vals[f"{f:.3f}"] = boot_ci(U, dl)
+            best = max(vals, key=lambda k: vals[k][0])
+            r["block_oracle_value"] = vals
+            r["block_oracle_best"] = {"f": best, "value": vals[best]}
+            out[f"{m}|{st}"] = r
+            P(f"{m} {st}: between share g12 {r['g12']['share']:.4f} g23 {r['g23']['share']:.4f} "
+              f"g13 {r['g13']['share']:.4f}; block oracle best f {best}: {vals[best][0]:+.5f} "
+              f"[{vals[best][1]:+.5f}, {vals[best][2]:+.5f}]")
+    (OUT / "blockshare.json").write_text(json.dumps(out, indent=1))
+    return 0
+
 # ============================================================================================ main
 
 def main():
@@ -1160,6 +1199,7 @@ def main():
     sp.add_parser("selftest")
     sp.add_parser("check3")
     sp.add_parser("report")
+    sp.add_parser("blockshare")
     a = ap.parse_args()
     if a.cmd == "capture":
         return cmd_capture(a)
@@ -1171,6 +1211,8 @@ def main():
         return cmd_check3(a)
     if a.cmd == "report":
         return cmd_report(a)
+    if a.cmd == "blockshare":
+        return cmd_blockshare(a)
 
 
 if __name__ == "__main__":
