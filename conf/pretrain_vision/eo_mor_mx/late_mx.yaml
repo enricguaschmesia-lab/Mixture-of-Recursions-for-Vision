@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM LATE-mx (MoR router inputs, session router-attn, 2026-12-15): A-mx whose router reads the state AFTER pass 1
+# (eo/routing/late_route.py) instead of the state entering it. Pass 1 runs over every position whatever the router
+# says, so it is computed once before the router and replayed: no extra compute. The router (arm A's MLP), gate,
+# balancing and z terms and the packing of passes 2 and 3 are A's. The diff from a_mx IN FULL: mor.token.route_after 1.
+# Notes: /data/enric/reports/paper_c/mor_router_inputs/notes/router-attn.md
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  token:
+    route_after: 1
