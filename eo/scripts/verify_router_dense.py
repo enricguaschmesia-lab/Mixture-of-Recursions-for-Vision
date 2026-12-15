@@ -62,7 +62,7 @@ sys.path.insert(0, str(REPO / "eo/scripts"))
 
 HEAD_ROUTER_BLOB = "9652396cf44f454188bdc9fe1912f54337121aa4"     # model/mor_model/token_choice_router.py at 8d09b4e
 HEAD_CT_REV = "8d09b4e"
-SMOKE = Path("/data/enric/runs/pretrain/mor_router_inputs/router-dense/rd_smoke_dense_mx")
+SMOKES = Path("/data/enric/runs/pretrain/mor_router_inputs/router-dense")   # rd_smoke_<arm>, make_smoke.sh ARMS=<arm>
 A_SMOKE = Path("/data/enric/runs/pretrain/mor_mx/m6/m6_a_mx")
 TMP = Path("/data/enric/tmp/mor_router_inputs/router-dense")
 RESULTS = []
@@ -450,6 +450,7 @@ def ckpt_sd(ck):
 
 @guarded
 def rd5():
+    SMOKE = SMOKES / f"rd_smoke_{ARM.split('/')[-1]}"
     log = SMOKE / "pretrain.log"
     lines = [json.loads(l) for l in (SMOKE / "depth_shares.jsonl").read_text().splitlines()]
     hdr, rows = lines[0]["header"], [l for l in lines[1:] if "step" in l]
@@ -471,7 +472,7 @@ def rd5():
     a1 = router_sd(A_SMOKE / "checkpoint-1")
     record("RD5_smoke", any(not torch.equal(a1[k], a1[k]) for k in a1), {"A_ckpt1_vs_itself_moved": False}, control=True)
     # train and eval agree on checkpoint-2
-    m, _ = build("eo_mor_mx/dense_mx")
+    m, _ = build(ARM)
     sd = ckpt_sd(SMOKE / "checkpoint-2")
     missing, unexpected = m.load_state_dict(sd, strict=False)
     tied = [k for k in missing if k != "lm_head.weight"]
