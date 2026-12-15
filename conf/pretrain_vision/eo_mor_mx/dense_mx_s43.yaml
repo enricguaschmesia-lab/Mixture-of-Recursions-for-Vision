@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM DENSE-mx, seed 43. The diff from dense_mx IN FULL: a_mx_s43's diff from a_mx (seed 43, thread1.replay.record null).
+defaults:
+  - dense_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null
