@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM DENSE-LATE-mx — MoR router inputs, router-dense's arm (b) (2026-12-15): dense_mx's signal (the exact marginal over
+# the nested exits, gating one, the compute price at a hard body mean of 2.0) on router-attn's LATE input (the router
+# reads the state after pass 1, eo/routing/late_route.py). Seed 42. The diff from dense_mx IN FULL: mor.token.route_after 1
+# (late_mx's one key against a_mx). Against LATE-mx: dense_mx's three keys. Notes:
+# /data/enric/reports/paper_c/mor_router_inputs/notes/router-dense.md.
+defaults:
+  - dense_mx
+  - _self_
+
+mor:
+  token:
+    route_after: 1

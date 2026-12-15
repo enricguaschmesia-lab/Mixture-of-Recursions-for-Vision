@@ -3,7 +3,9 @@
 over the nested exits (eo/routing/dense_exits.py, the exploration in model/mor_model/token_choice_router.py, the
 trainer's _dense_*). `.venv`, CPU, fp32. Every check ships with a deliberately broken control that must fail it.
 
-    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_router_dense.py --out <dir>/gate.json [--only RD1,RD3]
+    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_router_dense.py --out <dir>/gate.json [--only RD1,RD3] [--arm ...]
+    --arm eo_mor_mx/dense_late_mx (arm (b), late routing): RD2-RD4 on that arm, and RD1's dense check against late_mx
+    under gating one built by this tree (HEAD's file has no late routing)
     (RD5 needs the smoke: /data/enric/reports/paper_c/mor_router_inputs/runs/router-dense/make_smoke.sh)
 
   RD1 Off: bit for bit. A-mx, R-mx (seeded draw), U2-mx (its table) and K-mx (KV sharing) built by this tree and by
@@ -59,6 +61,7 @@ SMOKE = Path("/data/enric/runs/pretrain/mor_router_inputs/router-dense/rd_smoke_
 A_SMOKE = Path("/data/enric/runs/pretrain/mor_mx/m6/m6_a_mx")
 TMP = Path("/data/enric/tmp/mor_router_inputs/router-dense")
 RESULTS = []
+ARM = "eo_mor_mx/dense_mx"
 
 
 def record(name, ok, detail, control=False):
@@ -175,8 +178,12 @@ def rd1():
                 detail[f"{s}_train_terms_equal"] = e
                 eq &= e
         record(f"RD1_off_bitwise_{arm}", eq, detail)
-    mine, _ = build("eo_mor_mx/dense_mx")
-    ref, _ = build("eo_mor_mx/dense_mx", head=True)
+    mine, _ = build(ARM)
+    if ARM == "eo_mor_mx/dense_mx":
+        ref, _ = build(ARM, head=True)
+    else:                                 # late routing: no HEAD file has it; late_mx at gating one, this tree
+        import verify_mor_mx as V
+        ref, _ = V._model(V._compose("eo_mor_mx/late_mx", ["mor.token.gating=one"]), seed=0)
     eq = same_sd(mine, ref) and all(torch.equal(fwd(mine, mb, "d"), fwd(ref, mb, "d")) for _, mb in batches())
     record("RD1_dense_unexplored_bitwise", eq, {"equal": eq})
     a_ref, _ = build("a_mx", head=True)
@@ -257,7 +264,7 @@ def scored(m, ctx, mb, self_key=True):
 # ====================================================================================================== RD2
 @guarded
 def rd2():
-    m, _ = build("eo_mor_mx/dense_mx", seed=3)
+    m, _ = build(ARM, seed=3)
     ok, det, ctl = True, {}, 0.0
     for s, mb in batches():
         plain, top0, _ = train_forward(m, mb)
@@ -276,7 +283,7 @@ def rd2():
 # ====================================================================================================== RD3
 @guarded
 def rd3():
-    m, _ = build("eo_mor_mx/dense_mx", seed=3)
+    m, _ = build(ARM, seed=3)
     lay = mor_layer(m)
     worst, det, ctl_self, ctl_vis, n_chk = 0.0, {}, 0.0, 0.0, 0
     for s, mb in batches():
@@ -333,7 +340,7 @@ def grads(m, loss, names=None):
 def rd4():
     from eo.routing import dense_exits as DE
     s, mb = batches()[0]
-    m, cfg = build("eo_mor_mx/dense_mx", seed=3)
+    m, cfg = build(ARM, seed=3)
     lay = mor_layer(m)
     m.train()
     lay.eo_dense_explore = explore_for(mb)
@@ -447,7 +454,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--only", default="")
+    ap.add_argument("--arm", default=ARM)
     a = ap.parse_args()
+    globals()["ARM"] = a.arm
     torch.set_num_threads(int(__import__("os").environ.get("OMP_NUM_THREADS", "3")))
     import verify_mor_mx as V
     V._env()
@@ -456,7 +465,7 @@ def main():
         CHECKS[c]()
     main_ok = all(r["ok"] for r in RESULTS if not r["control"])
     ctl_fail = all(not r["ok"] for r in RESULTS if r["control"])
-    doc = {"checks": RESULTS, "pass": bool(main_ok and ctl_fail), "every_control_fails": bool(ctl_fail),
+    doc = {"arm": ARM, "checks": RESULTS, "pass": bool(main_ok and ctl_fail), "every_control_fails": bool(ctl_fail),
            "head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO), text=True).strip(),
            "dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=str(REPO), text=True).strip())}
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
