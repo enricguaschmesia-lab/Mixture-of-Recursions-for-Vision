@@ -26,12 +26,13 @@ trainer's _dense_*). `.venv`, CPU, fp32. Every check ships with a deliberately b
                                      | (b) the explored positions visible as keys (RD2's control): both miss at some exit
   RD4 On: the router's gradient is the marginal's. (a) the LM loss gives the router no gradient under gating one;
       (b) the marginal's gradient on the router's logits is pi - posterior (posterior_d = pi_d p_d / sum pi p), checked
-      through the router's parameters against a hand backward of sum(logits * (pi - posterior)) / n; (c) the marginal
-      gives no gradient to the scored path (the recursion blocks, the last layer, the norm: p_d is held fixed); what it
-      does reach besides the router is listed (layer 0 and the embeddings, through the router's input, as A's terms); (d) the full micro-batch loss (LM +
+      through the router's parameters against a hand backward of sum(logits * (pi - posterior)) / n; (c) p_d is held fixed:
+      with the router's input cut (detached), the marginal gives no gradient outside the router; without the cut it
+      reaches what the router's input depends on (layer 0 and the embeddings; under late routing also pass 1's shared
+      block), as each arm's router terms do: listed, with its gradient norm against the LM loss's there; (d) the full micro-batch loss (LM +
       price * soft depth + marginal + z) gives the router exactly the gradient of price * soft + marginal + z.
                                      | (a) A-mx (gating weighted): the LM loss reaches the router; (b) the hand backward
-                                     | with the exits permuted (p_{d+1}) differs
+                                     | with the exits permuted (p_{d+1}) differs; (c) the input not cut: the marginal reaches upstream
   RD5 The smoke (2 updates, fp32, mx_cpu_smoke's overrides): exit 0; finite loss; a depth-shares line per update with
       ct (hard mean, price) and dense (n > 0, check <= 1e-4, marginal finite); the router's parameters moved between
       checkpoint-1 and -2; compute_target.json at both. Train and eval agree: on checkpoint-2, the eval-mode forward
@@ -370,14 +371,32 @@ def rd4():
         return max(float((a[k] - b[k]).abs().max()) / max(float(b[k].abs().max()), 1e-30) for k in rp)
     rb, rperm = rel(g_mg, g_hand), rel(g_perm, g_hand)
     nonzero = max(float(g_mg[k].abs().max()) for k in rp)
-    # (c) p_d held fixed: no gradient through the scored path (the recursion blocks, the last layer, the norm). The
-    # router's input (layer 0's output) carries the router's terms into layer 0 and the embeddings, as A's do.
-    last = len(m.model.layers) - 1
-    scored_path = [k for k in g_mg if k not in rp and (k.startswith("model.layers.1.") or
-                                                        k.startswith(f"model.layers.{last}.") or k.startswith("model.norm") or k.startswith("lm_head"))]
-    body_none = bool(scored_path) and all(g_mg[k] is None or float(g_mg[k].abs().max()) == 0.0 for k in scored_path)
-    upstream = sorted({k.split(".")[0] + "." + k.split(".")[1] + ("." + k.split(".")[2] if k.startswith("model.layers") else "")
-                       for k, v in g_mg.items() if k not in rp and v is not None and float(v.abs().max()) > 0})
+    # (c) p_d held fixed: with the router's input cut (detached by a pre-hook), the marginal gives no gradient outside the
+    # router. Without the cut it reaches what the router's input depends on: layer 0 and the embeddings for A's input,
+    # also pass 1's shared block under late routing (arm (b)), as each arm's router terms do. That path is described
+    # (which tensors, and its gradient norm against the LM loss's there), not gated; the cut-free run is the control.
+    def nz(g, k):
+        return g[k] is not None and float(g[k].abs().max()) > 0
+    upstream = sorted({".".join(k.split(".")[:3] if k.startswith("model.layers") else k.split(".")[:2])
+                       for k in g_mg if k not in rp and nz(g_mg, k)})
+    reached = [k for k in g_mg if k not in rp and nz(g_mg, k)]
+    def gnorm(g, ks):
+        return float(sum(float(g[k].float().pow(2).sum()) for k in ks if g[k] is not None) ** 0.5)
+    by_group = {}
+    for grp in upstream:
+        ks = [k for k in reached if k.startswith(grp + ".") or k == grp]
+        by_group[grp] = {"marginal": gnorm(g_mg, ks), "lm": gnorm(g_lm, ks)}
+    hk = lay.mor_router.register_forward_pre_hook(lambda _m, a_: (a_[0].detach(),) + tuple(a_[1:]))
+    try:
+        lay.eo_dense_explore = explore_for(mb)
+        m(**inputs(mb), labels=mb["labels"])
+        lay.eo_dense_explore = None
+        ctx_c, lay.eo_dense_out = lay.eo_dense_out, None
+        g_cut = grads(m, DE.score(m, ctx_c, mb["labels"])["loss"])
+    finally:
+        hk.remove()
+    outside = [k for k in g_cut if k not in rp and nz(g_cut, k)]
+    body_none = not outside and any(nz(g_cut, k) for k in rp)
     # (d) the full loss's router gradient = price * soft + marginal + z
     price = 0.37
     m.train()
@@ -403,8 +422,9 @@ def rd4():
     m.eval()
     record("RD4_router_gradient_is_marginal", lm_none and rb <= 1e-5 and nonzero > 0 and body_none and rd <= 1e-6,
            {"lm_grad_to_router_zero": lm_none, "marginal_vs_pi_minus_posterior_rel": rb, "router_grad_max": nonzero,
-            "marginal_grad_on_scored_path_zero": body_none, "scored_path_tensors": len(scored_path),
-            "marginal_grad_reaches": upstream, "full_vs_price_marginal_z_rel": rd,
+            "input_cut_marginal_grad_outside_router": outside[:8], "input_cut_zero_outside_router": body_none,
+            "marginal_grad_reaches": upstream, "input_path_grad_norms_marginal_vs_lm": by_group,
+            "full_vs_price_marginal_z_rel": rd,
             "soft_body_mean": float(soft), "body_positions": float(cnt), "explored": n})
     # controls: A-mx's gate gives the router an LM gradient; the permuted exits give another gradient
     a, _ = build("a_mx", seed=3)
@@ -415,6 +435,7 @@ def rd4():
     a.eval()
     record("RD4_router_gradient_is_marginal", a_lm == 0.0, {"A_mx_lm_grad_to_router_max": a_lm}, control=True)
     record("RD4_router_gradient_is_marginal", rperm <= 1e-5, {"permuted_exits_rel": rperm}, control=True)
+    record("RD4_router_gradient_is_marginal", not reached, {"input_not_cut_reaches": upstream}, control=True)
 
 
 # ====================================================================================================== RD5
