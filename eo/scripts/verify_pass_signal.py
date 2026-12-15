@@ -8,7 +8,8 @@ eo_pass_adalayernorm; model/base_model/modeling_llama.py, the 4 multiplies), arm
 
 Models are the arms' own (verify_mor_mx._model) at a tiny width (hidden 32, the full 85,680 ids) for PS1-PS3 and PS5,
 at full width for PS4. Batches: the first PASTIS and the first single-stream micro-batch of A-mx's mixture under the CPU
-smoke's overrides, 2 rows, cut to 640 positions (cached in TMP/batches.pt, so HEAD's tree reads the same tensors).
+smoke's overrides, 2 rows, cut to 640 positions (PASTIS its last 640, where its labelled map cells are; the single
+stream its first), cached in TMP/batches.pt, so HEAD's tree reads the same tensors. Every training term must be finite.
 
   PS1 Feature off, bit for bit against HEAD (BASE_COMMIT, exported by git archive; this script runs there with
       --dump). A-mx, R-mx (seeded draw), U2-mx (its table, keyed) and K-mx (KV sharing), each built at seed 0 in both
@@ -90,7 +91,10 @@ def batches():
         for s in ("pastis", "single"):
             i = int(np.flatnonzero(ds.schedule.codes == TM.STREAMS.index(s))[0])
             mb = head(ds[i], 2)
-            out.append((s, {k: v[:, :L_CUT].contiguous() for k, v in mb.items()}))
+            cut = slice(-L_CUT, None) if s == "pastis" else slice(0, L_CUT)     # PASTIS's labels are its map cells, last
+            mb = {k: v[:, cut].contiguous() for k, v in mb.items()}
+            assert int((mb["labels"] != -100).sum()) > 100, (s, int((mb["labels"] != -100).sum()))
+            out.append((s, mb))
         TMP.mkdir(parents=True, exist_ok=True)
         torch.save(out, p)
     return torch.load(p, weights_only=False)
@@ -194,7 +198,8 @@ def ps1():
             d[f"{s}_grads_equal"] = eq_dicts(a[s]["grads"], b[s]["grads"])
             d[f"{s}_n_grads"] = len(a[s]["grads"])
             d[f"{s}_terms"] = [float(x) for x in a[s]["terms"]]
-        ok = all(v for k, v in d.items() if k.endswith("_equal")) and all(d[f"{s}_n_grads"] > 0 for s, _ in batches())
+        ok = (all(v for k, v in d.items() if k.endswith("_equal")) and all(d[f"{s}_n_grads"] > 0 for s, _ in batches())
+              and all(np.isfinite(d[f"{s}_terms"]).all() for s, _ in batches()))
         record(f"PS1_off_bitwise_{arm}", ok, d)
     record("PS1_head_tree", here != head_src and all(str(t) in f for f in files),
            {"head_router_differs_from_this_tree": here != head_src, "head_modules": files})
@@ -241,12 +246,13 @@ def ps2():
             tg = ga.pop(KEY, None)
             d[f"{s}_logits_equal"] = torch.equal(la, lb)
             d[f"{s}_terms_equal"] = all(torch.equal(x, y) for x, y in zip(ta, tb))
+            d[f"{s}_terms"] = [float(x) for x in ta]
             d[f"{s}_shared_grads_equal"] = eq_dicts(ga, gb)
             ran = sorted({int(k) for k in range(3) if tg is not None and tg[k].abs().sum() > 0})
             d[f"{s}_table_grad_nonzero_passes"] = ran
             d[f"{s}_bf16_logits_equal"] = torch.equal(logits(pe, mb, torch.bfloat16), logits(base, mb, torch.bfloat16))
             ok &= (d[f"{s}_logits_equal"] and d[f"{s}_terms_equal"] and d[f"{s}_shared_grads_equal"]
-                   and d[f"{s}_bf16_logits_equal"] and len(ran) >= 2)
+                   and d[f"{s}_bf16_logits_equal"] and len(ran) >= 2 and np.isfinite(d[f"{s}_terms"]).all())
         record(f"PS2_init_identity_{pe_arm}", ok, d)
         with torch.no_grad():
             g = torch.Generator().manual_seed(7)
@@ -390,9 +396,9 @@ def ps5():
     opt = tr.create_optimizer()
     T = mor_layer(m).eo_pass_adalayernorm
     grp = [g["weight_decay"] for g in opt.param_groups if any(p is T for p in g["params"])]
-    q = "model.layers.1.self_attn.q_proj.weight"
+    q = next(n for n, _ in m.named_parameters() if n.endswith("self_attn.q_proj.weight"))
     record("PS5_no_weight_decay_on_table", KEY not in names and q in names and grp == [0.0],
-           {"table_in_decay_names": KEY in names, "q_proj_in_decay_names": q in names, "table_group_wd": grp})
+           {"table_in_decay_names": KEY in names, "q_proj": q, "q_proj_in_decay_names": q in names, "table_group_wd": grp})
 
     class Probe(torch.nn.Module):
         def __init__(self):
