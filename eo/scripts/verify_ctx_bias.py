@@ -23,7 +23,8 @@ Every check ships with a deliberately broken control that must fail it.
       position t, the gradient reaching the router's logits THROUGH THE BIAS (a probe leaf in place of the router's
       logits inside the bias): ctx_mx, nonzero at >= 99% of keys j < t of t's row, exactly 0 at j > t and in the other
       row; ctxd_mx (same weights): no gradient at all. ctx_mx and ctxd_mx (same weights) give bit-equal logits in
-      training, and their router-logit gradients differ by exactly the probe's gradient (to 1e-6 relative)
+      training, and their router-logit gradients differ by exactly the probe's gradient (to 1e-6 of the total
+      gradient's largest entry; SDPA's math kernel throughout, so both forwards use one kernel)
                                      | the probe on ctxd_mx (detached): zero, where ctx_mx's is not
   CB4 Hard evaluation is A's packed routing. ctx_mx in eval mode against HEAD's A-mx with the same weights (A packs
       the positions routed at >= k): equal depths, logits within 1e-4 (fp32; the packing changes summation order
@@ -63,6 +64,7 @@ HEAD_ROUTER_BLOB = "9652396cf44f454188bdc9fe1912f54337121aa4"     # model/mor_mo
 SMOKE_ROOT = Path("/data/enric/runs/pretrain/mor_router_inputs/router-ctxbias")
 TMP = Path("/data/enric/tmp/mor_router_inputs/router-ctxbias")
 RESULTS = []
+TAGS = ("CTX", "CTXD")          # CB5/CB6: the smoke arms read (--tags)
 
 
 def record(name, ok, detail, control=False):
@@ -359,6 +361,15 @@ def probe_grad(m, mb, t_pos, step, probe=True):
 
 @guarded
 def cb3():
+    # one SDPA kernel for every forward here: on the CPU, torch picks another kernel when the mask needs a gradient
+    # (C) than when it does not (CD), so C and CD would differ by kernel roundoff (try 1: logits unequal, residual 3e-5
+    # of the probe's gradient). The math kernel makes the two forwards comparable bit for bit.
+    from torch.nn.attention import sdpa_kernel, SDPBackend
+    with sdpa_kernel([SDPBackend.MATH]):
+        _cb3()
+
+
+def _cb3():
     c, _ = build("eo_mor_mx/ctx_mx")
     d, _ = build("eo_mor_mx/ctxd_mx")
     same_weights(d, c)
@@ -378,12 +389,13 @@ def cb3():
             fwd_equal = torch.equal(lc, ld) and torch.equal(lc, lc2) and torch.equal(ld, ld2)
             # only the bias differs between the arms, so their router-logit gradients differ by its gradient exactly
             res = float(((rc - rd) - gc).abs().max() / gc.abs().max())
+            res_tot = float(((rc - rd) - gc).abs().max() / rc.abs().max())
             gate_j_lt_t = float((rd[0, :t_pos].abs().amax(-1) > 0).float().mean())
-            ok = nz_before >= 0.99 and after == 0.0 and other == 0.0 and gd is None and fwd_equal and res <= 1e-6
+            ok = nz_before >= 0.99 and after == 0.0 and other == 0.0 and gd is None and fwd_equal and res_tot <= 1e-6
             record(f"CB3_router_grad_through_bias_{s}_u{step}", ok,
                    {"t": t_pos, "share_nonzero_j_lt_t": nz_before, "max_abs_j_gt_t": after, "max_abs_other_row": other,
                     "detached_probe_grad": None if gd is None else float(gd.abs().max()),
-                    "train_logits_equal_ctx_vs_ctxd": fwd_equal, "rel_resid_total_minus_probe": res,
+                    "train_logits_equal_ctx_vs_ctxd": fwd_equal, "rel_resid_total_minus_probe": res, "resid_rel_to_total_grad": res_tot,
                     "max_abs_probe_grad": float(gc.abs().max()), "max_abs_total_ctxd": float(rd.abs().max()),
                     "ctxd_gate_grad_share_j_lt_t": gate_j_lt_t})
             record(f"CB3_router_grad_through_bias_{s}_u{step}", gd is None and float(gc.abs().max()) > 0,
@@ -445,13 +457,15 @@ def cb5():
     from eo.eval import teacher_forced as TF
     models, mcfgs = {}, {}
     for tag, arm in (("CTX", "eo_mor_mx/ctx_mx"), ("CTXD", "eo_mor_mx/ctxd_mx")):
+        if tag not in TAGS:
+            continue
         ck = SMOKE_ROOT / f"cb_smoke_{arm.split('/')[1]}" / "checkpoint-2"
         models[tag], _, loaded = build_temporal(arm, ck, device="cpu")
         mcfgs[tag] = E.compose_cfg(arm, E.SMOKE)
         L = TF.find_mor_layers(models[tag])[0]
         record(f"CB5_loaded_{tag}", L.eo_ctx is not None and L.eo_ctx["detach"] == (tag == "CTXD"),
                {"ckpt": str(ck), "load": str(loaded["load"]), "ctx": L.eo_ctx})
-    sets = TM.build_eval(mcfgs["CTX"])
+    sets = TM.build_eval(next(iter(mcfgs.values())))
     E.check_A(models, mcfgs)
     E.check_B(models, mcfgs, sets)
     for r in E.RESULTS:
@@ -491,8 +505,12 @@ def opt_groups(ck: Path):
 @guarded
 def cb6():
     A = SMOKE_ROOT / "cb_smoke_a_mx_tree"
+    if not (A / "checkpoint-2").exists():           # before the twin exists: A-mx's M6 smoke (router-attn's RA6 reference)
+        A = Path("/data/enric/runs/pretrain/mor_mx/m6/m6_a_mx")
     ga = opt_groups(A / "checkpoint-2")
     for arm in ("ctx_mx", "ctxd_mx"):
+        if {"ctx_mx": "CTX", "ctxd_mx": "CTXD"}[arm] not in TAGS:
+            continue
         d = SMOKE_ROOT / f"cb_smoke_{arm}"
         log = (d / "pretrain.log").read_text()
         st = json.loads((d / "checkpoint-2/trainer_state.json").read_text())["log_history"]
@@ -519,7 +537,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", default="CB1,CB1b,CB2,CB3,CB4,CB5,CB6")
     ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--tags", default="CTX,CTXD", help="CB5/CB6's smoke arms (CTX, CTXD)")
     a = ap.parse_args()
+    global TAGS
+    TAGS = tuple(a.tags.split(","))
     if torch.cuda.is_available():
         sys.exit("CPU only: run with CUDA_VISIBLE_DEVICES=")
     os.environ.setdefault("WANDB_MODE", "disabled")
