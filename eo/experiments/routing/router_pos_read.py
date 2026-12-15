@@ -10,7 +10,7 @@ tasks: Read-1 item 3's unit (/data/enric/rcp_mormx/read1/read1_tasks.py), unchan
 thread1_mix.build_eval (single, temporal and its three subsets, ben, pastis, cloudsen12, kurosiwo), in its micro-batches,
 fp16 autocast, `eval_loss` = mean over micro-batches of the mean CE over labelled tokens, per label-frame class the CE
 and depth counts, and per micro-batch the mean CE (paired reads). Added, for the descriptive read (3.6): per set, the
-counts of the depth taken by (own_mod, own_row, own_col, block, tgt_mod, tgt_row, tgt_col) cell at every labelled
+counts of the depth taken by (own_mod, own_row, own_col, block, tgt_mod) cell (CELL_FEATURES) at every labelled
 position, from eo/train/router_inputs.features (any model: the features are the layout's, not the model's).
 Outputs <out>/<tag>_c<ckpt>_<set>.json and <tag>_c<ckpt>_<set>_cells.npz.
 
@@ -41,6 +41,9 @@ SETS = ("single", "temporal", "temporal_S2L2A", "temporal_S1GRD", "temporal_S2L2
         "kurosiwo")
 MAPS = ("pastis", "cloudsen12", "kurosiwo")
 REFS = ("A42", "A43", "R42", "R43", "U2", "V5")
+#: the joint kept for the descriptive read: the target's row and column follow from the own row and column inside a block
+#: (k -> k + 1), and at a BO they are (0, 0) with tgt_mod naming the block, so these five carry nearly all seven
+CELL_FEATURES = ("own_mod", "own_row", "own_col", "block", "tgt_mod")
 
 
 # ================================================================================================================ tasks
@@ -72,7 +75,7 @@ def cmd_tasks(a):
     if layer is not None:
         layer.register_forward_hook(lambda _m, _i, out: grabbed.append(out.token_expert_indices.detach()))
     a.out.mkdir(parents=True, exist_ok=True)
-    shape = tuple(RI.SIZES[f] for f in RI.FEATURES) + (3,)
+    shape = tuple(RI.SIZES[f] for f in CELL_FEATURES) + (3,)
     print(f"{a.tag} {ck} card {name} router_inputs {getattr(layer, 'mor_router_in', None) is not None}", flush=True)
     for sname in a.sets.split(","):
         tag = f"{a.tag}_c{step}_{sname}"
@@ -119,7 +122,7 @@ def cmd_tasks(a):
                     dep_c[:, k] += (onehot & d.eq(k).unsqueeze(-1)).sum((0, 1)).cpu().numpy()
                 f = RI.features(inputs["input_ids"], int(model.config.vocab_size))
                 flat = torch.zeros_like(d)
-                for fn in RI.FEATURES:
+                for fn in CELL_FEATURES:
                     flat = flat * RI.SIZES[fn] + f[fn][:, :-1]
                 flat = flat * 3 + d
                 cells += torch.bincount(flat[valid], minlength=cells.size).cpu().numpy()
@@ -132,7 +135,7 @@ def cmd_tasks(a):
                            for c in range(NC) if n_c[c]},
                "mb_mean": mb_mean, "mb_n": mb_n, "seconds": round(time.time() - t1)}
         if layer is not None:
-            np.savez_compressed(a.out / f"{tag}_cells.npz", cells=cells.reshape(shape), features=np.array(RI.FEATURES))
+            np.savez_compressed(a.out / f"{tag}_cells.npz", cells=cells.reshape(shape), features=np.array(CELL_FEATURES))
         (a.out / f"{tag}.json").write_text(json.dumps(res) + "\n")
         print(f"{sname}: eval_loss {res['eval_loss']:.4f} token {res['ce_token_mean']:.4f} n {res['n_tokens']} "
               f"({nmb} mb, {res['seconds']} s)", flush=True)
@@ -289,6 +292,44 @@ def cmd_read(a):
     print("\n".join(lines))
 
 
+def cmd_cells(a):
+    """Descriptive (notes 3.6, no verdict): per unit and set, from the depth counts by feature cell, the share of the depth
+    variance (depth 1..3 as a number) explained by the cell means of own_mod alone, of (own_mod, tgt_mod), and of all five
+    CELL_FEATURES; and the share of positions at their own_mod's majority depth (how far depth is a per-modality table)."""
+    rows = []
+    F = CELL_FEATURES
+    for tag in a.tags.split(","):
+        for s in a.sets.split(","):
+            p = OUT / "tasks" / f"{tag}_c{a.ckpt}_{s}_cells.npz"
+            if not p.exists():
+                continue
+            c = np.load(p)["cells"].astype(np.float64)              # (*features, 3)
+            dep = np.arange(1, 4, dtype=np.float64)
+            n = c.sum()
+            mean = (c * dep).sum() / n
+            tot = (c * (dep - mean) ** 2).sum()
+
+            def r2(keep):
+                ax = tuple(i for i in range(len(F)) if F[i] not in keep)
+                m = c.sum(axis=ax) if ax else c                    # (*kept, 3)
+                cnt = m.sum(-1)
+                mu = np.where(cnt > 0, (m * dep).sum(-1) / np.maximum(cnt, 1), 0.0)
+                within = (m * (dep - mu[..., None]) ** 2).sum()
+                return float(1 - within / tot) if tot > 0 else float("nan")
+            om = c.sum(axis=tuple(range(1, len(F))))         # (own_mod, 3)
+            table = float(om.max(-1).sum() / n)
+            rows.append({"tag": tag, "set": s, "n": int(n), "mean_depth": mean,
+                         "share": (c.sum(axis=tuple(range(len(F)))) / n).round(4).tolist(),
+                         "r2_own_mod": r2({"own_mod"}), "r2_own_tgt_mod": r2({"own_mod", "tgt_mod"}),
+                         "r2_all": r2(set(F)), "table_share": table})
+    (OUT / f"cells_c{a.ckpt}.json").write_text(json.dumps(rows, indent=1))
+    print("| unit | set | n | depth shares | R2 own_mod | R2 own+tgt mod | R2 all 5 | at own_mod's majority |")
+    print("|---|---|---|---|---|---|---|---|")
+    for r in rows:
+        print(f"| {r['tag']} | {r['set']} | {r['n']:,} | {r['share']} | {r['r2_own_mod']:.3f} | {r['r2_own_tgt_mod']:.3f} | "
+              f"{r['r2_all']:.3f} | {r['table_share']:.3f} |")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -302,8 +343,12 @@ def main():
     t.add_argument("--limit", type=int, default=0)
     r = sub.add_parser("read")
     r.add_argument("--runs", default="A42cc,P1_42,P0_42,P1_43")
+    c = sub.add_parser("cells")
+    c.add_argument("--tags", default="A42cc,P1_42,P0_42,P1_43")
+    c.add_argument("--sets", default=",".join(SETS))
+    c.add_argument("--ckpt", type=int, default=3300)
     a = ap.parse_args()
-    {"tasks": cmd_tasks, "read": cmd_read}[a.cmd](a)
+    {"tasks": cmd_tasks, "read": cmd_read, "cells": cmd_cells}[a.cmd](a)
 
 
 if __name__ == "__main__":
