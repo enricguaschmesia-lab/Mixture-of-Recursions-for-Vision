@@ -110,7 +110,9 @@ def main():
         scr = {}
         for m in ("pooled", "single"):
             e, n = m1[f"3300/{m}"], N[42][3300][m]
-            scr[m] = {"vsR": r4(n) < r4((e["R42"] + e["R43"]) / 2 - e["gap_R"]),
+            scr[m] = {"thresholds": {"R": (e["R42"] + e["R43"]) / 2 - e["gap_R"], "A": (e["A42"] + e["A43"]) / 2 - e["gap_A"],
+                                     "U": e["U2"] - e["gap_A"]}, "D42": n,
+                      "vsR": r4(n) < r4((e["R42"] + e["R43"]) / 2 - e["gap_R"]),
                       "vsA": r4(n) < r4((e["A42"] + e["A43"]) / 2 - e["gap_A"]),
                       "vsU": r4(n) < r4(e["U2"] - e["gap_A"])}
         m5 = mm[42]["M5"]
@@ -150,9 +152,10 @@ def main():
     res["m2"] = m2
 
     # verdicts (§3.4)
+    # M1, M3, M4 and M5 decide H-learn / H-worth (§3.4); M2's per-task verdict needs the units and is read apart
     v = {}
-    have_units = all(f"dA{s}" in m2[t][c] for t in K.SETS for c in SAVES for s in ok)
-    if ok and have_units:
+    have_units = bool(ok) and all(f"dA{s}" in m2[t][c] for t in K.SETS for c in SAVES for s in ok)
+    if ok:
         beats = lambda key, gap: {m: all(m1[f"{c}/{m}"][f"{key}{s}"] < -m1[f"{c}/{m}"][gap] for c in SAVES for s in ok)
                                   for m in ("pooled", "single")}
         late = {s: mm[s]["M3"]["1651-3300"]["mean"] for s in ok}
@@ -161,10 +164,11 @@ def main():
               and all(late[s] is not None and late[s] <= 2.05 for s in ok) for m in ("pooled", "single")}
         v["m1_beats_R"], v["m1_beats_A"], v["m1_beats_U2"] = beats("d_R", "gap_R"), beats("d_A", "gap_A"), bU
         v["late_hard_mean"], v["on_compute"] = late, on_compute
-        v["m2"] = {t: {"vs_A": K.verdict([m2[t][c][f"dA{s}"] for c in SAVES for s in ok],
-                                         [m2[t][c]["gap_A"] for c in SAVES for s in ok]),
-                       "vs_R": K.verdict([m2[t][c][f"dR{s}"] for c in SAVES for s in ok],
-                                         [m2[t][c]["gap_R"] for c in SAVES for s in ok])} for t in K.SETS}
+        v["m2"] = ({t: {"vs_A": K.verdict([m2[t][c][f"dA{s}"] for c in SAVES for s in ok],
+                                          [m2[t][c]["gap_A"] for c in SAVES for s in ok]),
+                        "vs_R": K.verdict([m2[t][c][f"dR{s}"] for c in SAVES for s in ok],
+                                          [m2[t][c]["gap_R"] for c in SAVES for s in ok])} for t in K.SETS}
+                   if have_units else "units missing")
         fits = {s: mm[s]["M4"]["fit"]["mean"] > 0 and mm[s]["M4"]["fit"]["lo"] > 0
                 and mm[s]["M5"]["v_route"] >= mm[s]["M5"]["v_table"] - 0.002 for s in ok}
         table = {s: (mm[s]["U1_last330"] is not None and mm[s]["U1_last330"] >= 0.95) or abs(mm[s]["M5"]["v_token"]) < 0.002
@@ -185,8 +189,10 @@ def main():
         else:
             ans = f"not shown ({scope})"
         v["answer"] = ans
+        if not have_units:
+            v["answer"] += "; M2 not read (units missing)"
     else:
-        v["answer"] = "not read: " + ("no run counts" if not ok else "units missing")
+        v["answer"] = "not read: no run counts"
     res["verdict"] = v
 
     # markdown
