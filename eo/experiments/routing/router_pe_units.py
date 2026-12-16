@@ -12,7 +12,7 @@ A-PE, R-PE) and their references, on any card, at the model's own routing or wit
 router-ctxbias's router_ctx_units.py (8577cd0), itself router-attn's units, with these differences only: no --eval-tau;
 --force-depth D (B0 Step 6's forced-depth curve: every position, query and source, at D passes; a learned router through
 teacher_forced.install_learned_depth, a random one through install_random_depth with gate seed 0, a table model through
-its table's CDF made one-hot at D for every slot, so the table's draw and gate are its own); and the meta records the
+its draw replaced by D at every position, slotted or not, as router_info.py forces it; the gate is the table's own); and the meta records the
 pass-signal table's mean |delta| per pass; a random router unforced runs its own draw (M-A4c's R units). The statistic is mor_ma4d_kv.py's (M-A4c's routed arm): for each row of
 PASTIS (482), CloudSen12 (4,815) and KuroSiwo (1,000) in thread1_mix.build_eval's map sets, the mean CE of the 196
 map-cell predictions, torch.manual_seed(42) at each set's start. fp32, TF32 off. --check: the unit equals M-A4c's stored
@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import mor_ma4d_kv as K  # noqa: E402  (blocks_of, PATTERN, NC, SETS, boot, verdict, logged)
 
-MA4C = Path("/data/enric/reports/paper_c/mor_meeting/ma4c/units")
+MA4C = Path(os.environ.get("PE_MA4C", "/data/enric/reports/paper_c/mor_meeting/ma4c/units"))  # a job: its kit copy
 MA4D = Path("/data/enric/reports/paper_c/mor_meeting/ma4d/units")
 
 
@@ -69,10 +69,8 @@ def cmd_run(a):
         d = int(a.force_depth)
         if ov is not None:                                  # learned: DepthOverride force<d>, the gate the router's own
             ov = TF.install_learned_depth(model, d)
-        elif table is not None:                             # table: one-hot at d in every slot's CDF
-            c = layer.eo_table_cdf.clone()
-            c[:] = (torch.arange(c.shape[-1]) >= d - 1).to(c.dtype)
-            layer.eo_table_cdf = c
+        elif table is not None:                             # table: every position at d, slotted or not (router-info's
+            layer._eo_draw_depths = (lambda slot, seed, cdf, d=d: torch.full_like(slot, d - 1))  # force; slot -1 is 3)
         else:                                               # random: the forced draw, gate seed 0
             rf = TF.install_random_depth(model, d, seed=0)
     # a random router unforced: its own draw, under torch.manual_seed(42) at each set's start (M-A4c's R units)
