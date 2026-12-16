@@ -443,6 +443,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 f.write(_json.dumps({"header": hdr}) + "\n")
                 d["started"] = True
             row = {"step": int(self.state.global_step), "counts": acc.tolist()}
+            rt = d.pop("row_trigger", None)     # router-attn: mor.token.row_index batch (see the training forward)
+            if rt is not None:
+                row["row_trigger"] = rt
             if soft is not None:
                 row["soft"] = [round(float(v), 4) for v in soft.tolist()]
             if ct is not None and ct["last"] is not None:
@@ -1702,6 +1705,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 raise RuntimeError("the MoR layer counted no depths on a training forward")
             counts, layer.eo_depth_counts = layer.eo_depth_counts, None
             eo_depth["acc"] = counts if eo_depth["acc"] is None else eo_depth["acc"] + counts
+            # router-attn (2026-12-15): under mor.token.row_index batch the layer flags a forward where upstream's
+            # packed-row indexing would have misread; the update's line gets [flagged, micro-batches] as "row_trigger"
+            rt, layer.eo_row_trigger = getattr(layer, "eo_row_trigger", None), None
+            if rt is not None:
+                eo_depth["row_trigger"] = [eo_depth.get("row_trigger", [0, 0])[0] + int(bool(rt)),
+                                           eo_depth.get("row_trigger", [0, 0])[1] + 1]
             soft, layer.eo_soft_by_class = layer.eo_soft_by_class, None
             if soft is not None:
                 eo_depth["soft"] = soft if eo_depth["soft"] is None else eo_depth["soft"] + soft

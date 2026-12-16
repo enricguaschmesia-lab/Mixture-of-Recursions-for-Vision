@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM WU-mx, seed 43: R-mx 43's checkpoint-990 or -1980 continued under the learned router (see wu_mx.yaml). The diff
+# from a_mx_s43 IN FULL: mor.token.row_index batch. Against its source r_mx_s43: mor.rand_router and mor.token.row_index.
+defaults:
+  - a_mx_s43
+  - _self_
+
+mor:
+  token:
+    row_index: batch

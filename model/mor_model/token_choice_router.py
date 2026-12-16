@@ -52,6 +52,17 @@ class MoRLlamaDecoderLayer(nn.Module):
         if not cfg.mor.rand_router:
             self.mor_router = ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion).to(torch_dtype)
         
+        # EO (router-dense's fix, 2026-12-15; the same key and lines as its e2842e6 and router-attn's e250c20): upstream's
+        # loop reads a packed row's depths and gate weights by its PACKED index (top_expert_indices[i], weights[i]), but
+        # select_tokens_and_batch_with_padding skips rows with no token in a pass, so after an empty row every later row
+        # of passes 2-3 reads another row's. mor.token.row_index 'batch' reads them by the row's own index (batch_idx);
+        # 'packed' (the default, absent) keeps upstream's indexing, bit for bit. eo_row_trigger: True when this forward
+        # had such an empty row (upstream's indexing would misread); set only under 'batch'.
+        self.eo_row_index = str(self.cfg.mor.token.get("row_index", "packed") or "packed")
+        if self.eo_row_index not in ("packed", "batch"):
+            raise ValueError(f"mor.token.row_index {self.eo_row_index!r}: 'packed' (upstream) or 'batch'")
+        self.eo_row_trigger = None
+
         if self.cfg.mor.token.balancing == "loss_free":
             self.register_parameter("router_bias", torch.nn.Parameter(torch.zeros(self.num_recursion), requires_grad=False))
                 
@@ -378,6 +389,15 @@ class MoRLlamaDecoderLayer(nn.Module):
                         ent = -(logp.exp() * logp).sum(-1)
                         self.eo_router_entropy = ((ent * body).sum(), body.sum())
 
+        if self.eo_row_index == "batch":
+            with torch.no_grad():                # rows with no token in pass k >= 1 ahead of a row with one (realised depths)
+                trig = False
+                for k in range(1, self.num_recursion):
+                    has = (top_expert_indices >= k).any(-1)
+                    empty = torch.nonzero(~has).flatten()
+                    if empty.numel() and bool(has[int(empty[0]) + 1:].any()):
+                        trig = True
+                self.eo_row_trigger = trig
         for index, block in enumerate(self.block_list): 
                         
             if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
@@ -437,13 +457,14 @@ class MoRLlamaDecoderLayer(nn.Module):
                 
                 processed_indices = selected_seq_indices[i] 
                 processed_unpad_x = batched_x_processed[i, :processed_indices.numel()] 
-                processed_expert_indices = torch.gather(top_expert_indices[i], dim=0, index=processed_indices)
+                ri = batch_idx if self.eo_row_index == "batch" else i     # see __init__ (mor.token.row_index)
+                processed_expert_indices = torch.gather(top_expert_indices[ri], dim=0, index=processed_indices)
                 
                 finished_indices = torch.where(processed_expert_indices == index)[0]
                 finished_indices_in_total = processed_indices[finished_indices]
                 
                 finished_x = torch.gather(processed_unpad_x, dim=0, index=finished_indices.view(-1, 1).expand(-1, hidden_dim)) 
-                finished_w = torch.gather(weights[i], dim=0, index=finished_indices_in_total.view(-1, 1)) 
+                finished_w = torch.gather(weights[ri], dim=0, index=finished_indices_in_total.view(-1, 1)) 
                 finished_src = finished_x * finished_w if self.cfg.mor.token.get("gating", "weighted") == "weighted" else finished_x
             
                 final_x[batch_idx] = torch.scatter_add(

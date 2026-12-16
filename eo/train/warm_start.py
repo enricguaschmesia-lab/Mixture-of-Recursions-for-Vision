@@ -20,8 +20,20 @@ a COPY of the checkpoint into a new run directory that a learned-router run resu
   warm_start.json     what was done and checked, with the source files' SHA-256
 
 REFUSED: a source that is not a random-router MoR checkpoint, or is missing a resume file; target and source configs
-that differ in anything but `mor.rand_router` (and, for the compute target, its balancing mode and block); a key or
-shape that does not line up; an existing destination.
+that differ in anything but `mor.rand_router` (and, for the compute target, its balancing mode and block; and
+`mor.token.row_index: batch`, router-dense's forward fix, which holds no tensor); a key or shape that does not line up;
+an existing destination.
+
+THE MIXTURE (Paper C, 16 Dec, point 1: the warm-up rerun in the mixture cell, arms eo_mor_mx/wu_mx(_s43)). A run on
+Thread 1's mixture (dataset thread1_mix) resumes only a run directory that holds its data record, and a copied
+checkpoint only as a BRANCH (eo/train/branch.py's check_resume). So for such a target the copy is also made a branch:
+  temporal_data.json  the target's data settings, composed with the launch's site overrides (--override), which must
+                      equal the source run's record in everything but the site paths (the replay record's path and the
+                      tasks' data roots): same schedule, tasks, replay settings and seed, so the data order continues
+  branch.json         eo/train/branch.py's record, with the SHA-256 of the WARM files (the resume checks them), the LR
+                      check (the target's schedule at the source step equals the source's, from its training_args.bin)
+                      and the warm-start record; the trainer state's cadence must already equal the target config's
+All of it is checked before anything is written.
 
 Checks with controls: gate W35 in eo/scripts/verify_phase3.py. Runs in `.venv` (torch, the MoR model).
 
@@ -34,8 +46,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -49,6 +63,32 @@ COPIED = ("scheduler.pt", "scaler.pt", "rng_state.pth", "trainer_state.json", "t
 REQUIRED = ("pytorch_model.bin", "optimizer.pt", "scheduler.pt", "rng_state.pth", "trainer_state.json")
 #: The keys a target config may change against its source: the router, and the compute target's own.
 ALLOWED_DIFF = {"mor.rand_router"}
+#: router-dense's fix of upstream's packed-row indexing (2026-12-15): a forward key with no tensor, allowed when the target
+#: sets it to 'batch' (Paper C 16 Dec point 1: every new learned-router run in the mixture cell runs with it).
+ROW_DIFF = "mor.token.row_index"
+#: the data record's keys that may name a site's paths (thread1_mix's record keeps the launch's roots): the replay
+#: record's path, and the tasks' override lists, whose entries setting a data root (SITE_ROOTS) are the site's; every
+#: other entry of those lists must still be equal.
+SITE_DATA = re.compile(r"^(thread1\.replay\.record|(thread1\.)?tasks\.[A-Za-z0-9_]+\.overrides)$")
+SITE_ROOTS = ("ben.root=", "ben.dihedral=", "seg.root=")
+
+
+def _site_free(v):
+    return [x for x in v if not str(x).startswith(SITE_ROOTS)] if isinstance(v, list) else v
+
+
+def site_only_changes(a: Dict, b: Dict) -> Tuple[List[str], List[str]]:
+    """(site, other): the keys where data records a and b differ, split into the site's paths and the rest."""
+    from eo.train import branch as BR
+    fa, fb = BR._flat(a), BR._flat(b)
+    site, other = [], []
+    for k in sorted(set(fa) | set(fb)):
+        va, vb = fa.get(k, "<absent>"), fb.get(k, "<absent>")
+        if va == vb:
+            continue
+        ok = (SITE_DATA.match(k) is not None and (k.endswith("replay.record") or _site_free(va) == _site_free(vb)))
+        (site if ok else other).append(f"{k}: {va!r} -> {vb!r}")
+    return site, other
 COMPUTE_DIFF = {"mor.token.balancing", "mor.token.compute.target", "mor.token.compute.gain",
                 "mor.token.compute.proportional", "mor.token.compute.price_init",
                 "mor.token.compute.measure", "mor.token.compute.deadband",     # these two since 2026-11-16 (B1 Step 6)
@@ -94,6 +134,11 @@ def check_configs(src_cfg, tgt_cfg) -> Dict:
     from eo.train import compute_target as CT
     diff = config_diff(src_cfg, tgt_cfg)
     allowed = ALLOWED_DIFF | (COMPUTE_DIFF if CT.read_block(tgt_cfg) is not None else set())
+    if ROW_DIFF in diff:
+        if str(tgt_cfg.mor.token.get("row_index", "packed")) != "batch":
+            raise ValueError(f"{ROW_DIFF}: a warm start may set it to 'batch' only, not "
+                             f"{tgt_cfg.mor.token.get('row_index')!r}")
+        allowed = allowed | {ROW_DIFF}
     if not src_cfg.mor.rand_router or tgt_cfg.mor.rand_router:
         raise ValueError("the source config must be a random router and the target a learned one "
                          f"(rand_router {src_cfg.mor.rand_router} -> {tgt_cfg.mor.rand_router})")
@@ -160,8 +205,70 @@ def remap_optimizer(src_opt: Dict, src_groups: List[List[str]], tgt_groups: List
                                                               "tensors": j}
 
 
-def make_copy(source: Path, source_config: str, target_config: str, dest: Path, router_seed: int = None) -> Dict:
-    """Write the warm copy (see the module docstring). Returns the record also written to warm_start.json."""
+def is_mixture(cfg) -> bool:
+    return str(cfg.get("dataset", "")) == "thread1_mix"
+
+
+def mixture_precheck(source: Path, tgt_cfg, source_record: Path = None) -> Dict:
+    """The mixture's checks, before anything is written (module docstring, THE MIXTURE). Raises RuntimeError."""
+    from eo.data import thread1_mix as TM
+    from eo.train import branch as BR
+    step = BR.checkpoint_step(source)
+    rec_path = Path(source_record) if source_record is not None else source.parent / BR.DATA_RECORD
+    if not rec_path.is_file():
+        raise RuntimeError(f"{rec_path} missing: the source run's data record (temporal_data.json) is needed")
+    src_data = json.loads(rec_path.read_text())
+    settings = json.loads(json.dumps(TM.plan(tgt_cfg).settings))
+    changes = BR.data_changes(src_data, settings)
+    site, other = site_only_changes(src_data, settings)
+    if other:
+        raise RuntimeError(f"the target's data settings differ from the source run's record beyond the site paths: "
+                           f"{other[:6]}")
+    lr = BR.check_lr(source, tgt_cfg, step)
+    st = json.loads((source / BR.STATE).read_text())
+    if int(st.get("global_step", -1)) != step:
+        raise RuntimeError(f"{source / BR.STATE}: global_step {st.get('global_step')}, not {step}")
+    cad = {k: [st.get(k), int(tgt_cfg.get(k))] for k in BR.CADENCE}
+    bad = {k: v for k, v in cad.items() if v[0] is None or int(v[0]) != v[1]}
+    if bad:
+        raise RuntimeError(f"the source's trainer_state cadence differs from the target config's {bad}: HF would take "
+                           f"the source's on the resume")
+    init = None
+    if (source.parent / BR.INIT_RECORD).is_file():
+        init = source.parent / BR.INIT_RECORD
+    elif tgt_cfg.get("pretrain_init") is not None:
+        raise RuntimeError(f"the target names a pretrain_init but {source.parent} has no {BR.INIT_RECORD}")
+    return {"step": step, "settings": settings, "source_data": src_data, "source_record": str(rec_path),
+            "source_record_sha256": sha256(rec_path), "data_changes": changes, "site_changes": site, "lr": lr,
+            "cadence": cad, "init_record": None if init is None else str(init)}
+
+
+def mixture_write(source: Path, dest: Path, ck_dest: Path, pre: Dict, warm: Dict) -> Dict:
+    """Make the warm copy a branch the mixture's resume accepts: temporal_data.json and branch.json (hashing the warm
+    files), and the source's pretrain_init.json if it has one."""
+    from eo.train import branch as BR
+    (dest / BR.DATA_RECORD).write_text(json.dumps(pre["settings"], indent=2))
+    if pre["init_record"] is not None:
+        shutil.copy2(pre["init_record"], dest / BR.INIT_RECORD)
+    files = BR.checkpoint_files(ck_dest)
+    doc = {"tool": "eo/train/warm_start.py (a warm start is a branch: eo/train/branch.py's record)",
+           "created": time.strftime("%Y-%m-%d %H:%M:%S %Z"), "source_run": str(source.parent),
+           "source_checkpoint": source.name, "step": pre["step"],
+           "files_sha256": {f: sha256(ck_dest / f) for f in files},
+           "trainer_state_patched": {}, "trainer_state_sha256": sha256(ck_dest / BR.STATE), "lr": pre["lr"],
+           "cadence_equal": pre["cadence"], "source_data": pre["source_data"],
+           "source_data_record": pre["source_record"], "source_data_sha256": pre["source_record_sha256"],
+           "data": pre["settings"], "data_changes": pre["data_changes"], "site_changes_only": True,
+           "warm_start": {k: v for k, v in warm.items() if k != "router_keys"}}
+    (dest / BR.BRANCH).write_text(json.dumps(doc, indent=2) + "\n")
+    return {"branch": str(dest / BR.BRANCH), "data_record": str(dest / BR.DATA_RECORD),
+            "site_changes": pre["site_changes"], "lr": pre["lr"]}
+
+
+def make_copy(source: Path, source_config: str, target_config: str, dest: Path, router_seed: int = None,
+              overrides=(), source_record: Path = None) -> Dict:
+    """Write the warm copy (see the module docstring). Returns the record also written to warm_start.json.
+    `overrides`: the launch's own overrides (site roots, the replay record), composed into both configs."""
     from eo.train import compute_target as CT
     source, dest = Path(source), Path(dest)
     missing = [f for f in REQUIRED if not (source / f).is_file()]
@@ -170,8 +277,9 @@ def make_copy(source: Path, source_config: str, target_config: str, dest: Path, 
     ck_dest = dest / source.name
     if ck_dest.exists():
         raise RuntimeError(f"{ck_dest} exists: a warm copy is written once, never over another")
-    src_cfg, tgt_cfg = compose(source_config), compose(target_config)
+    src_cfg, tgt_cfg = compose(source_config, overrides), compose(target_config, overrides)
     diff = check_configs(src_cfg, tgt_cfg)
+    pre = mixture_precheck(source, tgt_cfg, source_record) if is_mixture(tgt_cfg) else None
     seed = int(tgt_cfg.seed) if router_seed is None else int(router_seed)
     state = torch.load(source / "pytorch_model.bin", map_location="cpu", weights_only=True)
     if any(ROUTER in k for k in state) or not any(".block_list." in k for k in state):
@@ -222,9 +330,15 @@ def make_copy(source: Path, source_config: str, target_config: str, dest: Path, 
            "source_tensors_identical": len(state), "optimizer": opt_rep,
            "compute_target": blk, "gate": "plain (the learned router's own probability), Enric 2026-11-15",
            "source_sha256": {f: sha256(source / f) for f in ("pytorch_model.bin", "optimizer.pt")},
-           "dest_sha256": {f: sha256(ck_dest / f) for f in ("pytorch_model.bin", "optimizer.pt")}}
-    (ck_dest / RECORD).write_text(json.dumps(rec, indent=1) + "\n")
+           "dest_sha256": {f: sha256(ck_dest / f) for f in ("pytorch_model.bin", "optimizer.pt")},
+           "overrides": list(overrides)}
     (dest / RECORD).write_text(json.dumps(rec, indent=1) + "\n")
+    if pre is not None:
+        # the mixture: warm_start.json stays out of the checkpoint, whose files branch.json hashes
+        rec["mixture"] = mixture_write(source, dest, ck_dest, pre, rec)
+        (dest / RECORD).write_text(json.dumps(rec, indent=1) + "\n")
+    else:
+        (ck_dest / RECORD).write_text(json.dumps(rec, indent=1) + "\n")
     return rec
 
 
@@ -235,8 +349,13 @@ def main(argv=None) -> int:
     ap.add_argument("--target-config", required=True, help="the learned arm, e.g. eo_terramesh/arm_a10cb3trnc_mor")
     ap.add_argument("--dest", type=Path, required=True, help="the new run directory (MOR_SAVE_DIR/pretrain/phase3/<id>)")
     ap.add_argument("--router-seed", type=int, default=None, help="the fresh router's init seed (default: the target's seed)")
+    ap.add_argument("--override", action="append", default=[],
+                    help="a launch override composed into both configs (site roots, the replay record); repeatable")
+    ap.add_argument("--source-data-record", type=Path, default=None,
+                    help="the source run's temporal_data.json (default: beside the source checkpoint)")
     a = ap.parse_args(argv)
-    rec = make_copy(a.source, a.source_config, a.target_config, a.dest, a.router_seed)
+    rec = make_copy(a.source, a.source_config, a.target_config, a.dest, a.router_seed, a.override,
+                    a.source_data_record)
     print(json.dumps({k: v for k, v in rec.items() if k not in ("router_keys",)}, indent=1))
     print(f"wrote {a.dest / a.source.name}; resume with: train_eo.sh --resume --run-id {a.dest.name} "
           f"--config {a.target_config}")

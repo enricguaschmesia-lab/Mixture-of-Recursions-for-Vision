@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM WU-mx — Devis' random-router warm-up, rerun in the mixture cell (Paper C, the meeting of 16 Dec, point 1; Paper B's
+# arm C, a hard switch): R-mx's checkpoint-990 or -1980 continued under arm A's learned router. The run is a resume of a
+# warm copy that eo/train/warm_start.py writes (every tensor and its Adam state carried, a fresh router, the LR schedule
+# and the data order continued); it never trains from step 0. The diff from a_mx IN FULL: mor.token.row_index batch
+# (router-dense's fix of upstream's packed-row indexing; each update's depth_shares.jsonl line carries row_trigger).
+# Against its source r_mx: mor.rand_router false and mor.token.row_index batch, the two keys warm_start allows.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  token:
+    row_index: batch
