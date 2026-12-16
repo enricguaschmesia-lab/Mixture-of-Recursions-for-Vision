@@ -22,7 +22,7 @@ import mor_ma4d_kv as K       # boot, verdict, logged, SETS
 W, P3 = Path("/data/enric/runs/mor_ma1_weights"), Path("/data/enric/runs/pretrain/phase3")
 REF_RUNS = {"A42": W / "mxa_m1_s42_20261208_0325", "A43": W / "mxa_m2_s43_20261208_1608",
             "R42": P3 / "mxr_m1_s42_20261208_1133", "R43": P3 / "mxr_m2_s43_20261208_2049",
-            "U2": P3 / "mxu2_m2_s42_20261208_1613"}
+            "U2": P3 / "mxu2_m2_s42_20261208_1613", "U2S43": P3 / "mxu2_m3_s43_20261215_2232"}
 MA4C = Path("/data/enric/reports/paper_c/mor_meeting/ma4c/units")
 SAVES = (1980, 3300)
 # §3.4: M1 noise units (gap_A at 3300, used at both saves), the span's seed gap, M2's gaps (ma4d/read.json)
@@ -87,7 +87,7 @@ def read(a):
         return {s: u[s][0] for s in K.SETS}
 
     M2 = {}
-    for pe, refs in (("U2PE42", ("U2",)), ("APE42", ("A42", "A43")), ("RPE42", ("R42", "R43"))):
+    for pe, refs in (("U2PE42", ("U2",)), ("U2PE43", ("U2S43",)), ("APE42", ("A42", "A43")), ("RPE42", ("R42", "R43"))):
         if not have(pe):
             continue
         for ref in refs:
@@ -105,7 +105,7 @@ def read(a):
             M2[f"{pe}-{ref}"] = T
     res["M2"] = M2
     M3 = {}
-    for tag in ("U2PE42", "U2", "APE42", "A42", "A43", "RPE42", "R42", "R43"):
+    for tag in ("U2PE42", "U2", "U2PE43", "U2S43", "APE42", "A42", "A43", "RPE42", "R42", "R43"):
         f = {d: rows(tag, 3300, d) for d in (1, 2, 3)}
         if any(v is None for v in f.values()):
             continue
@@ -117,7 +117,7 @@ def read(a):
         e["map3"]["ce2"] = float(np.mean([e[s]["ce"][2] for s in K.SETS]))
         e["_rows"] = f
         M3[tag] = e
-    for a_, b_ in (("U2PE42", "U2"), ("RPE42", "R42"), ("RPE42", "R43"), ("APE42", "A42"), ("APE42", "A43")):
+    for a_, b_ in (("U2PE42", "U2"), ("U2PE43", "U2S43"), ("RPE42", "R42"), ("RPE42", "R43"), ("APE42", "A42"), ("APE42", "A43")):
         if a_ in M3 and b_ in M3:
             M3[f"{a_}-{b_}"] = {s: K.boot((M3[a_]["_rows"][1][s] - M3[a_]["_rows"][3][s])
                                           - (M3[b_]["_rows"][1][s] - M3[b_]["_rows"][3][s])) for s in K.SETS}
@@ -142,6 +142,28 @@ def read(a):
         V["stage2_screen"] = {"i_U2PE_beats_U2_3300": s1, "ii_span": s2,
                               "pass": bool(s1 or (s2 is not None and s2["pass"])),
                               "complete": s2 is not None}
+    # ---------------------------------------------------------------- §3.9 Q1 at seed 43 (U2-PE43, mor-orch's deviation)
+    if have("U2PE43") and have("U2S43") and have("U2PE42"):
+        d43 = {k: {c: M1["U2PE43"][c][k] - M1["U2S43"][c][k] for c in SAVES} for k in GAP_M1}
+        d42 = {k: {c: M1["U2PE42"][c][k] - M1["U2"][c][k] for c in SAVES} for k in GAP_M1}
+        out = {}
+        for k in GAP_M1:
+            g = GAP_M1[k]
+            s42 = all(d42[k][c] < -g for c in SAVES)
+            s43 = all(d43[k][c] < -g for c in SAVES)
+            if s42 and s43:
+                v = "For on two seeds"
+            elif s43:
+                v = "shown at seed 43 only"
+            elif all(abs(d43[k][c]) <= g for c in SAVES):
+                v = "no effect at seed 43"
+            elif any(d43[k][c] > g for c in SAVES):
+                v = "reversed at seed 43"
+            else:
+                v = "not replicated"
+            out[k] = {"d43": d43[k], "d42": d42[k], "seed_mean": {c: (d42[k][c] + d43[k][c]) / 2 for c in SAVES},
+                      "u2_seed_gap": {c: abs(M1["U2S43"][c][k] - M1["U2"][c][k]) for c in SAVES}, "gap_A": g, "verdict": v}
+        V["Q1_seed43"] = out
     # ---------------------------------------------------------------- §3.6 Q2
     if have("APE42") and "RPE42" in M3 and "R42" in M3 and "R43" in M3:
         sp = M3["RPE42"]["map3"]["span"]
