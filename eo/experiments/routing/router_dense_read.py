@@ -8,7 +8,8 @@ CPU, numpy only (plus eo.routing.mx_classes and eo.train.compute_target for the 
      positions, weighted by each update's n; 95% intervals by a block bootstrap over updates (blocks of 10, 10,000 draws)
   M5 table or token: pooled over the window, per body class: the exits' mean CE; the best per-class table at the run's
      own body mean depth on the explored positions (lambda by bisection on whole classes, one class split at the
-     boundary); v_table and v_route on the body's explored positions; v_token = v_route - v_table; U1, the share of body
+     boundary); v_table and v_route on the body's explored positions; v_token = v_route - v_table (its 95% interval by
+     M4's block bootstrap, the table held fixed); U1, the share of body
      positions (all, from the counts) at their class's majority depth
   M6 the router's per-slot mean depth against the table's, Spearman over the nine primary slots (description)
 
@@ -137,13 +138,31 @@ def m5(hdr, rows, D=3):
     cnt = np.sum([np.asarray(r["counts"], float) for r in rows], axis=0)
     cb = cnt[body]
     u1 = float(cb.max(1).sum() / cb.sum())
+    # v_token's 95% interval (§3.6): per update, the routed exits against the pooled window's table (held fixed),
+    # weighted by the update's explored body positions; block bootstrap over updates as M4's
+    vt_x, vt_w = [], []
+    if ce_routed is not None:
+        for r in rows:
+            bc = (r.get("dense") or {}).get("by_class", {})
+            num = den = 0.0
+            for i, k in enumerate(ks):
+                a = bc.get(str(k))
+                if a is None or a[0] <= 0:
+                    continue
+                a = np.asarray(a, float)
+                num += float((tab[i] * a[1:1 + D]).sum() - a[1 + 2 * D])
+                den += a[0]
+            if den > 0:
+                vt_x.append(num / den)
+                vt_w.append(den)
+    vt_boot = block_boot(vt_x, vt_w) if vt_x else None
     per = {classes[k]: {"n_explored": int(n[i]), "ce_exits": [round(float(x), 5) for x in ce[i]],
                         "table_depth": round(float((tab[i] * np.arange(1, D + 1)).sum()), 3),
                         "router_depth_explored": round(float((routed[i] * np.arange(1, D + 1)).sum() / routed[i].sum()), 3),
                         "router_depth_all": round(float((cnt[k] * np.arange(1, D + 1)).sum() / max(cnt[k].sum(), 1)), 3)}
            for i, k in enumerate(ks)}
     return {"run_body_mean_explored": run_mean, "lambda": lam, "v_table": v_table, "v_route": v_route,
-            "v_token": None if v_route is None else v_route - v_table, "U1": u1,
+            "v_token": None if v_route is None else v_route - v_table, "v_token_boot": vt_boot, "U1": u1,
             "table_signature": bool(u1 >= 0.95 or (v_route is not None and abs(v_route - v_table) < 0.002)),
             "per_class": per}
 

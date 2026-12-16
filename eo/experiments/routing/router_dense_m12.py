@@ -174,6 +174,17 @@ def main():
         table = {s: (mm[s]["U1_last330"] is not None and mm[s]["U1_last330"] >= 0.95) or abs(mm[s]["M5"]["v_token"]) < 0.002
                  for s in ok}
         v["fits"], v["table_signature"] = fits, table
+        # §3.6: per-token only with v_token >= 0.002 and its block-bootstrap lower bound > 0
+        v["per_token"] = {s: bool(mm[s]["M5"]["v_token"] >= 0.002 and (mm[s]["M5"].get("v_token_boot") or {}).get("lo", -1) > 0)
+                          for s in ok}
+        # §3.5: the table's reproducibility, |Δ router mean depth| <= 0.3 per primary slot between the seeds
+        if len(ok) == 2:
+            sl = mm[ok[0]]["M6"]["slots"]
+            dd = {k: (None if sl[k]["router"] is None or mm[ok[1]]["M6"]["slots"][k]["router"] is None
+                      else mm[ok[1]]["M6"]["slots"][k]["router"] - sl[k]["router"]) for k in sl}
+            v["table_repro"] = {"delta_router_depth": dd,
+                                "agree": all(x is not None and abs(x) <= 0.3 for x in dd.values()),
+                                "slots_over_0.3": [k for k, x in dd.items() if x is None or abs(x) > 0.3]}
         h_learn = any(bU.values())
         h_worth = all(fits.values()) and all(table.values()) and not any(bU.values())
         v["H_learn"], v["H_worth"] = h_learn, h_worth
@@ -226,11 +237,16 @@ def main():
         L += [f"- {arm}{s}: M3 {json.dumps(r['M3'])}",
               f"  M4 fit {f4(r['M4']['fit'])}, v_route(all) {f4(r['M4']['v_route_all'])}, oracle per token "
               f"{r['M4']['oracle_per_token_all']['mean']:+.4f}; exits' CE {r['M4']['ce_exits']}, π {r['M4']['pi']}, routed {r['M4']['routed']}",
-              f"  M5 body: v_route {m5['v_route']:+.4f}, v_table {m5['v_table']:+.4f}, v_token {m5['v_token']:+.4f}, U1 {m5['U1']:.3f} "
+              f"  M5 body: v_route {m5['v_route']:+.4f}, v_table {m5['v_table']:+.4f}, v_token {f4(m5['v_token_boot']) if m5.get('v_token_boot') else format(m5['v_token'], '+.4f')} (per-token §3.6: {v.get('per_token', {}).get(s)}), U1 {m5['U1']:.3f} "
               f"(counts, last 330: {r['U1_last330']:.3f}; A42/A43/R42 {json.dumps({k: round(x, 3) for k, x in base_u1.items()})}), "
               f"table signature {m5['table_signature']}",
-              f"  M6 Spearman over primary slots {r['M6']['spearman']}",
+              f"  M6 Spearman over primary slots {r['M6']['spearman']}; router/table per slot "
+              + ", ".join(f"{k} {x['router']:.2f}/{x['table']:.2f}" for k, x in r["M6"]["slots"].items()
+                          if x["router"] is not None and x["table"] is not None),
               f"  row-index trigger: {json.dumps(val[s]['row_trigger'])}"]
+    if "table_repro" in v:
+        L += ["", f"Table reproducibility (§3.5, |Δ router mean depth| ≤ 0.3 per primary slot): agree {v['table_repro']['agree']}; "
+              + ", ".join(f"{k} {x:+.2f}" if x is not None else f"{k} —" for k, x in v["table_repro"]["delta_router_depth"].items())]
     res["time"] = time.strftime("%Y-%m-%d %H:%M:%S")
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
