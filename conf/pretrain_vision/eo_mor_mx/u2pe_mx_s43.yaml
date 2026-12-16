@@ -1,0 +1,13 @@
+# @package _global_
+#
+# ARM U2-PE, seed 43 (router-passemb, 2026-12-16; mor-orch's replication of U2-PE42, README §8). The diff from u2pe_mx
+# IN FULL: seed 43, and thread1.replay.record null, exactly the diff of a_mx_s43 / r_mx_s43 and of the U2 seed-43
+# reference (mor-gains' mxu2_m3_s43 = u2_mx + seed=43 thread1.replay.record=null).
+defaults:
+  - u2pe_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null
