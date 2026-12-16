@@ -4,14 +4,15 @@ docs/plans/paper_c_mor_analyses.md §6.1.1 (written 2026-12-16 14:52 CET, before
 
     python eo/experiments/routing/mor_warmup_read.py selftest
     python eo/experiments/routing/mor_warmup_read.py read --runs '{"WU990_42": DIR, "WU990_43": DIR, ...}' \
-        --e1 E1_ROOT --units UNITS_DIR --joblogs DIR [DIR ...] --out DIR
+        --e1 E1_ROOT --units DIR [DIR ...] --joblogs DIR [DIR ...] --out DIR
 
 Inputs:
   --runs      the pulled warm-up runs: depth_shares.jsonl, train_done.json, SHA256SUMS, warm_start.json, branch.json, and
               trainer_state.json under checkpoint-3300 (the logged evals);
   --e1        E1 at 3300 (eval_checkpoint.py's per-token arrays, fp32, GTX Titan X) as <E1_ROOT>/e1_<TAG>/checkpoint-3300;
               the comparators' stored arrays are E1_STORE below;
-  --units     router_pe_units.py's routed map units at 3300 (<TAG>_3300.npz), for M2 (descriptive);
+  --units     router_pe_units.py's routed map units at 3300 (<TAG>_3300.npz; the first dir holding a tag's), for M2
+              (descriptive);
   --joblogs   the jobs' logs: wucheck-<run>.json (the in-pod check), mxwu-<run>.sentinel.log.
 Writes read.json and read.md. Verdicts per switch point s: C1 (WU s-42 against WU s-43), C2 (each run), gain/level/behind
 over A, R, V5 and V8 on E1 and map3, "works" and "carries the learned router's claim". Descriptive beside, never a gate.
@@ -78,13 +79,13 @@ def table(run_dir: Path) -> dict:
     with np.errstate(invalid="ignore", divide="ignore"):
         md = (sc * d).sum(2) / n
     body = counts.sum(axis=(1, 2))                       # (T, Nr) every position of every stream and class
-    trig, n_lines = [], 0
+    by_step = {}                                         # a resume appends: each step's last line, as DS.load keeps
     for line in (Path(run_dir) / "depth_shares.jsonl").read_text().splitlines():
         r = json.loads(line)
         if "header" in r or "step" not in r:
             continue
-        n_lines += 1
-        trig.append(r.get("row_trigger"))
+        by_step[int(r["step"])] = r.get("row_trigger")
+    trig = [by_step[int(x)] for x in steps]
     return {"steps": steps, "md": md, "n": n, "body": body, "trig": trig, "sc": sc}
 
 
@@ -277,12 +278,14 @@ def ties(t: dict, s: int) -> dict | None:
     return {m: {"rings": r[m].get("rings"), "state": r[m].get("state"), "n_updates": r[m].get("n_updates")} for m in SLOTS}
 
 
-def m2_units(units_dir: Path, tag: str):
-    """routed per-row map CE at 3300 (router_pe_units.py), or M-A4c's stored unit for the comparators."""
-    p = Path(units_dir) / f"{tag}_3300.npz" if units_dir else None
-    if p is not None and p.exists():
-        with np.load(p) as z:
-            return {s: (z[f"{s}_ce"].astype(np.float64).mean(1), z[f"{s}_mapids"]) for s in MAPS}
+def m2_units(units_dirs, tag: str):
+    """routed per-row map CE at 3300 (router_pe_units.py; the first of units_dirs that holds the tag's unit), or M-A4c's
+    stored unit for the comparators."""
+    for d in (units_dirs or []):
+        p = Path(d) / f"{tag}_3300.npz"
+        if p.exists():
+            with np.load(p) as z:
+                return {s: (z[f"{s}_ce"].astype(np.float64).mean(1), z[f"{s}_mapids"]) for s in MAPS}
     q = MA4C / f"{tag}_3300.npz"
     if q.exists():
         with np.load(q) as z:
@@ -501,7 +504,7 @@ def main() -> int:
     r = sp.add_parser("read")
     r.add_argument("--runs", required=True)
     r.add_argument("--e1", required=True)
-    r.add_argument("--units", default=None)
+    r.add_argument("--units", nargs="+", default=[])
     r.add_argument("--joblogs", nargs="+", default=[])
     r.add_argument("--out", required=True)
     a = ap.parse_args()
