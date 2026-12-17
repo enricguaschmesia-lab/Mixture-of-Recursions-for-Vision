@@ -1,0 +1,30 @@
+# @package _global_
+#
+# Paper C, the consistency test, Step 6 (MM-5B's accuracy), 6.3 (rules written 2026-12-17, 15:55, before any number of
+# 6.3): MM-5B's specialist S' on the 5% root. It is S (eo_seg/mm5b_s) unchanged but for three things (gate G1',
+# eo/experiments/paper_c/consistency_step6_spec.py):
+#   * seg.root: the 5% root, HieraRS's crop rule (a crop kept at >= 5% labelled), built by
+#     eo/experiments/paper_c/consistency_step6_root.py: the 86 train scenes, 10,116 crops x 8 views; the selection
+#     split's 1,788 crops; the 6 conflict scenes left out. The 60% root (/data/enric/data/mm5b/tok) is never read here.
+#   * seg.void: ignored (eo/data/mm5b_dataset.py, THE VOID RULE): no target on a map code whose 16 x 16 cell holds no
+#     labelled pixel, in training and in the selection CE. The inputs are unchanged.
+#   * the schedule in steps, keeping S's schedule in epochs: 10,116 crops, one example each an epoch, cut to 10,112 at
+#     batch 32, so 316 steps an epoch: up to 50 epochs (15,800 steps), warmup one epoch, the last 20 % decaying, an eval
+#     and a save every epoch, and r0_s41's plateau stop (counted in evals, i.e. epochs) on the selection CE.
+# Seeds 42 and 43 on the command line (seed=...).
+#   launch (lts4):  bash eo/scripts/train_eo.sh --gpu a100 --arm mm5bs5 --config eo_seg/mm5b_s5 \
+#                       --init-from <N6's map base> seg.root=<the site's directory holding mm5b/> seed=42
+defaults:
+  - mm5b_s
+  - _self_
+
+seg:
+  root: /data/enric/data/mm5b_r5   # holds mm5b/tok: the 5% root, with VOID_224
+  void: ignored                    # the void rule: no loss on a map code whose cell holds no labelled pixel
+num_train_steps: 15800             # 50 epochs x 316 steps
+stop_steps: 15800
+num_warmup_steps: 316              # one epoch
+lr_scheduler_kwargs:
+  num_decay_steps: 3160            # the last 20 %, linear
+save_steps: 316                    # every epoch
+eval_steps: 316

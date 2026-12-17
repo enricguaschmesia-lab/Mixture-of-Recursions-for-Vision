@@ -48,6 +48,17 @@ below the longest format the spec writes.
 
 ⚠ The `test` role (MM-5B's 29 released val scenes) is refused unless allow_test: Step 4's read only.
 
+THE VOID RULE (Paper C consistency, Step 6, 6.2; opt-in, off by default). `seg.void: ignored` sets the label to -100 on
+every map code whose 16 x 16 cell holds no labelled pixel, at every level the example writes; the EO_MAP labels, the
+inputs, positions, modality ids and attention mask are unchanged, and so is every other key's meaning. The mask is the
+root's VOID_224/void.npy, (n_views, 196) bool in raster order, True where the view's cell (after its dihedral) holds no
+labelled pixel, written with the 5% root by eo/experiments/paper_c/consistency_step6_root.py; a root without it is
+refused. `seg.void: kept` (the default) is the rule every run before it used: every code is a target. The rule is the
+dataset's argument `void`, never an MM5BSpec field: thread1_mix records a stream's spec by `asdict`, and a new field
+would change H-full's recorded data settings. `build` reads seg.void; spec_from_cfg refuses "ignored" unless build asks
+(void_ok), so a mixture, which builds its stream from spec_from_cfg, cannot drop the rule silently.
+Gate: eo/experiments/paper_c/consistency_step6_void.py (G1-G3).
+
 Gate: eo/scripts/verify_mm5b_formats.py (F1-F6). Runs in `.venv`: numpy, pandas, torch. Never imports terratorch.
 """
 from __future__ import annotations
@@ -78,6 +89,8 @@ BLOCK = SD.BLOCK                                 # 198: BO + 196 codes + EO
 FORMAT_KEY = 71                                  # the format deal's RNG key tag (SegDataset's: 7 views, 70 orders)
 EVAL_KEY = SD.DERANGE_SEED                       # the selection set's deal: a constant, never the run's seed
 MIX = "mix"
+VOIDS = ("kept", "ignored")                      # the void rule (module docstring): "kept" is every earlier run's
+VOID_DIR = "VOID_224"                            # <root>/mm5b/tok/VOID_224/void.npy: (n_views, 196) bool
 ORDERS: Tuple[str, ...] = tuple("".join(map(str, p)) for n in LEVELS for p in itertools.permutations(LEVELS, n))
 ALIASES = {"d1": "1", "d2": "2", "d3": "3", "c": "123"}
 #: The mix's slots in order, (name, format, share): ties in the split go to the earlier slot.
@@ -168,10 +181,13 @@ class MM5BDataset(SD.SegDataset):
     orders_itself = True
 
     def __init__(self, spec: MM5BSpec, max_length: Optional[int] = None, seed: int = 42, batch: int = 1,
-                 allow_test: bool = False):
+                 allow_test: bool = False, void: str = "kept"):
         if not isinstance(spec, MM5BSpec):
             raise TypeError(f"{TASK} takes an MM5BSpec, not {type(spec).__name__}")
         spec.validate(allow_test)
+        if void not in VOIDS:
+            raise ValueError(f"void {void!r}: one of {VOIDS}")
+        self.void_rule = void
         self.spec, self.seed, self.batch = spec, int(seed), max(int(batch), 1)
         self.lay = MV.for_base(spec.base_vocab, spec.map_layout)
         self.V = self.lay.base
@@ -238,6 +254,20 @@ class MM5BDataset(SD.SegDataset):
         if len(tokenizers) != 1 or None in next(iter(tokenizers)):
             raise RuntimeError(f"{tok}: the three levels are not one frozen tokenizer's and palette's: {sorted(tokenizers)}")
         self.map_meta, self.input_meta = self.map_metas[3], imeta
+        self.void = None                                             # the void rule's mask (module docstring)
+        if self.void_rule == "ignored":
+            vdir = tok / VOID_DIR
+            if not (vdir / "void.npy").is_file() or not (vdir / "metadata.json").is_file():
+                raise RuntimeError(f"{tok} has no {VOID_DIR}: void 'ignored' needs the root's void mask "
+                                   f"(eo/experiments/paper_c/consistency_step6_root.py)")
+            vmeta = json.loads((vdir / "metadata.json").read_text())
+            void = np.load(vdir / "void.npy")
+            if (vmeta.get("task") != TASK or int(vmeta.get("n_views", -1)) != len(views)
+                    or int(vmeta.get("cells", -1)) != self.n_map or void.dtype != np.bool_
+                    or void.shape != (len(views), self.n_map)):
+                raise RuntimeError(f"{vdir}: not {TASK}'s void mask over these {len(views)} views ({void.shape}, "
+                                   f"{void.dtype})")
+            self.void = void
         self.in_rows = inputs.row.to_numpy(np.int64)[:, None]
         self.views = views[sel].reset_index(drop=True)
         if len(self.views) == 0:
@@ -337,6 +367,12 @@ class MM5BDataset(SD.SegDataset):
         for w in widths[1:]:                                         # each map's codes and EO_MAP; not its BO_MAP
             labels[at + 1: at + w] = out["input_ids"][at + 1: at + w]
             at += w
+        if self.void is not None:                                    # the void rule: no target on a void cell's code
+            mask = torch.from_numpy(np.asarray(self.void[int(view)], dtype=bool))
+            at = widths[0]
+            for w in widths[1:]:
+                labels[at + 1: at + 1 + self.n_map][mask] = -100
+                at += w
         out["labels"] = labels
         return out
 
@@ -371,10 +407,22 @@ class MM5BDataset(SD.SegDataset):
 _REFUSED = ("subset", "subset_sha256", "chain", "dates", "date_curriculum", "in_pinned")
 
 
-def spec_from_cfg(cfg, want: str) -> Optional[MM5BSpec]:
+def void_of(cfg) -> str:
+    """seg.void (module docstring, THE VOID RULE): "kept" when absent."""
+    v = (cfg.get("seg") or {}).get("void", None)
+    v = "kept" if v is None else str(v)
+    if v not in VOIDS:
+        raise ValueError(f"seg.void {v!r}: one of {VOIDS}")
+    return v
+
+
+def spec_from_cfg(cfg, want: str, void_ok: bool = False) -> Optional[MM5BSpec]:
     sc = cfg.get("seg") or {}
     if str(sc.get("task")) != TASK:
         raise ValueError(f"seg.task {sc.get('task')!r}: this builder is {TASK}'s")
+    if void_of(cfg) != "kept" and not void_ok:
+        raise ValueError(f"seg.void {void_of(cfg)!r}: only {TASK}'s own build() applies the void rule; this caller "
+                         f"would drop it")
     for k in _REFUSED:
         if sc.get(k, None) is not None:
             raise ValueError(f"seg.{k} {sc.get(k)!r}: {TASK}'s sequences take none")
@@ -394,11 +442,14 @@ def spec_from_cfg(cfg, want: str) -> Optional[MM5BSpec]:
 
 
 def build(cfg, want: str = "train") -> Optional[MM5BDataset]:
-    spec = spec_from_cfg(cfg, want)
+    spec = spec_from_cfg(cfg, want, void_ok=True)
     if spec is None:
         return None
     batch = int(cfg.get("total_batch_size") or 1) if want == "train" else 1
-    ds = MM5BDataset(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch)
+    void = void_of(cfg)
+    ds = MM5BDataset(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch, void=void)
     print(f"seg {want}: {TASK} arm {spec.arm} split {spec.split} format {spec.fmt} layout {spec.map_layout}: "
-          f"{len(ds.samples)} crops, {len(ds)} examples an epoch, {ds.required} tokens (max_length {ds.max_length})")
+          f"{len(ds.samples)} crops, {len(ds)} examples an epoch, {ds.required} tokens (max_length {ds.max_length})"
+          + (f"; void cells ignored ({float(ds.void[ds.views.view.values].mean()):.4f} of the role's cells)"
+             if ds.void is not None else ""))
     return ds
