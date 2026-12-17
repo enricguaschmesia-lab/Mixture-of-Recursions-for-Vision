@@ -1,0 +1,43 @@
+# @package _global_
+#
+# Paper C, the consistency test, Step 5 (5.3; rules written 2026-12-16 before any of its numbers): reBEN's specialist.
+# It is MM-5B's specialist S (eo_seg/mm5b_s) unchanged, on reBEN's CORINE hierarchy: all five formats of
+# eo/data/reben_dataset.py in their mix, from N6 final's map base at 85,680 ids (b10cltrxnct_n6_ext_map_c_ckpt23680).
+# Seeds 42 and 43 on the command line (seed=...).
+#
+# Like mm5b_s it is CloudSen12's specialist as Thread 1 ran it (s70j3_c12_b4375 with learning_rate=3e-3 and
+# model_config.vocab_size=85680, both written here), so only the seed comes from the command line. It differs from
+# mm5b_s, composed, in exactly seg.task, seg.root, max_length and the schedule keys below (5.4's gate).
+#
+# reBEN: one patch's S2 and S1 blocks (BEN's order), then one to three CORINE levels behind their task rows. These are
+# MM-5B's rows (SPARE1, LULC and BURNSCARS), so reBEN and MM-5B never share one model without new rows. Train: 20,000
+# patches, one view each an epoch (one of A4's 8 dihedral views): 625 steps at batch 32, its format mix split exactly
+# (a sixth for each direct level, a quarter the chain, a quarter F's 15 orders). The eval is the selection split (the
+# root's val role: 4,000 patches at view 0), its formats dealt on a fixed key, so both seeds select on the same
+# sequences; the trainer's eval_loss there is the map CE, all formats pooled. The test role is never read in training
+# (the dataset refuses it).
+#
+# The schedule is MM-5B's in reBEN's epochs (E = 625): up to 50 epochs (31,250 steps), warmup one epoch, the last 20 %
+# decaying, an eval and a save every epoch, and the plateau stop (r0_s41) on the selection CE.
+#   launch (lts4):  bash eo/scripts/train_eo.sh --gpu a100 --arm rebens --config eo_seg/reben_s \
+#                       --init-from <N6's map base> seg.root=<the site's directory holding reben_hier/> seed=42
+defaults:
+  - s70j3_c12_b4375
+  - _self_
+
+seg:
+  task: reben
+  root: /data/enric/data         # holds reben_hier/tok (eo/experiments/paper_c/reben_root.py)
+  format: mix                    # training: D1-D3 1/6 each, C 1/4, F's 15 orders 1/60 each
+  eval_format: mix               # the selection set, dealt on the eval key
+model_config:
+  vocab_size: 85680              # map_c: N6's map base
+max_length: 990                  # the chain: S2, S1 and three maps, five blocks of 198
+learning_rate: 3.0e-3            # S's maps (Thread 1's C1.0 passed it on the command line)
+num_train_steps: 31250           # 50 epochs x 625 steps
+stop_steps: 31250
+num_warmup_steps: 625            # one epoch
+lr_scheduler_kwargs:
+  num_decay_steps: 6250          # the last 20 %, linear
+save_steps: 625                  # every epoch
+eval_steps: 625

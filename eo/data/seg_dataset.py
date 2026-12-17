@@ -729,6 +729,9 @@ def build(cfg, want: str = "train") -> Optional[SegDataset]:
     if (cfg.get("seg") or {}).get("task") == "mm5b":       # MM-5B's five formats (module docstring, MM-5B)
         from eo.data.mm5b_dataset import build as build_mm5b   # here: mm5b_dataset imports this module
         return build_mm5b(cfg, want)
+    if (cfg.get("seg") or {}).get("task") == "reben":      # reBEN's CORINE hierarchy (Paper C consistency, Step 5)
+        from eo.data.reben_dataset import build as build_reben   # here: reben_dataset imports this module
+        return build_reben(cfg, want)
     spec = spec_from_cfg(cfg, want, subset_ok=True)
     if spec is None:
         return None
