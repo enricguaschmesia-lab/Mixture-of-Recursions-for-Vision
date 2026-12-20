@@ -159,9 +159,9 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
     mor = _get(cfg, "mor") or {}
     tok = _get(mor, "token") or {}
     p = []
-    if _get(cfg, "dataset") != "terramesh_multimodal":
+    if _get(cfg, "dataset") not in ("terramesh_multimodal", "thread1_mix"):
         p.append(f"dataset {_get(cfg, 'dataset')!r}: the body mask comes from the per-update depth shares, "
-                 "which run on terramesh_multimodal only")
+                 "which run on terramesh_multimodal and thread1_mix only")
     if not _get(mor, "enable") or _get(mor, "type") != "token":
         p.append("a token-choice MoR (mor.enable true, mor.type token)")
     if _get(mor, "rand_router"):
@@ -210,13 +210,28 @@ def step(block: Dict[str, float], state: Dict[str, float], measured: float) -> D
     return {"lam": float(state["lam"]) + float(block["gain"]) * e, "e_last": e}
 
 
-def hard_body_mean(counts) -> float:
+def body_classes(classes) -> list:
+    """Which of the per-update depth shares' classes the price counts, as a list of bools (router-dense, 2026-12-15).
+
+    The single-date cell's classes ("none", the modalities, "delim", "pad"): every class but the first and the last
+    two, the layer's own rule. The MoR task mixture's "stream/class" key (eo/routing/mx_classes.py): in every stream,
+    the classes that carry a depth-table slot (the six image modalities, BEN and the three map tasks); dates, task
+    tokens, delimiters and padding are not body, as U2's table sends them to the deepest depth."""
+    classes = list(classes)
+    if not any("/" in str(c) for c in classes):
+        return [0 < i < len(classes) - 2 for i in range(len(classes))]
+    from eo.routing import mx_classes as MX
+    return [str(c).split("/", 1)[1] in MX.TABLE_SLOT_OF_CLASS for c in classes]
+
+
+def hard_body_mean(counts, body=None) -> float:
     """The update's hard (top-1) mean depth over its body positions, from per-class depth counts (classes x depths:
-    "none", the modalities, "delim", "pad"; util/trainer_pt.py's per-update depth shares). Depths are passes 1..Nr."""
+    "none", the modalities, "delim", "pad"; util/trainer_pt.py's per-update depth shares). Depths are passes 1..Nr.
+    `body` (router-dense): a bool per class from body_classes; None keeps the single-date cell's rule."""
     import numpy as np
     c = counts.detach().cpu().numpy() if hasattr(counts, "detach") else counts
     c = np.asarray(c, dtype=np.float64)
-    body = c[1:c.shape[0] - 2]
+    body = c[1:c.shape[0] - 2] if body is None else c[np.asarray(body, dtype=bool)]
     n = float(body.sum())
     if not n > 0:
         raise ValueError("no body positions were counted in this update")

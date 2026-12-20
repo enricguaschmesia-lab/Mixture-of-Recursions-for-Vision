@@ -1,0 +1,16 @@
+# @package _global_
+#
+# ARM ATTN-mx (MoR router inputs, session router-attn, 2026-12-15): A-mx with a router that has its own small causal
+# attention (eo/routing/attn_router.py, AttnMLPRouter): RMSNorm, 2 heads of 64 with the layer's rotary rows and mask,
+# out-projection added to the router's input, then arm A's MLP. The router sees other tokens' states and their relative
+# positions; it still decides once, before pass 1, so packing, gate and balancing are A's. The diff from a_mx IN FULL:
+# mor.router_type attn_mlp, mor.router_attn. Notes: /data/enric/reports/paper_c/mor_router_inputs/notes/router-attn.md
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  router_type: attn_mlp
+  router_attn:
+    heads: 2
+    head_dim: 64

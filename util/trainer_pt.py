@@ -1,4 +1,5 @@
 import os
+import math
 import time
 import glob
 import pickle
@@ -281,8 +282,11 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             problems = []
             if cfg.mor.get("type") != "token":
                 problems.append(f"mor.type {cfg.mor.get('type')!r} (token-choice only)")
-            if cfg.mor.token.get("balancing") not in ("loss",) and not cfg.mor.get("rand_router", False):
-                problems.append(f"mor.token.balancing {cfg.mor.token.get('balancing')!r} (loss only)")
+            # router-dense (2026-12-15): the compute target too. Its term is price * the micro-batch's body soft mean,
+            # divided by the accumulation steps with the rest (model_accepts_loss_kwargs is False below, so _ct_term
+            # does not divide again): each micro-batch weighs (mean CE + price * soft + ...) / M, as the balancing term.
+            if cfg.mor.token.get("balancing") not in ("loss", "compute") and not cfg.mor.get("rand_router", False):
+                problems.append(f"mor.token.balancing {cfg.mor.token.get('balancing')!r} (loss or compute only)")
             if kwargs.get("compute_loss_func", None) is not None:
                 problems.append("a compute_loss_func (HF would not divide by the accumulation steps)")
             if problems:
@@ -317,6 +321,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         self._ct_setup()
         self._dt_setup()
         self._mx_prepass_setup()
+        self._dense_setup()
 
     def log(self, logs, start_time=None):
         """The per-stream drain (eo/train/stream_losses.py) on training log lines, as EOTrainer's (MoR task mixture)."""
@@ -440,6 +445,14 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                                                  "ct.in_band = its gap was inside the deadband, ct.next = the price after it, "
                                                  "ct.entropy = its body positions' mean router entropy in nats, priced "
                                                  "at ct.confidence (B1 Step 7b, 2026-11-17)")
+                if getattr(self, "_dense", None) is not None:
+                    hdr["dense"] = dict(self._dense["block"], rule=(
+                        "eo/routing/dense_exits.py, per update over its explored positions: n; ce[d] = mean CE at exit "
+                        "d+1; ce_routed at the routed depth; ce_best = mean min_d; marginal = the router's loss "
+                        "-log sum_d pi_d p_d; marginal_uniform = the same at pi uniform; pi = mean router probabilities; "
+                        "routed = top-1 shares; check = max |realised CE - exit CE at the routed depth| (<= 64 a forward); "
+                        "by_class[class index] = [explored n, the exits' CE SUMS (d = 1..Nr), routed counts (d = 1..Nr), "
+                        "the CE SUM at the routed depth]"))
                 f.write(_json.dumps({"header": hdr}) + "\n")
                 d["started"] = True
             row = {"step": int(self.state.global_step), "counts": acc.tolist()}
@@ -451,6 +464,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             if ct is not None and ct["last"] is not None:
                 row["ct"] = ct["last"]
                 ct["last"] = None
+            dense_row = self._dense_flush()
+            if dense_row is not None:
+                row["dense"] = dense_row
             mx = getattr(self, "_mx", None)
             if mx is not None and mx["last"] is not None:      # P0 M8: the update's pre-pass, checked
                 row.update(mx["last"])
@@ -634,6 +650,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             raise ValueError("compute target: " + "; ".join(problems))
         self._ct = {"block": block, "state": CT.initial_state(block), "sum": None, "cnt": None, "term": None,
                     "conf_term": None, "ent_sum": None, "ent_cnt": None, "last": None, "log": [0.0, 0.0, 0, 0.0]}
+        if self._eo_depth.get("mix") is not None:
+            # router-dense (2026-12-15): the mixture's body classes (compute_target.body_classes), for the layer's priced
+            # soft depth and the controller's hard mean; the single-date cell keeps the layer's own rule (None)
+            body = CT.body_classes(self._eo_depth["classes"])
+            self._ct["body"] = body
+            self._eo_depth["layer"].eo_body_classes = torch.tensor(body, dtype=torch.bool)
 
     def _ct_term(self):
         """This micro-batch's priced term: price * its body positions' soft mean / accumulation steps, plus, with
@@ -668,7 +690,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         if acc is None:
             raise RuntimeError("compute target: an update ended with no depth counts accumulated")
         m_soft = float(ct["sum"] / ct["cnt"])
-        m_hard = CT.hard_body_mean(acc)
+        m_hard = CT.hard_body_mean(acc, ct.get("body"))
         m_ent = float(ct["ent_sum"] / ct["ent_cnt"]) if ct["ent_sum"] is not None else float("nan")
         blk = ct["block"]
         m = m_hard if blk["measure"] == "hard" else m_soft
@@ -683,6 +705,127 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         ct["log"][1] += m_hard
         ct["log"][2] += 1
         ct["log"][3] += m_ent
+
+    # ---- EO: router-dense (MoR router inputs, 2026-12-15; eo/routing/dense_exits.py) ---------------------------------
+    # mor.token.dense: on each training forward a random share of the positions with a target runs every pass (the MoR
+    # layer keeps the other positions' states those of the plain forward), every exit is scored through the last layer,
+    # the norm and the head, and the router learns from the exact marginal -log sum_d pi_d p_d(y) with p_d held fixed.
+    # The term is added to the micro-batch's loss at `coeff` beside its mean CE (training_step); per update, the
+    # explored positions' exit CEs, the marginal and a realised-vs-exit check go into the depth-shares line ("dense").
+    def _dense_setup(self):
+        from eo.routing import dense_exits as DE
+        self._dense = None
+        block = DE.read_block(self.cfg)
+        if block is None:
+            return
+        problems = []
+        if getattr(self, "_eo_depth", None) is None:
+            problems.append("the per-update depth shares (an EO token-choice run)")
+        if getattr(self, "_ct", None) is None:
+            problems.append("the compute target (mor.token.balancing compute)")
+        if getattr(self, "_mx", None) is not None:
+            problems.append("balancing_scope micro_batch (no pre-pass)")
+        if int(self.args.world_size) != 1:
+            problems.append("one process")
+        if problems:
+            raise ValueError("router-dense: needs " + "; ".join(problems))
+        self._dense = {"block": block, "layer": self._eo_depth["layer"], "rank": int(self.args.process_index),
+                       "step": None, "micro": -1, "term": None, "acc": None}
+
+    def _dense_before(self, labels):
+        """Before a training forward: this forward's explored positions, handed to the MoR layer."""
+        from eo.routing import dense_exits as DE
+        dn = self._dense
+        if labels is None:
+            raise RuntimeError("router-dense: a training forward without labels")
+        gs = int(self.state.global_step)
+        if dn["step"] != gs:
+            dn["step"], dn["micro"] = gs, -1
+        dn["micro"] += 1
+        seed = DE.draw_seed(dn["block"]["seed"], "train", gs, dn["micro"], dn["rank"])
+        dn["layer"].eo_dense_explore = DE.explore_mask(labels, dn["block"]["rate"], seed)
+        dn["cls"] = dn["layer"].eo_position_class       # the depth shares' class key, for the per-class statistics
+
+    def _dense_after(self, model, outputs, labels):
+        """After it: the exits scored, the router's term kept for training_step, the update's statistics accumulated."""
+        from eo.routing import dense_exits as DE
+        dn = self._dense
+        layer = dn["layer"]
+        ctx, layer.eo_dense_out, layer.eo_dense_explore = layer.eo_dense_out, None, None
+        if ctx is None:
+            raise RuntimeError("router-dense: the MoR layer left no exits on a training forward")
+        trig, layer.eo_row_trigger = layer.eo_row_trigger, None   # mor.token.row_index batch (read_block requires it)
+        if trig is None:
+            raise RuntimeError("router-dense: the MoR layer reported no row-index trigger (mor.token.row_index batch)")
+        res = DE.score(self.accelerator.unwrap_model(model), ctx, labels)
+        dn["term"] = res["loss"]
+        with torch.no_grad():
+            logp, per, top = res["logp"], res["per"].detach(), ctx["top"]
+            n, D = logp.shape
+            ce = -logp.double()
+            pi = torch.softmax(ctx["logits"].detach().float(), dim=-1).double()
+            unif = -(torch.logsumexp(logp.double(), dim=-1) - math.log(D))
+            ar = torch.arange(n, device=logp.device)
+            # the realised forward's own CE at (up to) 64 explored positions against their exit at the routed depth
+            k = min(n, 64)
+            if k:
+                lg = outputs.logits[ctx["rows"][:k], ctx["cols"][:k]].float()
+                real = -torch.log_softmax(lg, dim=-1).gather(-1, labels[ctx["rows"][:k], ctx["cols"][:k] + 1].view(-1, 1)).squeeze(-1)
+                chk = float((real.double() - ce[ar[:k], top[:k]]).abs().max())
+            else:
+                chk = 0.0
+            row = torch.cat([torch.tensor([float(n)], dtype=torch.float64, device=ce.device), ce.sum(0),
+                             ce[ar, top].sum().view(1), ce.min(-1).values.sum().view(1), per.double().sum().view(1),
+                             unif.sum().view(1), pi.sum(0),
+                             torch.bincount(top, minlength=D).double()]).cpu()
+            # per class (the depth shares' key): explored count, the exits' CE sums, the routed depths' counts
+            cls, dn["cls"] = dn.get("cls"), None
+            if cls is None:
+                raise RuntimeError("router-dense: no position classes on a training forward")
+            ce_c = cls.to(logp.device)[ctx["rows"], ctx["cols"]].clamp(min=0)
+            nc = int(self._eo_depth["layer"].eo_n_classes or len(self._eo_depth["classes"]))
+            byc = torch.zeros((nc, 2 + 2 * D), dtype=torch.float64, device=logp.device)
+            byc[:, 0].index_add_(0, ce_c, torch.ones(n, dtype=torch.float64, device=logp.device))
+            byc[:, 1:1 + D].index_add_(0, ce_c, ce)
+            byc[:, 1 + D:1 + 2 * D].index_add_(0, ce_c, torch.nn.functional.one_hot(top, D).double())
+            byc[:, 1 + 2 * D].index_add_(0, ce_c, ce[ar, top])
+            byc = byc.cpu()
+            if dn["acc"] is None:
+                dn["acc"] = {"sum": row, "check": chk, "by_class": byc, "micro": 0, "row_trigger": 0}
+            else:
+                dn["acc"]["sum"] += row
+                dn["acc"]["by_class"] += byc
+                dn["acc"]["check"] = max(dn["acc"]["check"], chk)
+            # micro-batches of the update, and those where upstream's packed-row indexing would have read another row's
+            # depths (a row empty in a deeper pass ahead of a non-empty one; model/mor_model/token_choice_router.py)
+            dn["acc"]["micro"] += 1
+            dn["acc"]["row_trigger"] += int(bool(trig))
+
+    def _dense_term(self):
+        dn = self._dense
+        term, dn["term"] = dn["term"], None
+        if term is None:
+            raise RuntimeError("router-dense: no marginal from this micro-batch's forward")
+        return dn["block"]["coeff"] * term
+
+    def _dense_flush(self):
+        """The update's statistics for the depth-shares line, or None."""
+        dn = getattr(self, "_dense", None)
+        if dn is None or dn["acc"] is None:
+            return None
+        a, dn["acc"] = dn["acc"], None
+        v = a["sum"].tolist()
+        n = v[0]
+        D = (len(v) - 5) // 3
+        if not n > 0:
+            return {"n": 0, "check": a["check"], "micro": a["micro"], "row_trigger": a["row_trigger"]}
+        r = lambda x: round(x / n, 6)
+        return {"n": int(n), "ce": [r(x) for x in v[1:1 + D]], "ce_routed": r(v[1 + D]), "ce_best": r(v[2 + D]),
+                "marginal": r(v[3 + D]), "marginal_uniform": r(v[4 + D]), "pi": [r(x) for x in v[5 + D:5 + 2 * D]],
+                "routed": [r(x) for x in v[5 + 2 * D:5 + 3 * D]], "check": round(a["check"], 6),
+                "micro": a["micro"], "row_trigger": a["row_trigger"],
+                "by_class": {str(i): [int(b[0])] + [round(x, 4) for x in b[1:1 + D]] + [int(x) for x in b[1 + D:1 + 2 * D]]
+                             + [round(b[1 + 2 * D], 4)] for i, b in enumerate(a["by_class"].tolist()) if b[0] > 0}}
 
     def _ct_load(self, checkpoint):
         """On a resume: the controller saved with the checkpoint, refused if absent or under other settings. A
@@ -1564,6 +1707,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             elif self.cfg.mor.token.balancing == "compute":
                 # EO compute target (B1, eo/train/compute_target.py): the price on the soft depth, no balancing loss
                 total_loss = loss + self._ct_term()
+            if getattr(self, "_dense", None) is not None:
+                # router-dense (eo/routing/dense_exits.py): the router's marginal over the explored positions' exits
+                total_loss = total_loss + self._dense_term()
         else:
             raise ValueError(f"Invalid MOR type: {self.cfg.mor.type}")
             
@@ -1697,10 +1843,17 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             else:
                 layer.eo_position_class = self._eo_position_class(modality_ids, inputs["attention_mask"])
             layer.eo_depth_counts = layer.eo_soft_by_class = layer.eo_soft_depth = layer.eo_router_entropy = None
+            dense = getattr(self, "_dense", None)
+            if dense is not None:
+                self._dense_before(labels_for_per_modality)
             try:
                 outputs = self._dt_forward(model, inputs, modality_ids, True)
             finally:
                 layer.eo_position_class = None
+                if dense is not None:
+                    layer.eo_dense_explore = None
+            if dense is not None:
+                self._dense_after(model, outputs, labels_for_per_modality)
             if layer.eo_depth_counts is None:
                 raise RuntimeError("the MoR layer counted no depths on a training forward")
             counts, layer.eo_depth_counts = layer.eo_depth_counts, None

@@ -50,14 +50,30 @@ class MoRLlamaDecoderLayer(nn.Module):
         torch_dtype = get_param_dtype(cfg)
         
         if not cfg.mor.rand_router:
-            self.mor_router = ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion).to(torch_dtype)
-        
-        # EO (router-dense's fix, 2026-12-15; the same key and lines as its e2842e6 and router-attn's e250c20): upstream's
-        # loop reads a packed row's depths and gate weights by its PACKED index (top_expert_indices[i], weights[i]), but
-        # select_tokens_and_batch_with_padding skips rows with no token in a pass, so after an empty row every later row
-        # of passes 2-3 reads another row's. mor.token.row_index 'batch' reads them by the row's own index (batch_idx);
-        # 'packed' (the default, absent) keeps upstream's indexing, bit for bit. eo_row_trigger: True when this forward
-        # had such an empty row (upstream's indexing would misread); set only under 'batch'.
+            # EO (router-attn, 2026-12-15): mor.router_type attn_mlp is eo/routing/attn_router.py's router (its own causal
+            # attention before arm A's MLP); build_router returns None, allocating nothing, for every other type.
+            from eo.routing.attn_router import build_router
+            _router = build_router(config, cfg, self.num_recursion)
+            self.mor_router = (_router if _router is not None else
+                               ROUTER_TYPES[cfg.mor.router_type](config, out_dim=self.num_recursion)).to(torch_dtype)
+        # EO (router-attn): a router that reads the layer's mask and rotary rows exposes `eo_ctx`; the layer fills it
+        # before each call. A plain attribute: nothing in the state dict. None for arm A's routers.
+        self.eo_router_ctx = getattr(getattr(self, "mor_router", None), "eo_ctx", None)
+        # EO (router-attn): mor.token.route_after 1 routes on the state AFTER pass 1 instead of the state entering it.
+        # Pass 1 runs over every position whatever the router says (index 0 keeps top >= 0), so it is computed once
+        # before the router and replayed by the loop: the same packing, the same compute. 0/absent: upstream's order.
+        self.eo_route_after = int(self.cfg.mor.token.get("route_after", 0) or 0)
+        if self.eo_route_after not in (0, 1):
+            raise ValueError(f"mor.token.route_after {self.eo_route_after}: 0 or 1")
+        if self.eo_route_after and (cfg.mor.rand_router or ('kv_sharing' in cfg and cfg.kv_sharing.enable)
+                                    or str(cfg.mor.token.get("balancing_scope", "micro_batch")) != "micro_batch"):
+            raise ValueError("mor.token.route_after 1 needs a learned router, no kv_sharing, balancing_scope micro_batch")
+
+        # EO (router-dense, 2026-12-15): upstream's loop reads a packed row's depths and gate weights by its PACKED index
+        # (top_expert_indices[i], weights[i]), but select_tokens_and_batch_with_padding skips rows with no token in a
+        # pass, so after an empty row every later row of passes 2-3 reads another row's. mor.token.row_index 'batch'
+        # reads them by the row's own index (batch_idx); 'packed' (the default, absent) keeps upstream's indexing, bit
+        # for bit. eo_row_trigger: True when this forward had such an empty row (upstream's indexing would misread).
         self.eo_row_index = str(self.cfg.mor.token.get("row_index", "packed") or "packed")
         if self.eo_row_index not in ("packed", "batch"):
             raise ValueError(f"mor.token.row_index {self.eo_row_index!r}: 'packed' (upstream) or 'batch'")
@@ -119,6 +135,15 @@ class MoRLlamaDecoderLayer(nn.Module):
         self.eo_update_counts = None
         self.eo_expect_top1 = None      # P0 M8: the pre-pass's top-1 for this forward, set by the trainer
         self.eo_top1_mismatch = None    # P0 M8: positions where this forward's top-1 differed from it
+        # EO (MoR router inputs, router-dense, 2026-12-15; eo/routing/dense_exits.py): a forward handed eo_dense_explore
+        # ((bs, seq_len) bool) runs those positions through EVERY pass while their own output stays their routed depth's;
+        # in a pass deeper than its routed depth such a position is hidden from every other position's keys (it sees the
+        # pass's routed tokens and itself), so the other positions' states are those of the plain forward. Its state at
+        # each exit is left in eo_dense_out for the trainer to score. Plain attributes, nothing in the state dict; absent
+        # (None), the forward is the plain one.
+        self.eo_dense_explore = None
+        self.eo_dense_out = None
+        self.eo_body_classes = None     # router-dense: (n_classes,) bool, the classes the compute price counts (None: B1's)
 
     def _eo_table_draw(self, r: torch.Tensor) -> torch.Tensor:
         """B1 Step 8: each position's depth from the table, by the slot of the token it predicts (eo/train/depth_table.py);
@@ -137,6 +162,53 @@ class MoRLlamaDecoderLayer(nn.Module):
         out = torch.zeros_like(r)
         out.scatter_(-1, dep.unsqueeze(-1), w.clamp_min(1e-4).to(r.dtype).unsqueeze(-1))
         return out
+
+    # ---- router-dense (MoR router inputs, 2026-12-15; eo/routing/dense_exits.py) ------------------------------------
+    def _eo_dense_begin(self, top):
+        """The explored positions, the depth every position runs to, and the per-pass exit-state buffers."""
+        if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
+            raise ValueError("router-dense: exploration needs the packed passes (kv_sharing off)")
+        if self.cfg.mor.rand_router:
+            raise ValueError("router-dense: exploration needs a learned router")
+        if self.cfg.mor.token.get("gating", "weighted") != "one":
+            raise ValueError("router-dense: exploration needs mor.token.gating one (an exit is x_in + h_d)")
+        explore = self.eo_dense_explore.to(top.device).bool()
+        if tuple(explore.shape) != tuple(top.shape):
+            raise ValueError(f"router-dense: explore mask {tuple(explore.shape)} for a {tuple(top.shape)} forward")
+        run_top = torch.where(explore, torch.full_like(top, self.num_recursion - 1), top)
+        return explore, run_top, [None] * self.num_recursion
+
+    @torch.no_grad()
+    def _eo_dense_record(self, exit_h, index, explore, batch_idx, processed_indices, processed_unpad_x):
+        """Pass `index`'s output at the explored positions of row batch_idx (no graph: the exits are scored, not trained)."""
+        ex = explore[batch_idx, processed_indices]
+        if not bool(ex.any()):
+            return
+        if exit_h[index] is None:
+            bs, seq_len = explore.shape
+            exit_h[index] = processed_unpad_x.new_zeros(bs, seq_len, processed_unpad_x.shape[-1])
+        exit_h[index][batch_idx, processed_indices[ex]] = processed_unpad_x[ex].detach()
+
+    def _eo_dense_finish(self, explore, exit_h, x_in, final_x, router_weights, top, attention_mask, position_embeddings):
+        """eo_dense_out: per explored position (row-major order) its row and column, its exits' states x_in + h_d
+        (n, Nr, hidden), no graph, the router's logits WITH their graph, its routed depth, and what the scorer needs to
+        run the last layer: the realised states entering it (no graph), the mask and the rotary rows."""
+        rows, cols = torch.nonzero(explore, as_tuple=True)
+        n = rows.numel()
+        hid = x_in.shape[-1]
+        with torch.no_grad():
+            z = x_in.detach()[rows, cols].unsqueeze(1).repeat(1, self.num_recursion, 1)
+            for d in range(self.num_recursion):
+                if exit_h[d] is None:
+                    if n:
+                        raise RuntimeError(f"router-dense: no explored position ran pass {d + 1}")
+                    continue
+                z[:, d] = z[:, d] + exit_h[d][rows, cols].to(z.dtype)
+        self.eo_dense_out = {
+            "rows": rows, "cols": cols, "exits": z.view(n, self.num_recursion, hid),
+            "logits": router_weights[rows, cols], "top": top[rows, cols].detach(),
+            "final": final_x.detach(), "attention_mask": attention_mask, "position_embeddings": position_embeddings,
+        }
 
     def reset_parameters(self):
         for block in self.block_list:
@@ -164,6 +236,7 @@ class MoRLlamaDecoderLayer(nn.Module):
         top_expert_indices: Optional[torch.Tensor] = None, 
         index: Optional[int] = None, 
         padding_value: float = 0.0,
+        eo_hidden: Optional[torch.Tensor] = None,
     ):
         """
         Select tokens active at recursion step `index` and pack them into a padded batch.
@@ -258,6 +331,17 @@ class MoRLlamaDecoderLayer(nn.Module):
         else:
             raise NotImplementedError("Attention mask has unexpected dimensions")
 
+        if eo_hidden is not None:
+            # router-dense: positions running this pass only to be scored are no key for any other position
+            for b, sample_idx in enumerate(selected_batch_indices):
+                hid = torch.nonzero(eo_hidden[sample_idx, selected_seq_indices[b]]).squeeze(1)
+                if hid.numel() == 0:
+                    continue
+                blk = new_attention_mask[b, 0]
+                diag = blk[hid, hid].clone()
+                blk[:, hid] = torch.finfo(new_attention_mask.dtype).min
+                blk[hid, hid] = diag
+
 
         new_position_ids = None
         if position_ids is not None:
@@ -317,10 +401,21 @@ class MoRLlamaDecoderLayer(nn.Module):
             self.training_step += 1
                     
         final_x, updates = x.clone(), x.clone()
-        
+
+        # EO (router-attn): late routing runs pass 1 first (eo/routing/late_route.pass_one); blocks is what the loop runs
+        r_in, blocks = x, self.block_list
+        if self.eo_route_after:
+            from eo.routing.late_route import pass_one
+            r_in, blocks = pass_one(self, x, attention_mask, position_ids, past_key_value, output_attentions, use_cache,
+                                    cache_position, position_embeddings, **kwargs)
+        if self.eo_router_ctx is not None:
+            self.eo_router_ctx.set(attention_mask, position_embeddings, cache_position)
+
         if not self.cfg.mor.rand_router:
             # Top-1 token-choice routing
-            router_weights = self.mor_router(x / self.cfg.mor.temp) 
+            router_weights = self.mor_router(r_in / self.cfg.mor.temp)
+            if self.eo_router_ctx is not None:
+                self.eo_router_ctx.clear()
             if "router_func" in self.cfg.mor.token and self.cfg.mor.token.router_func == "sigmoid":
                 router_probs = _router_probs = F.sigmoid(router_weights) * self.cfg.mor.token.get("alpha", 0.1) 
             else:
@@ -380,7 +475,10 @@ class MoRLlamaDecoderLayer(nn.Module):
                     self.eo_soft_by_class = torch.zeros(self.eo_n_classes, dtype=torch.float64, device=p.device
                         ).scatter_add_(0, cls.clamp(min=0).reshape(-1), (soft.detach().double() * (cls >= 0)).reshape(-1))
                 if priced:
-                    body = ((cls >= 1) & (cls <= self.eo_n_classes - 3)).to(soft.dtype)
+                    if self.eo_body_classes is None:
+                        body = ((cls >= 1) & (cls <= self.eo_n_classes - 3)).to(soft.dtype)
+                    else:   # router-dense: the trainer's body classes (the mixture's stream/class key)
+                        body = (self.eo_body_classes.to(cls.device)[cls.clamp(min=0)] & (cls >= 0)).to(soft.dtype)
                     self.eo_soft_depth = ((soft * body).sum(), body.sum())
                     # B1 Step 7b: the router's entropy per position from its own logits (alpha is 1.0 under
                     # "compute"), in fp32 through log_softmax so a vanishing probability never takes a log of 0
@@ -388,6 +486,11 @@ class MoRLlamaDecoderLayer(nn.Module):
                         logp = F.log_softmax(router_weights.float(), dim=-1)
                         ent = -(logp.exp() * logp).sum(-1)
                         self.eo_router_entropy = ((ent * body).sum(), body.sum())
+
+        # router-dense (see __init__): explored positions run every pass; run_top is the depth each position RUNS to
+        run_top, explore, exit_h, x_in = top_expert_indices, None, None, x
+        if self.eo_dense_explore is not None:
+            explore, run_top, exit_h = self._eo_dense_begin(top_expert_indices)
 
         if self.eo_row_index == "batch":
             with torch.no_grad():                # rows with no token in pass k >= 1 ahead of a row with one (realised depths)
@@ -398,7 +501,7 @@ class MoRLlamaDecoderLayer(nn.Module):
                     if empty.numel() and bool(has[int(empty[0]) + 1:].any()):
                         trig = True
                 self.eo_row_trigger = trig
-        for index, block in enumerate(self.block_list): 
+        for index, block in enumerate(blocks):
                         
             if 'kv_sharing' in self.cfg and self.cfg.kv_sharing.enable:
                 batched_x = x.clone()
@@ -416,8 +519,9 @@ class MoRLlamaDecoderLayer(nn.Module):
                             position_ids=position_ids,
                             cache_position=cache_position,
                             position_embeddings=position_embeddings,
-                            top_expert_indices=top_expert_indices, 
+                            top_expert_indices=run_top, 
                             index=index, 
+                            eo_hidden=None if explore is None or index == 0 else explore & (top_expert_indices < index),
                         )
                 
                 if batched_x is None:
@@ -459,6 +563,8 @@ class MoRLlamaDecoderLayer(nn.Module):
                 processed_unpad_x = batched_x_processed[i, :processed_indices.numel()] 
                 ri = batch_idx if self.eo_row_index == "batch" else i     # see __init__ (mor.token.row_index)
                 processed_expert_indices = torch.gather(top_expert_indices[ri], dim=0, index=processed_indices)
+                if explore is not None:
+                    self._eo_dense_record(exit_h, index, explore, batch_idx, processed_indices, processed_unpad_x)
                 
                 finished_indices = torch.where(processed_expert_indices == index)[0]
                 finished_indices_in_total = processed_indices[finished_indices]
@@ -475,7 +581,9 @@ class MoRLlamaDecoderLayer(nn.Module):
                 )
                 
                 if index < self.num_recursion - 1:
-                    unfinished_indices = torch.where(processed_expert_indices > index)[0]
+                    processed_run = processed_expert_indices if explore is None else \
+                        torch.gather(run_top[ri], dim=0, index=processed_indices)
+                    unfinished_indices = torch.where(processed_run > index)[0]
                     unfinished_indices_in_total = processed_indices[unfinished_indices]
                     
                     unfinished_src = torch.gather(processed_unpad_x, dim=0, index=unfinished_indices.view(-1, 1).expand(-1, hidden_dim)) 
@@ -487,6 +595,9 @@ class MoRLlamaDecoderLayer(nn.Module):
                         src=unfinished_src.to(x.dtype)  
                     )
             x = updates
+        if explore is not None:
+            self._eo_dense_finish(explore, exit_h, x_in, final_x, router_weights, top_expert_indices,
+                                  attention_mask, position_embeddings)
                 
         balancing_loss = None
         balancing_ratio = None
