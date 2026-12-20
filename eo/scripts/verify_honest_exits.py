@@ -29,6 +29,7 @@ the trainer's _honest_*). `.venv`, CPU, fp32. Every check ships with a deliberat
                                      | layer refuses it; (b) the hand sum over every body position
   HX5 The anneal. The trainer draws at update 2970 and not at 2971 (nor 3300); the update's honest line says so.
                                      | until 3300: still drawing at 2971
+  RD5 router-dense's RD5 on hx_mx's smoke (2 updates): its lines, the router moved, train = eval on checkpoint-2.
   HX6 The price's input. _ct_update's hard mean equals the hand mean over router-routed body positions (counts minus
       the drawn ones); on the hx smoke, every line's ct.hard_mean equals that hand mean from its counts and honest.counts.
                                      | the hand mean over every body position (counts as they are)
@@ -478,7 +479,22 @@ def hx6():
            {"every_body_unit": every, "every_body_smoke_equal": sm_ctl}, control=True)
 
 
-CHECKS = {"HX1": hx1, "HX2": hx2, "HX3": hx3, "HX4": hx4, "HX5": hx5, "HX6": hx6}
+# ====================================================================================================== RD5 on hx_mx
+def rd5_hx():
+    """router-dense's RD5 (the smoke's lines, the router moved, train = eval on checkpoint-2) on hx_mx's smoke: the
+    smoke hx_smoke_hx read through a link rd_smoke_hx_mx beside it."""
+    link = SMOKES / "rd_smoke_hx_mx"
+    if not link.exists():
+        link.symlink_to(SMOKES / "hx_smoke_hx")
+    keep = RD.SMOKES, RD.ARM
+    RD.SMOKES, RD.ARM = SMOKES, ARM
+    try:
+        RD.rd5()
+    finally:
+        RD.SMOKES, RD.ARM = keep
+
+
+CHECKS = {"HX1": hx1, "HX2": hx2, "HX3": hx3, "HX4": hx4, "HX5": hx5, "HX6": hx6, "RD5": rd5_hx}
 
 
 def main():
