@@ -366,6 +366,10 @@ def read(a) -> int:
                             else round(r[m] - meas[key][m], 5)) for m in ("E1", "map3")}
                 if gp and X in ("A", "R", "V5", "V8"):
                     d[X]["gap"] = {m: round(gp[m][X], 5) for m in ("E1", "map3")}
+                if gp and X == "V5":
+                    # V5 has one seed: its gap is §6.1.1's max of A's, R's and V8's, per measure; name whose it is
+                    d[X]["gap_rule"] = "V5 has one seed: max(gap_A, gap_R, gap_V8) per measure (plan 6.1.1)"
+                    d[X]["gap_from"] = {m: max(("A", "R", "V8"), key=lambda Y: gp[m][Y]) for m in ("E1", "map3")}
         r["vs_comparators_one_seed_descriptive"] = d
     if {"HX990_42", "HX990_43"} <= set(res["runs"]):
         a42, a43 = res["runs"]["HX990_42"], res["runs"]["HX990_43"]
