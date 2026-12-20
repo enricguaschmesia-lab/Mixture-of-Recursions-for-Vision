@@ -322,6 +322,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         self._dt_setup()
         self._mx_prepass_setup()
         self._dense_setup()
+        self._honest_setup()
 
     def log(self, logs, start_time=None):
         """The per-stream drain (eo/train/stream_losses.py) on training log lines, as EOTrainer's (MoR task mixture)."""
@@ -453,6 +454,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                         "routed = top-1 shares; check = max |realised CE - exit CE at the routed depth| (<= 64 a forward); "
                         "by_class[class index] = [explored n, the exits' CE SUMS (d = 1..Nr), routed counts (d = 1..Nr), "
                         "the CE SUM at the routed depth]"))
+                if getattr(self, "_honest", None) is not None:
+                    hdr["honest"] = dict(self._honest["block"], rule=(
+                        "eo/routing/honest_exits.py, per update: counts[class][depth] = the positions drawn to a uniform "
+                        "depth (included in `counts`; the router's own table is counts - honest.counts), n = their "
+                        "number, active = whether the update drew (update <= until and rate > 0); left out of the dense "
+                        "exploration, the price's soft term and the controller's hard mean"))
                 f.write(_json.dumps({"header": hdr}) + "\n")
                 d["started"] = True
             row = {"step": int(self.state.global_step), "counts": acc.tolist()}
@@ -467,6 +474,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             dense_row = self._dense_flush()
             if dense_row is not None:
                 row["dense"] = dense_row
+            honest_row = self._honest_flush()
+            if honest_row is not None:
+                row["honest"] = honest_row
             mx = getattr(self, "_mx", None)
             if mx is not None and mx["last"] is not None:      # P0 M8: the update's pre-pass, checked
                 row.update(mx["last"])
@@ -690,6 +700,10 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         if acc is None:
             raise RuntimeError("compute target: an update ended with no depth counts accumulated")
         m_soft = float(ct["sum"] / ct["cnt"])
+        hn = getattr(self, "_honest", None)
+        if hn is not None and hn["acc"] is not None:
+            # honest exits (6.1.4, HX6): the controller reads the router-routed positions only
+            acc = acc - hn["acc"].to(acc.device)
         m_hard = CT.hard_body_mean(acc, ct.get("body"))
         m_ent = float(ct["ent_sum"] / ct["ent_cnt"]) if ct["ent_sum"] is not None else float("nan")
         blk = ct["block"]
@@ -743,7 +757,11 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             dn["step"], dn["micro"] = gs, -1
         dn["micro"] += 1
         seed = DE.draw_seed(dn["block"]["seed"], "train", gs, dn["micro"], dn["rank"])
-        dn["layer"].eo_dense_explore = DE.explore_mask(labels, dn["block"]["rate"], seed)
+        explore = DE.explore_mask(labels, dn["block"]["rate"], seed)
+        hn = getattr(self, "_honest", None)
+        if hn is not None and hn["mask"] is not None:
+            explore = explore & ~hn["mask"].to(explore.device)     # honest exits: drawn positions are not explored
+        dn["layer"].eo_dense_explore = explore
         dn["cls"] = dn["layer"].eo_position_class       # the depth shares' class key, for the per-class statistics
 
     def _dense_after(self, model, outputs, labels):
@@ -754,7 +772,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         ctx, layer.eo_dense_out, layer.eo_dense_explore = layer.eo_dense_out, None, None
         if ctx is None:
             raise RuntimeError("router-dense: the MoR layer left no exits on a training forward")
-        trig, layer.eo_row_trigger = layer.eo_row_trigger, None   # mor.token.row_index batch (read_block requires it)
+        # mor.token.row_index batch (read_block requires it). Read, not cleared (mor-warmup, 2026-12-20): the training
+        # forward clears it after this call and logs it as the depth-shares line's top-level row_trigger too
+        trig = layer.eo_row_trigger
         if trig is None:
             raise RuntimeError("router-dense: the MoR layer reported no row-index trigger (mor.token.row_index batch)")
         res = DE.score(self.accelerator.unwrap_model(model), ctx, labels)
@@ -826,6 +846,78 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 "micro": a["micro"], "row_trigger": a["row_trigger"],
                 "by_class": {str(i): [int(b[0])] + [round(x, 4) for x in b[1:1 + D]] + [int(x) for x in b[1 + D:1 + 2 * D]]
                              + [round(b[1 + 2 * D], 4)] for i, b in enumerate(a["by_class"].tolist()) if b[0] > 0}}
+
+    # ---- EO: honest exits (Paper C plan 6.1.4, 2026-12-20; eo/routing/honest_exits.py) ----------------------------
+    # mor.token.honest: on each training forward up to `until` a seeded share of the body positions runs at a depth
+    # drawn uniformly, whatever the router says; they are left out of the dense exploration, the price's soft term (the
+    # MoR layer) and the controller's hard mean (_ct_update). Per update their counts go into the depth-shares line.
+    def _honest_setup(self):
+        from eo.routing import honest_exits as HE
+        self._honest = None
+        block = HE.read_block(self.cfg)
+        if block is None:
+            return
+        problems = []
+        if getattr(self, "_dense", None) is None:
+            problems.append("router-dense's exploration (mor.token.dense)")
+        ct = getattr(self, "_ct", None)
+        if ct is None or ct.get("body") is None:
+            problems.append("the compute target on the mixture's body classes")
+        if int(self.args.world_size) != 1:
+            problems.append("one process")
+        if problems:
+            raise ValueError("honest exits: needs " + "; ".join(problems))
+        layer = self._eo_depth["layer"]
+        self._honest = {"block": block, "layer": layer, "rank": int(self.args.process_index), "step": None,
+                        "micro": -1, "mask": None, "acc": None, "n": 0, "active": None,
+                        "body": torch.tensor(ct["body"], dtype=torch.bool), "D": int(layer.num_recursion)}
+
+    def _honest_before(self):
+        """Before a training forward (after its position classes are set): this forward's drawn positions."""
+        from eo.routing import honest_exits as HE
+        hn = self._honest
+        layer = hn["layer"]
+        gs = int(self.state.global_step)
+        if hn["step"] != gs:
+            hn["step"], hn["micro"] = gs, -1
+        hn["micro"] += 1
+        act = HE.active(hn["block"], gs + 1)
+        if hn["active"] is not None and hn["active"] != act and hn["acc"] is not None:
+            raise RuntimeError("honest exits: an update both drew and did not")
+        hn["active"] = act
+        hn["mask"] = None
+        layer.eo_honest = None
+        if not act:
+            return
+        cls = layer.eo_position_class
+        if cls is None:
+            raise RuntimeError("honest exits: no position classes on a training forward")
+        seed = HE.draw_seed(hn["block"]["seed"], "train", gs, hn["micro"], hn["rank"])
+        mask, dep = HE.draw(cls, hn["body"], hn["block"]["rate"], seed, hn["D"])
+        hn["mask"], hn["dep"], hn["cls"] = mask, dep, cls
+        layer.eo_honest = (mask, dep)
+
+    def _honest_after(self):
+        """After it: the drawn positions' counts by class and depth, accumulated for the update."""
+        from eo.routing import honest_exits as HE
+        hn = self._honest
+        hn["layer"].eo_honest = None
+        nc = int(hn["layer"].eo_n_classes)
+        if hn["mask"] is None:
+            c = torch.zeros((nc, hn["D"]), dtype=torch.long)
+        else:
+            c = HE.counts(hn["cls"], hn["mask"], hn["dep"], nc, hn["D"]).cpu()
+        hn["mask"] = hn["dep"] = hn["cls"] = None
+        hn["acc"] = c if hn["acc"] is None else hn["acc"] + c
+
+    def _honest_flush(self):
+        """The update's honest-exit counts for the depth-shares line, or None."""
+        hn = getattr(self, "_honest", None)
+        if hn is None or hn["acc"] is None:
+            return None
+        a, hn["acc"] = hn["acc"], None
+        act, hn["active"] = hn["active"], None
+        return {"counts": a.tolist(), "n": int(a.sum()), "active": bool(act)}
 
     def _ct_load(self, checkpoint):
         """On a resume: the controller saved with the checkpoint, refused if absent or under other settings. A
@@ -1844,6 +1936,9 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 layer.eo_position_class = self._eo_position_class(modality_ids, inputs["attention_mask"])
             layer.eo_depth_counts = layer.eo_soft_by_class = layer.eo_soft_depth = layer.eo_router_entropy = None
             dense = getattr(self, "_dense", None)
+            honest = getattr(self, "_honest", None)
+            if honest is not None:
+                self._honest_before()       # before the exploration draw, which leaves the drawn positions out
             if dense is not None:
                 self._dense_before(labels_for_per_modality)
             try:
@@ -1852,8 +1947,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 layer.eo_position_class = None
                 if dense is not None:
                     layer.eo_dense_explore = None
+                if honest is not None:
+                    layer.eo_honest = None
             if dense is not None:
                 self._dense_after(model, outputs, labels_for_per_modality)
+            if honest is not None:
+                self._honest_after()
             if layer.eo_depth_counts is None:
                 raise RuntimeError("the MoR layer counted no depths on a training forward")
             counts, layer.eo_depth_counts = layer.eo_depth_counts, None

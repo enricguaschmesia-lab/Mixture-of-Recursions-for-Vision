@@ -27,6 +27,12 @@ The switch smoke (a few updates on a card) is not here: a mixture micro-batch (1
 workstation's 12 GB cards (P2, 2026-12-07); it runs on the first assigned card (smoke rule: the warm-up's notes).
 
     .venv/bin/python eo/scripts/verify_warm_start_mx.py full --out <json>          (four local copies, every check)
+HX (Paper C plan 6.1.4, 2026-12-20; `full --arm hx`): the same checks for the honest-exits arm's copies (eo_mor_mx/hx_mx,
+hx_mx_s43, a dense router with honest exits) from R's checkpoint-990 only, into gate_hx/; WS4 is not rerun (the row-index
+fix is router-dense's RD7, rerun on this tree); WS5's order at 990. Extra controls: warm_start refuses an HX target with
+a key outside the allowed ones changed (mor.z_loss), an honest block without the dense block, and the dense block under
+the weighted gate.
+
     python eo/scripts/verify_warm_start_mx.py check --dest <run dir> --source <ckpt> --source-config eo_mor_mx/r_mx \\
         --target-config eo_mor_mx/wu_mx [--override k=v ...]                         (one copy: WS1-WS3, WS5's resume)
 """
@@ -55,6 +61,13 @@ SREC = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/src")
 CFG = {42: ("eo_mor_mx/r_mx", "eo_mor_mx/wu_mx"), 43: ("eo_mor_mx/r_mx_s43", "eo_mor_mx/wu_mx_s43")}
 GATE = Path("/data/enric/runs/pretrain/mor_router_inputs/mor-warmup/gate")
 OUT = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/gate.json")
+STEPS = (990, 1980)
+#: `full --arm hx` (the honest-exits arm, 2026-12-20): its configs, switch and paths
+HX = {"CFG": {42: ("eo_mor_mx/r_mx", "eo_mor_mx/hx_mx"), 43: ("eo_mor_mx/r_mx_s43", "eo_mor_mx/hx_mx_s43")},
+      "GATE": Path("/data/enric/runs/pretrain/mor_router_inputs/mor-warmup/gate_hx"),
+      "OUT": Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/hx/gate/ws_hx.json"), "STEPS": (990,)}
+ARM = "wu"
+OUT_WU = OUT
 RESULTS = []
 LAST = 3300
 
@@ -242,6 +255,12 @@ def controls(dest: Path, source: Path, seed: int):
     with open(t / ck / "optimizer.pt", "ab") as f:
         f.write(b"\0")
     expect_fail(f"WS5_ctl_changed_file_s{seed}", lambda: ws5_resume(t, tcfg))
+    if ARM == "hx":
+        for nm, t_c, ov in (("key_outside_allowed", tcfg_name, ["mor.z_loss=0.01"]),
+                            ("honest_without_dense", tcfg_name, ["~mor.token.dense"]),
+                            ("dense_weighted_gate", tcfg_name, ["mor.token.gating=weighted"])):
+            expect_fail(f"WS1_ctl_refuses_{nm}_s{seed}",
+                        lambda t_c=t_c, ov=ov: WS.check_configs(WS.compose(scfg), WS.compose(t_c, ov)))
     for p in GATE.glob("ctl_*"):
         shutil.rmtree(p)
 
@@ -258,7 +277,7 @@ def ws5_order():
         b = TM.build_train(TM.compose(tcfg))
         same = len(a) == len(b) and a.schedule.sha256() == b.schedule.sha256()
         n = 0
-        for s in (990, 1980):
+        for s in STEPS:
             for i in range(s * M, s * M + M):
                 x, y = a[i], b[i]
                 same &= sorted(x) == sorted(y) and all(torch.equal(x[k], y[k]) for k in x)
@@ -267,7 +286,7 @@ def ws5_order():
         if seed == 42:
             c = TM.build_train(TM.compose(CFG[43][1]))
             diff = any(not torch.equal(b[i]["input_ids"], c[i]["input_ids"]) if b[i]["input_ids"].shape == c[i]["input_ids"].shape
-                       else True for s in (990, 1980) for i in range(s * M, s * M + M))
+                       else True for s in STEPS for i in range(s * M, s * M + M))
             record("WS5_order_ctl_other_seed_differs", diff, {"differs": diff}, control=True)
             del c
         del a, b
@@ -337,7 +356,12 @@ def main(argv=None):
     f = sub.add_parser("full")
     f.add_argument("--out", type=Path, default=OUT)
     f.add_argument("--skip", default="", help="comma list of parts to skip: copies,controls,ws4,order")
+    f.add_argument("--arm", default="wu", choices=("wu", "hx"), help="hx: the honest-exits arm's copies (6.1.4)")
     a = ap.parse_args(argv)
+    if a.cmd == "full" and a.arm == "hx":
+        globals().update(HX, ARM="hx")
+        if a.out == OUT_WU:
+            a.out = HX["OUT"]
     if a.cmd == "check":
         ok = check_one(a.dest, a.source, a.source_config, a.target_config, a.override)
         if a.out:
@@ -345,11 +369,13 @@ def main(argv=None):
         print("ALL PASS" if ok else "FAILED")
         return 0 if ok else 1
     skip = set(filter(None, a.skip.split(",")))
+    if ARM == "hx":
+        skip.add("ws4")
     GATE.mkdir(parents=True, exist_ok=True)
     for seed in (42, 43):
-        for step in (990, 1980):
+        for step in STEPS:
             source = SRC[seed] / f"checkpoint-{step}"
-            dest = GATE / f"wu{step}_s{seed}"
+            dest = GATE / f"{ARM}{step}_s{seed}"
             scfg, tcfg = CFG[seed]
             if "copies" not in skip:
                 if dest.exists():

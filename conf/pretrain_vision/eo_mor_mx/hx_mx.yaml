@@ -1,0 +1,23 @@
+# @package _global_
+#
+# ARM HX-mx — Paper C MoR analyses plan 6.1.4 (2026-12-20, cleared for the seed-42 screen 20 Dec ~16:09): the honest-
+# exits arm. Warm-started from R42's checkpoint-990 (eo/train/warm_start.py, source eo_mor_mx/r_mx), a fresh learned
+# router trained as router-dense's dense_mx, with honest exits until the anneal. Seed 42.
+# Code: eo/routing/honest_exits.py, the override in model/mor_model/token_choice_router.py, the trainer's _honest_*
+# (util/trainer_pt.py). Notes: /data/enric/reports/paper_c/mor_router_inputs/notes/mor-warmup.md.
+#
+# The diff from dense_mx IN FULL:
+#   * mor.token.honest: on each training forward of updates 1..2970, 10% of the body positions (image, BEN class and
+#     map-cell positions) run at a depth drawn uniformly from 1..3, whatever the router says, and are trained by the LM
+#     loss there; they are left out of the dense exploration, the price's soft term and the controller's hard mean.
+#     From update 2971 (the anneal) none is drawn. At rate 0 the arm is dense_mx bit for bit (gate HX1).
+defaults:
+  - dense_mx
+  - _self_
+
+mor:
+  token:
+    honest:
+      rate: 0.1
+      seed: 1
+      until: 2970

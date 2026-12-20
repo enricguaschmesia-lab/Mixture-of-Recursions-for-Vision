@@ -1,0 +1,12 @@
+# @package _global_
+#
+# ARM HX-mx, seed 43 (not cleared: needs Enric's go after the seed-42 screen). The diff from hx_mx IN FULL: a_mx_s43's
+# diff from a_mx (seed 43, thread1.replay.record null).
+defaults:
+  - hx_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

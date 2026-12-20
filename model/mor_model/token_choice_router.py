@@ -144,6 +144,10 @@ class MoRLlamaDecoderLayer(nn.Module):
         self.eo_dense_explore = None
         self.eo_dense_out = None
         self.eo_body_classes = None     # router-dense: (n_classes,) bool, the classes the compute price counts (None: B1's)
+        # EO (honest exits, Paper C plan 6.1.4, 2026-12-20; eo/routing/honest_exits.py): a training forward handed
+        # eo_honest = (mask, depth), each (bs, seq_len), runs the masked positions at the drawn depth index whatever the
+        # router says, and leaves them out of the priced body. Plain attribute, nothing in the state dict; None: off.
+        self.eo_honest = None
 
     def _eo_table_draw(self, r: torch.Tensor) -> torch.Tensor:
         """B1 Step 8: each position's depth from the table, by the slot of the token it predicts (eo/train/depth_table.py);
@@ -175,6 +179,8 @@ class MoRLlamaDecoderLayer(nn.Module):
         explore = self.eo_dense_explore.to(top.device).bool()
         if tuple(explore.shape) != tuple(top.shape):
             raise ValueError(f"router-dense: explore mask {tuple(explore.shape)} for a {tuple(top.shape)} forward")
+        if self.eo_honest is not None and bool((explore & self.eo_honest[0].to(top.device).bool()).any()):
+            raise RuntimeError("honest exits: an explored position was also drawn (the trainer removes them)")
         run_top = torch.where(explore, torch.full_like(top, self.num_recursion - 1), top)
         return explore, run_top, [None] * self.num_recursion
 
@@ -445,6 +451,20 @@ class MoRLlamaDecoderLayer(nn.Module):
             _, top_expert_indices = torch.topk(router_probs, 1, dim=-1, sorted=False)
         weights = torch.gather(_router_probs, dim=-1, index=top_expert_indices) # [bs, seq_len, 1]
         top_expert_indices = top_expert_indices.squeeze(-1)  # [bs, seq_len]
+        # EO honest exits (see __init__): the drawn positions take their drawn depth; their gate weight is read at it
+        honest = None
+        if self.training and self.eo_honest is not None:
+            if self.cfg.mor.rand_router or self.cfg.mor.token.get("gating", "weighted") != "one":
+                raise ValueError("honest exits need a learned router and mor.token.gating one")
+            hm, hd = self.eo_honest
+            hm, hd = hm.to(top_expert_indices.device).bool(), hd.to(top_expert_indices.device).long()
+            if tuple(hm.shape) != tuple(top_expert_indices.shape) or tuple(hd.shape) != tuple(top_expert_indices.shape):
+                raise ValueError(f"honest exits: mask {tuple(hm.shape)} for a {tuple(top_expert_indices.shape)} forward")
+            if bool(((hd < 0) | (hd >= self.num_recursion)).any()):
+                raise ValueError("honest exits: a drawn depth outside 0..Nr-1")
+            honest = hm
+            top_expert_indices = torch.where(hm, hd, top_expert_indices)
+            weights = torch.gather(_router_probs, dim=-1, index=top_expert_indices.unsqueeze(-1))
         # EO (P0 M8): the trainer's router-only pre-pass hands each training forward the top-1 it counted for this
         # micro-batch; the number of positions where this forward's own top-1 differs is left for the trainer to log.
         if self.training and getattr(self, "eo_expect_top1", None) is not None:
@@ -479,6 +499,8 @@ class MoRLlamaDecoderLayer(nn.Module):
                         body = ((cls >= 1) & (cls <= self.eo_n_classes - 3)).to(soft.dtype)
                     else:   # router-dense: the trainer's body classes (the mixture's stream/class key)
                         body = (self.eo_body_classes.to(cls.device)[cls.clamp(min=0)] & (cls >= 0)).to(soft.dtype)
+                    if honest is not None:      # honest exits: the drawn positions are not the router's to price
+                        body = body * (~honest).to(body.dtype)
                     self.eo_soft_depth = ((soft * body).sum(), body.sum())
                     # B1 Step 7b: the router's entropy per position from its own logits (alpha is 1.0 under
                     # "compute"), in fp32 through log_softmax so a vanishing probability never takes a log of 0

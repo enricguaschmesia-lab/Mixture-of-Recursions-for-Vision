@@ -21,7 +21,8 @@ a COPY of the checkpoint into a new run directory that a learned-router run resu
 
 REFUSED: a source that is not a random-router MoR checkpoint, or is missing a resume file; target and source configs
 that differ in anything but `mor.rand_router` (and, for the compute target, its balancing mode and block; and
-`mor.token.row_index: batch`, router-dense's forward fix, which holds no tensor); a key or shape that does not line up;
+`mor.token.row_index: batch`, router-dense's forward fix, which holds no tensor; for router-dense's arm, the gate to
+`one`, its `mor.token.dense` block and the honest exits' `mor.token.honest`, DENSE_DIFF and HONEST_DIFF); a key or shape that does not line up;
 an existing destination.
 
 THE MIXTURE (Paper C, 16 Dec, point 1: the warm-up rerun in the mixture cell, arms eo_mor_mx/wu_mx(_s43)). A run on
@@ -93,6 +94,10 @@ COMPUTE_DIFF = {"mor.token.balancing", "mor.token.compute.target", "mor.token.co
                 "mor.token.compute.proportional", "mor.token.compute.price_init",
                 "mor.token.compute.measure", "mor.token.compute.deadband",     # these two since 2026-11-16 (B1 Step 6)
                 "mor.token.compute.confidence"}                                  # since 2026-11-17 (B1 Step 7b)
+#: router-dense's arm and the honest exits (Paper C plan 6.1.4, 2026-12-20): a target whose `mor.token.dense` block is set
+#: may also change the gate to `one` and set the dense block; one whose `mor.token.honest` block is set, that block too.
+DENSE_DIFF = {"mor.token.gating", "mor.token.dense.rate", "mor.token.dense.seed", "mor.token.dense.coeff"}
+HONEST_DIFF = {"mor.token.honest.rate", "mor.token.honest.seed", "mor.token.honest.until"}
 RECORD = "warm_start.json"
 
 
@@ -134,6 +139,16 @@ def check_configs(src_cfg, tgt_cfg) -> Dict:
     from eo.train import compute_target as CT
     diff = config_diff(src_cfg, tgt_cfg)
     allowed = ALLOWED_DIFF | (COMPUTE_DIFF if CT.read_block(tgt_cfg) is not None else set())
+    if tgt_cfg.mor.token.get("dense") is not None:
+        from eo.routing import dense_exits as DE
+        DE.read_block(tgt_cfg)          # raises unless gating one, compute, row_index batch, a learned router
+        if str(tgt_cfg.mor.token.get("gating", "weighted")) != "one":
+            raise ValueError("mor.token.dense: a warm start may set the gate to 'one' only")
+        allowed = allowed | DENSE_DIFF
+        if tgt_cfg.mor.token.get("honest") is not None:
+            from eo.routing import honest_exits as HE
+            HE.read_block(tgt_cfg)
+            allowed = allowed | HONEST_DIFF
     if ROW_DIFF in diff:
         if str(tgt_cfg.mor.token.get("row_index", "packed")) != "batch":
             raise ValueError(f"{ROW_DIFF}: a warm start may set it to 'batch' only, not "
