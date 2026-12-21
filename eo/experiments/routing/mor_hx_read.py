@@ -453,6 +453,32 @@ def read(a) -> int:
             v = WR.verdict_s(res["two_seeds"]["C1"], c2, cmp)
             res["two_seeds"].update({"compare": cmp, "verdict": v,
                                      "label": "learned not to route" if (v["carries_claim"] and uni) else None})
+            # as written (§6.1.1's C1), kept; beside it, the amended reading (added 21 Dec after the two-seed read, post
+            # hoc, Enric's decision put to him by mor-orch): when both seeds read uniform, C1 is read on its |delta| half
+            # alone (every slot's |delta| <= 0.3 in the plateau and late windows); rho and p are reported, not gating.
+            # Everywhere else C1 stays as §6.1.1 wrote it. The rest is §6.0's/§6.1.1's letter (WR.verdict_s).
+            c1w = res["two_seeds"]["C1"]
+            ts = res["two_seeds"]
+            ts["c1_as_written"] = v["C1_verdict"]
+            ts["works_as_written"] = v["works"]
+            ts["carries_claim_as_written"] = v["carries_claim"]
+            ts["label_as_written"] = ts["label"]
+            if uni:
+                c1a = all("max_abs" in c1w[w] and c1w[w]["max_abs"] <= WR.C1_BAND + 1e-12 for w in ("plateau", "late"))
+                amended = {w: {**c1w[w], "passes": bool("max_abs" in c1w[w] and c1w[w]["max_abs"] <= WR.C1_BAND + 1e-12)}
+                           for w in ("plateau", "late")}
+                va = WR.verdict_s(amended, c2, cmp)
+                ts["c1_amended"] = "pass on two seeds (|delta| half alone)" if c1a else "fail"
+                ts["works_amended"] = va["works"]
+                ts["carries_claim_amended"] = va["carries_claim"]
+                ts["label_amended"] = ("learned not to route (C1 amended post hoc for uniform tables)"
+                                       if va["carries_claim"] else None)
+                ts["verdict_amended"] = va
+                ts["amendment"] = ("added 21 Dec after the two-seed read: post hoc, Enric's decision, put to him by "
+                                   "mor-orch. C1 under a uniform outcome is read on its |delta| half alone; rho and p "
+                                   "beside, not gating. Everywhere else C1 stays as §6.1.1 wrote it.")
+            else:
+                ts["c1_amended"] = "not applicable: the amendment covers only both seeds uniform"
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     (out / "read.json").write_text(json.dumps(res, indent=1, default=float) + "\n")
@@ -518,7 +544,16 @@ def report(res: dict) -> str:
             for X, c in ts["compare"].items():
                 L.append(f"- vs {X}: " + json.dumps(c, default=float))
             L.append(f"- verdict (§6.0's reading): {json.dumps(ts['verdict'], default=float)}")
-            L.append(f"- label: {ts['label']}")
+            L.append(f"- **as written:** C1 {ts['c1_as_written']}, works {ts['works_as_written']}, carries the claim "
+                     f"{ts['carries_claim_as_written']}, label {ts['label_as_written']}")
+            if "works_amended" in ts:
+                L.append(f"- **with C1 amended post hoc** ({ts['amendment']}): C1 {ts['c1_amended']}, works "
+                         f"{ts['works_amended']}, carries the claim {ts['carries_claim_amended']}, label "
+                         f"{ts['label_amended']}")
+                u2 = {k: r.get("vs_comparators_one_seed_descriptive", {}).get("U2") for k, r in res["runs"].items()
+                      if k in ("HX990_42", "HX990_43")}
+                L.append(f"  - HX - U2 beside it (descriptive): {json.dumps(u2)}")
+                L.append(f"  - amended verdict detail: {json.dumps(ts['verdict_amended'], default=float)}")
         else:
             L.append("- the comparisons on E1 and map3 wait for both seeds' E1")
     return "\n".join(L) + "\n"
