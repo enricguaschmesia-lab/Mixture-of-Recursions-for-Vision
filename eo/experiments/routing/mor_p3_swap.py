@@ -17,6 +17,11 @@ row's own; the swapped token's query, key, value, residual and MLP are its own. 
     read      F-A7's rules, the descriptive reads, tables T22-T23 (appended to features/tables.md after T21), fig_swap.png
     tables    T22-T23 and the figure again, from the stored read.json
 
+--save 990 (run, read, tables): F-A9's rerun at checkpoint-990 (mor-features.md §R13, §R15). The weights are that
+checkpoint's, the reference depth is M-A1's fp32 capture at 990 (behind F-A9's gates), F-A7's rules read the modalities
+coupled at 990 on both seeds, §R15's descriptive reads D1-D3 are added, and the outputs go to swap/s990/ (table T27,
+appended after T26). The default, 3300, is F-A7's run, unchanged.
+
 Outputs: /data/enric/reports/paper_c/mor_point2/features/swap/.
 """
 from __future__ import annotations
@@ -40,8 +45,43 @@ SHARE = 0.5
 TOL_X, CTRL_X, TOL_D, CTRL_D = 1e-4, 1e-3, 1e-4, 1e-3
 CHUNK = 2048
 GS1_ROWS = (0, 4032)          # the first row of the two batches GS1 checks: rows 0-3 and S1GRD's rows 4032-4035
+SAVE = 3300                   # F-A7's checkpoint; F-A9 reruns the swap at 990 (mor-features.md §R13, §R15)
+D_T = 0.1                     # §R15's D1/D2 split: |kappa at the save| >= 0.1 on that seed (F-A6's coupling threshold)
 C1, C2, TX, TX2, GR = FQ.C1, FQ.C2, FQ.TX, FQ.TX2, FQ.GR
 say, spearman, kappa_ci = FQ.say, FQ.spearman, FQ.kappa_ci
+
+
+def out_dir_for(save):
+    """F-A7's outputs at 3300 stay in swap/; a rerun at another save (F-A9) writes swap/s<save>/."""
+    return OUT if save == SAVE else OUT / f"s{save}"
+
+
+def reference(body, save):
+    """The router's real expected depth at every E1 position (4,416 x 989): Tier X's CPU pass at 3300 (F-A7); at another
+    save, M-A1's fp32 capture with D computed as F-A9 computes it, behind F-A9's gates GK0-GK2."""
+    if save == SAVE:
+        return np.load(FQ.OUT / f"x_{body}.npz")["D_real"]
+    import mor_p3_kappa as KP
+    if not json.loads((KP.OUT / "gates.json").read_text())["all_pass"]:
+        raise SystemExit("F-A9's capture gates do not pass")
+    _, D, _, _ = KP.capture(body, save)
+    return D
+
+
+def coupling_at(save):
+    """{modality: (sign, {seed: kappa_real})}. At 3300: F-A6's coupling and Tier X's kappa. At another save: F-A9's
+    kappa at that save, coupled iff >= 0.1 on both seeds (+1) or <= -0.1 on both (-1), F-A6's rule (§R15)."""
+    if save == SAVE:
+        fr = json.loads((FQ.OUT / "read.json").read_text())["per_modality"]
+        return {n: (int(fr[n]["coupled"]), {b: fr[n][b]["k_real"] for b in A_}) for n in MODS.values()}
+    import mor_p3_kappa as KP
+    kr = json.loads((KP.OUT / "read.json").read_text())["per_modality"]
+    out = {}
+    for n in MODS.values():
+        k = {b: kr[n]["by_seed"][b]["saves"][str(save)]["kappa"] for b in A_}
+        sg = 1 if all(v >= KP.STATUS_T for v in k.values()) else (-1 if all(v <= -KP.STATUS_T for v in k.values()) else 0)
+        out[n] = (sg, k)
+    return out
 
 
 # ================================================================================================= the designs
@@ -262,20 +302,22 @@ def cmd_run(a):
     import torch
     from eo.eval import teacher_forced as TF
     from eo.generate import conditional as G
-    body = a.model
+    body, save = a.model, a.save
     st = json.loads((OUT / "selftest.json").read_text())
     if not st["all_pass"]:
         raise SystemExit("the selftest does not pass: run `selftest` first")
-    gx = json.loads((FQ.OUT / f"gates_x_{body}.json").read_text())
-    if not gx["all_pass"] or gx["smoke"]:
-        raise SystemExit(f"F-A6's capture of {body} does not pass its gates")
+    if save == SAVE:
+        gx = json.loads((FQ.OUT / f"gates_x_{body}.json").read_text())
+        if not gx["all_pass"] or gx["smoke"]:
+            raise SystemExit(f"F-A6's capture of {body} does not pass its gates")
     des, off, K, lf, frame = design()
     comp_w, own_w = worklists(des)
     z1 = np.load(FQ.READ1 / f"e1_{body}" / "checkpoint-3300" / "tokens_router.npz")
-    Dreal = np.load(FQ.OUT / f"x_{body}.npz")["D_real"]                # Tier X: the router on the model's own x
+    Dreal = reference(body, save)               # the router on the model's own x: Tier X at 3300, M-A1's capture else
     n_rows, L1 = z1["depth"].shape
-    gs0 = FQ.sha_check(body, saves=(3300,))
-    model, _ = FQ.load_model(body, 3300)
+    assert Dreal.shape == (n_rows, L1), (Dreal.shape, n_rows, L1)
+    gs0 = FQ.sha_check(body, saves=(save,))
+    model, _ = FQ.load_model(body, save)
     ri = FQ.RouterInput(model)
     l0 = Layer0(model)
     _, cfg = G.build_model(FQ.ARM_ROWS, None, device="cpu")
@@ -285,7 +327,7 @@ def cmd_run(a):
     TF.check_layout(model, ds)
     bs = loader.batch_size
     max_b = a.max_batches or None
-    out_dir = OUT / "smoke" if max_b else OUT
+    out_dir = out_dir_for(save) / "smoke" if max_b else out_dir_for(save)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     own_D = {m: np.full((len(d["codes"]), N_OWN), np.nan, np.float32) for m, d in des.items()}
@@ -407,7 +449,8 @@ def cmd_run(a):
                 "control_fails": all(gs2[n]["control_share_over_1e-3"] >= 0.5 for n in coupled if n in gs2)},
         "GS3": {"labels_equal": bool(gs3_equal), "control_rolled_differ": bool(gs3_rolled_differ),
                 "pass": bool(gs3_equal), "control_fails": bool(gs3_rolled_differ)},
-        "rows": int(row0), "smoke": bool(max_b), "seconds": round(time.time() - t0, 1),
+        "rows": int(row0), "smoke": bool(max_b), "seconds": round(time.time() - t0, 1), "save": int(save),
+        "reference": "Tier X, the CPU pass" if save == SAVE else "M-A1's fp32 capture (GTX TITAN X), F-A9",
         "complete": bool(all(np.isfinite(own_D[m]).all() and np.isfinite(comp_D[m]).all() for m in des)),
     }
     if max_b:
@@ -434,15 +477,17 @@ def cmd_run(a):
 
 def cmd_read(a):
     FQ.cpu_only()
+    save = a.save
+    od = out_dir_for(save)
     des, off, K, lf, frame = design()
     st = json.loads((OUT / "selftest.json").read_text())
-    gs = {b: json.loads((OUT / f"gates_{b}.json").read_text()) for b in A_}
+    gs = {b: json.loads((od / f"gates_{b}.json").read_text()) for b in A_}
     stop = [k for k, v in (("selftest", st["all_pass"]), *[(f"gates {b}", gs[b]["all_pass"]) for b in A_]) if not v]
     if stop or any(gs[b]["smoke"] or not gs[b]["complete"] for b in A_):
         raise SystemExit(f"a gate fails, or a run is a smoke or incomplete: {stop}")
-    fr = json.loads((FQ.OUT / "read.json").read_text())["per_modality"]
-    Z = {b: np.load(OUT / f"swap_{b}.npz") for b in A_}
-    Dreal = {b: np.load(FQ.OUT / f"x_{b}.npz")["D_real"] for b in A_}
+    cp = coupling_at(save)
+    Z = {b: np.load(od / f"swap_{b}.npz") for b in A_}
+    Dreal = {b: reference(b, save) for b in A_}
     res, deciles = {}, {}
     for m, d in des.items():
         name = MODS[m]
@@ -452,7 +497,7 @@ def cmd_read(a):
                                       else d["own"][k.split("_", 1)[1]]), (name, k, b)
         y, codes = d["y"], d["codes"]
         r, p, c = frame[m]
-        row = {"n_e1_codes": int(len(codes)), "coupled": int(fr[name]["coupled"])}
+        row = {"n_e1_codes": int(len(codes)), "coupled": int(cp[name][0])}
         dec = np.argsort(np.argsort(y, kind="stable"), kind="stable") * 10 // len(y)
         deciles[name] = {"log_f": [float(np.median(y[dec == q])) for q in range(10)]}
         for b in A_:
@@ -462,7 +507,7 @@ def cmd_read(a):
             Dr5 = Dreal[b][d["comp_rows"], d["comp_pos"]].astype(np.float64)
             rr, Down, Dcomp = aggregate(y, codes, z[f"{m}_own_D"].astype(np.float64), d["own"]["orig"],
                                         z[f"{m}_comp_D"].astype(np.float64), d["probes"], Dcode, Dr5)
-            assert abs(rr["k_real"] - fr[name][b]["k_real"]) < 1e-9, (name, b, rr["k_real"], fr[name][b]["k_real"])
+            assert abs(rr["k_real"] - cp[name][1][b]) < 1e-9, (name, b, rr["k_real"], cp[name][1][b])
             rr["k_own_ci"] = kappa_ci(y, Down)
             rr["k_comp_ci"] = kappa_ci(y, Dcomp)
             sa, sb, si = var_shares(z[f"{m}_own_D"])
@@ -483,6 +528,18 @@ def cmd_read(a):
             row["verdict"] = verdict(tuple(row["own_pass"]), tuple(row["comp_pass"]))
         else:
             row["verdict"] = "not coupled (reported only)"
+        if save != SAVE:                                   # §R15's descriptive reads, per seed
+            for b in A_:
+                rr = row[b]
+                if abs(rr["k_real"]) >= D_T:
+                    rr["D1"] = {"s_own": rr["s_own"], "s_comp": rr["s_comp"],
+                                "code_carries": bool(rr["s_own"] >= SHARE and rr["s_comp"] < SHARE)}
+                else:
+                    ko, kc = rr["k_own_ci"], rr["k_comp_ci"]
+                    rr["D2"] = {"hidden_push": bool(rr["k_own"] >= D_T and ko[0] > 0 and rr["k_comp"] <= -D_T
+                                                    and kc[1] < 0),
+                                "no_push_yet": bool(ko[0] <= 0 <= ko[1] or abs(rr["k_own"]) < D_T)}
+                say(name, b, "D1" if "D1" in rr else "D2", rr.get("D1", rr.get("D2")))
         res[name] = row
         say(name, "verdict:", row["verdict"])
     doc = {"per_modality": res, "deciles": deciles,
@@ -491,7 +548,9 @@ def cmd_read(a):
                                 "GS2_max_abs": max(v["max_abs_diff"] for v in gs[b]["GS2"]["per_modality"].values()),
                                 "seconds": gs[b]["seconds"]} for b in A_},
            "design": {"N_OWN": N_OWN, "K_CELLS": K_CELLS, "P_PROBES": P_PROBES, "share": SHARE}}
-    (OUT / "read.json").write_text(json.dumps(doc, indent=1) + "\n")
+    if save != SAVE:
+        doc["save"] = int(save)
+    (od / "read.json").write_text(json.dumps(doc, indent=1) + "\n")
     tables(doc)
     figure(doc)
     say("read done")
@@ -499,7 +558,7 @@ def cmd_read(a):
 
 
 def cmd_tables(a):
-    doc = json.loads((OUT / "read.json").read_text())
+    doc = json.loads((out_dir_for(a.save) / "read.json").read_text())
     tables(doc)
     figure(doc)
     say("tables and figure done")
@@ -511,6 +570,8 @@ def f2(x):
 
 
 def tables(doc):
+    if doc.get("save", SAVE) != SAVE:
+        return tables_at(doc)
     P = doc["per_modality"]
     L = ["### T22. The swap test (F-A7): does the frequency coupling come from the code itself or from its company? "
          "κ = Spearman(log f, the code's mean expected depth) over E1 codes, A42 / A43. Own: every code placed in the "
@@ -544,12 +605,54 @@ def tables(doc):
           + "."]
     text = "\n".join(L) + "\n"
     (OUT / "tables_swap.md").write_text(text)
-    tpath = FQ.FEAT / "tables.md"               # mor_p3_features.py `tables` and mor_p3_freq.py append these too
-    old = tpath.read_text()
-    mark = "\n### T22."
-    if mark in old:
-        old = old[:old.index(mark)]
-    tpath.write_text(old.rstrip("\n") + "\n\n" + text)
+    FQ.put_section("\n### T22.", text)         # mor_p3_features.py `tables` and mor_p3_freq.py append these too
+
+
+def tables_at(doc):
+    """T27: the swap at another save (F-A9's rerun at 990), beside F-A7's 3300 read (T22)."""
+    save, P = doc["save"], doc["per_modality"]
+    ref = json.loads((OUT / "read.json").read_text())["per_modality"]      # F-A7's read at 3300
+    L = [f"### T27. The swap test again at checkpoint {save} (F-A9's call, §R15): κ = Spearman(log f, the code's mean "
+         f"expected depth) over E1 codes, the real one from M-A1's capture at {save}; own and company as in T22. No "
+         "modality is coupled on both seeds at this save, so F-A7's rules read nothing here. §R15's descriptive "
+         f"reads: D1 where the seed's |κ| ≥ {D_T} (the code carries it iff s own ≥ {SHARE} and s company < {SHARE}); "
+         f"D2 where it is below (a hidden push iff κ own ≥ {D_T} and κ company ≤ -{D_T}, both intervals off 0; no "
+         f"push yet iff κ own's interval holds 0 or |κ own| < {D_T}). A42 / A43; the last two columns are T22's "
+         "values at 3300.", "",
+         f"| modality | κ real {save} | κ own {save} [95% CI] | κ company {save} [95% CI] | s own / s company | "
+         "reading (D1 or D2) | κ own 3300 | κ company 3300 |", "|---|---|---|---|---|---|---|---|"]
+    ci = lambda x, k: f"{f2(x[k])} [{x[k + '_ci'][0]:+.2f}, {x[k + '_ci'][1]:+.2f}]"    # noqa: E731
+
+    def reading(x):
+        if "D1" in x:
+            return f"D1: {'the code carries it' if x['D1']['code_carries'] else 'not the code alone'}"
+        d = x["D2"]
+        return "D2: " + ("a hidden push" if d["hidden_push"] else "no push yet" if d["no_push_yet"] else "neither")
+    for name, r in P.items():
+        a, b = r["A42"], r["A43"]
+        sh = lambda x: f"{f2(x['s_own'])} / {f2(x['s_comp'])}" if "D1" in x else "–"   # noqa: E731
+        L.append(f"| {name} | {f2(a['k_real'])} / {f2(b['k_real'])} | {ci(a, 'k_own')} / {ci(b, 'k_own')} | "
+                 f"{ci(a, 'k_comp')} / {ci(b, 'k_comp')} | A42 {sh(a)}; A43 {sh(b)} | A42 {reading(a)}; "
+                 f"A43 {reading(b)} | {f2(ref[name]['A42']['k_own'])} / {f2(ref[name]['A43']['k_own'])} | "
+                 f"{f2(ref[name]['A42']['k_comp'])} / {f2(ref[name]['A43']['k_comp'])} |")
+    L += ["", f"Variance shares of the expected depth at {save} (descriptive, as T23): own grid code / context / rest, "
+          "and the additive fit; A42 / A43, with T23's 3300 code share beside.", "",
+          "| modality | own grid: code | own grid: context | own grid: rest | additive fit | own grid: code at 3300 |",
+          "|---|---|---|---|---|---|"]
+    for name, r in P.items():
+        a, b = r["A42"], r["A43"]
+        g = lambda k2: f"{a['own_grid'][k2]:.2f} / {b['own_grid'][k2]:.2f}"            # noqa: E731
+        L.append(f"| {name} | {g('code')} | {g('context')} | {g('rest')} | {f2(a['additive_fit'])} / "
+                 f"{f2(b['additive_fit'])} | {ref[name]['A42']['own_grid']['code']:.2f} / "
+                 f"{ref[name]['A43']['own_grid']['code']:.2f} |")
+    gn = doc["gate_numbers"]
+    L += ["", "Gates: " + "; ".join(f"{k} {'pass' if v else 'FAIL'}" for k, v in doc["gates"].items()) + ". "
+          + "; ".join(f"{b}: the hand path equals the model's own router input to {gn[b]['GS1_max_rel']:.1e} "
+                      f"(relative), the identity swap's depth equals M-A1's capture to {gn[b]['GS2_max_abs']:.1e}"
+                      for b in A_) + "."]
+    text = "\n".join(L) + "\n"
+    (out_dir_for(save) / f"tables_swap_s{save}.md").write_text(text)
+    FQ.put_section("\n### T27.", text)
 
 
 def figure(doc):
@@ -558,6 +661,8 @@ def figure(doc):
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     P, Dd = doc["per_modality"], doc["deciles"]
+    early = doc.get("save", SAVE) != SAVE
+    ref = json.loads((OUT / "read.json").read_text())["per_modality"] if early else None    # F-A7's read at 3300
     fig, axes = plt.subplots(2, 6, figsize=(17, 7.4), gridspec_kw={"height_ratios": [1.3, 0.8]})
     for j, name in enumerate(MODS.values()):
         r = P[name]
@@ -578,6 +683,38 @@ def figure(doc):
         for sp in ("top", "right"):
             ax.spines[sp].set_visible(False)
         ax2 = axes[1, j]
+        if early:                                   # §R15's D3: κ real, own and company at this save and at 3300
+            keys3 = (("k_real", "real"), ("k_own", "the code itself"), ("k_comp", "its company"))
+            ax2.set_yticks(range(3))
+            ax2.set_yticklabels([lab for _, lab in keys3] if j == 0 else [], fontsize=8.5, color=TX)
+            ax2.set_ylim(2.6, -0.6)
+            ax2.set_xlim(-0.75, 0.75)
+            for i, (k, _) in enumerate(keys3):
+                for dy, b, col in ((-0.17, "A42", C1), (0.17, "A43", C2)):
+                    ci = r[b].get(k + "_ci")
+                    if ci is not None:
+                        ax2.plot(ci, [i + dy] * 2, color=col, lw=1.6, solid_capstyle="round")
+                    ax2.plot([r[b][k]], [i + dy], "o", color=col, ms=5.5, mec="white", mew=0.8, zorder=3)
+                    ax2.plot([ref[name][b][k]], [i + dy], "o", mfc="white", mec=col, mew=1.3, ms=5.5, zorder=3)
+            for v in (-0.1, 0.1):
+                ax2.axvline(v, color=GR, lw=0.8, ls=":")
+            ax2.axvline(0, color=TX2, lw=0.8)
+            short = {True: "code", False: "not code"}
+            lab = []
+            for b in A_:
+                x = r[b]
+                if "D1" in x:
+                    lab.append(f"{b[1:]}: D1 {short[x['D1']['code_carries']]}")
+                else:
+                    lab.append(f"{b[1:]}: D2 " + ("hidden push" if x["D2"]["hidden_push"] else
+                                                  "no push yet" if x["D2"]["no_push_yet"] else "neither"))
+            ax2.set_title("; ".join(lab), fontsize=8.5, color=TX, loc="left")
+            ax2.set_xlabel(f"κ: {doc['save']} filled (95% CI), 3300 open", fontsize=8, color=TX2)
+            ax2.tick_params(labelsize=8, colors=TX2)
+            ax2.grid(axis="x", color="#ececec", lw=0.8)
+            for sp in ("top", "right"):
+                ax2.spines[sp].set_visible(False)
+            continue
         keys = (("s_own", "the code itself"), ("s_comp", "its company"))
         ax2.set_yticks(range(2))
         ax2.set_yticklabels([lab for _, lab in keys] if j == 0 else [], fontsize=8.5, color=TX)
@@ -611,11 +748,15 @@ def figure(doc):
          Line2D([], [], color=TX2, lw=1.7, ls=":", label="its company, with other codes in it")]
     fig.legend(handles=h, loc="upper left", bbox_to_anchor=(0.01, 0.905), ncol=5, frameon=False, fontsize=8.5)
     fig.suptitle("The swap test: is \"frequent codes go deep\" carried by the code itself or by its company? "
-                 "(E1, checkpoint 3300)", x=0.01, ha="left", fontsize=12.5, color=TX, fontweight="bold")
+                 f"(E1, checkpoint {doc.get('save', SAVE)})", x=0.01, ha="left", fontsize=12.5, color=TX,
+                 fontweight="bold")
     fig.text(0.01, 0.935, "Row 1: mean expected depth by frequency decile. Row 2: the share of the coupling κ = "
-             "Spearman(log f, depth) that each swap keeps (dashed: F-A7's 0.5 bar).", fontsize=9, color=TX2)
+             "Spearman(log f, depth) that each swap keeps (dashed: F-A7's 0.5 bar)." if not early else
+             "Row 1: mean expected depth by frequency decile. Row 2 (§R15's D3): each seed's κ = Spearman(log f, depth) "
+             "for the real data, the code itself and its company, at this save and at 3300 (dotted: ±0.1); "
+             "title: the D1/D2 reading.", fontsize=9, color=TX2)
     fig.tight_layout(rect=(0, 0, 1, 0.87))
-    fig.savefig(OUT / "fig_swap.png", dpi=150)
+    fig.savefig(out_dir_for(doc.get("save", SAVE)) / "fig_swap.png", dpi=150)
     plt.close(fig)
 
 
@@ -628,8 +769,9 @@ def main():
     r = sp.add_parser("run")
     r.add_argument("--model", choices=A_, required=True)
     r.add_argument("--max-batches", type=int, default=0)
-    sp.add_parser("read")
-    sp.add_parser("tables")
+    r.add_argument("--save", type=int, choices=(990, SAVE), default=SAVE)
+    for c in ("read", "tables"):
+        sp.add_parser(c).add_argument("--save", type=int, choices=(990, SAVE), default=SAVE)
     a = ap.parse_args()
     return {"selftest": cmd_selftest, "run": cmd_run, "read": cmd_read, "tables": cmd_tables}[a.cmd](a)
 

@@ -62,6 +62,29 @@ def say(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
 
 
+# features/tables.md's appended sections, in order. Each script writes its own section and keeps the later ones.
+APPENDED = (("\n### T19.", "freq/tables_freq.md"),           # F-A6, this script
+            ("\n### T22.", "swap/tables_swap.md"),           # F-A7, mor_p3_swap.py
+            ("\n### T24.", "value/tables_value.md"),         # F-A8, mor_p3_value.py
+            ("\n### T26.", "kappa/tables_kappa.md"),         # F-A9, mor_p3_kappa.py
+            ("\n### T27.", "swap/s990/tables_swap_s990.md"),  # F-A9's swap at 990, mor_p3_swap.py --save 990
+            ("\n### T28.", "s8/s8.md"))                       # S8 (F-A10), mor_p3_s8.py
+
+
+def put_section(mark, text):
+    """Write one appended section of features/tables.md: everything before the first of this and the later sections is
+    kept, then this text, then each later section's stored file, one blank line between sections."""
+    tpath = FEAT / "tables.md"
+    old = tpath.read_text()
+    marks = [m for m, _ in APPENDED]
+    i = marks.index(mark)
+    cut = [old.index(m) for m in marks[i:] if m in old]
+    if cut:
+        old = old[:min(cut)]
+    later = [(FEAT / f).read_text() for _, f in APPENDED[i + 1:] if (FEAT / f).exists()]
+    tpath.write_text(old.rstrip("\n") + "\n\n" + "\n\n".join(t.rstrip("\n") for t in [text] + later) + "\n")
+
+
 # ================================================================================================= basics
 
 def cpu_only():
@@ -1094,14 +1117,7 @@ def tables(doc, w, gx):
                  f"shifted control {gx[b]['GX1']['control_shifted_agree']:.3f}" for b in A_) + ".")
     text = "\n".join(L) + "\n"
     (OUT / "tables_freq.md").write_text(text)
-    tpath = FEAT / "tables.md"                 # mor_p3_features.py `tables` appends freq/tables_freq.md too
-    old = tpath.read_text()
-    mark = "\n### T19."
-    if mark in old:
-        old = old[:old.index(mark)]
-    swap = FEAT / "swap" / "tables_swap.md"     # T22-T23 (mor_p3_swap.py, F-A7) stay after T21
-    tail = "\n" + swap.read_text().rstrip("\n") + "\n" if swap.exists() else ""
-    tpath.write_text(old.rstrip("\n") + "\n\n" + text.rstrip("\n") + "\n" + tail)
+    put_section("\n### T19.", text)           # mor_p3_features.py `tables` appends freq/tables_freq.md too
 
 
 def figure(doc, w, X, frame, e1c, lf):
