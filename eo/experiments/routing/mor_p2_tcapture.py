@@ -16,6 +16,13 @@ locations x 4 dates). Rule: mor-clouds notes §6 (2026-12-18 12:42 CET), written
              depth 2 and g12 +0.1 on R; A's depth +0.5 at high difficulty) and on a null; checks the verdicts.
 
 Outputs: /data/enric/reports/paper_c/mor_point2/tcapture/<model>[_smokeN]/{ce.npz, capture.json}.
+
+S4 of the features analysis (mor-features notes §R2, amendment F-A3, 2026-12-20 16:14 CET): capture --set temporal runs
+the same passes on the full temporal set (14 blocks: DEM, LULC, and S2L2A, S1GRD, NDVI at each of 4 dates) into
+/data/enric/reports/paper_c/mor_point2/features/s4/temporal/<model>[_smokeN][_cpu]/, with gate G5 added for the learned
+routers: the own-routing CE per target modality, reduced as the training eval reduces it, within 0.05 nats of the run's
+logged eval at 3300 (control: the logged eval at 1980 is farther on every modality). The default --set
+temporal_S2L2A is step 4, unchanged.
 """
 from __future__ import annotations
 
@@ -37,11 +44,28 @@ MODELS = {"R42": (PH3 / "mxr_m1_s42_20261208_1133", "eo_mor_mx/r_mx", "rand"),
           "A42": (W / "mxa_m1_s42_20261208_0325", "eo_mor_mx/a_mx", "learned"),
           "A43": (W / "mxa_m2_s43_20261208_1608", "eo_mor_mx/a_mx_s43", "learned")}
 CKPT, SET, NC = 3300, "temporal_S2L2A", 196
+S4OUT = Path(os.environ.get("TCAP_S4_OUT", "/data/enric/reports/paper_c/mor_point2/features/s4"))
+SETS = ("temporal_S2L2A", "temporal")
+G5_MODS = {1: "S2L2A", 2: "S1GRD", 4: "DEM", 5: "NDVI", 6: "LULC"}      # eo_vocab's ids; Date (9) is reported only
+G5_TOL = 0.05
 
 
-def m1_rows(run, ckpt):
+def out_dir(model, sset, smoke=0, cpu=False):
+    tag = model + (f"_smoke{smoke}" if smoke else "") + ("_cpu" if cpu else "")
+    return OUT / tag if sset == SET else S4OUT / sset / tag
+
+
+def logged_eval(run_dir, sset, step):
+    """The run's logged per-modality eval CE on `sset` at `step` (trainer_state.json of checkpoint-3300)."""
+    s = json.loads((run_dir / f"checkpoint-{CKPT}" / "trainer_state.json").read_text())
+    pre = f"eval_{sset}_loss_"
+    return {k[len(pre):]: float(v) for e in s["log_history"] if e.get("step") == step
+            for k, v in e.items() if k.startswith(pre)}
+
+
+def m1_rows(run, ckpt, sset=SET):
     """M-A1's capture of the set, cut into its micro-batches: list of dicts with depth, input_ids (B, L-1)."""
-    z = np.load(CAPS / run / f"checkpoint-{ckpt}" / "fp32" / f"tasks_{SET}.npz")
+    z = np.load(CAPS / run / f"checkpoint-{ckpt}" / "fp32" / f"tasks_{sset}.npz")
     out, off = [], 0
     for B, L in z["shapes"]:
         n = int(B) * int(L)
@@ -69,7 +93,8 @@ def cmd_capture(a):
     from verify_mor_mx_eval import compose_cfg
 
     run_dir, conf, kind = MODELS[a.model]
-    d_out = OUT / (a.model + (f"_smoke{a.smoke}" if a.smoke else "") + ("_cpu" if a.cpu else ""))
+    sset = a.set
+    d_out = out_dir(a.model, sset, a.smoke, a.cpu)
     if (d_out / "capture.json").exists():
         return print("skip, done:", d_out)
     d_out.mkdir(parents=True, exist_ok=True)
@@ -86,11 +111,11 @@ def cmd_capture(a):
     model, _, loaded = build_temporal(conf, str(run_dir / f"checkpoint-{CKPT}"), device=dev)
     layer = TF.find_mor_layers(model)[0]
     assert (kind == "learned") == hasattr(layer, "mor_router")
-    ds = TM.build_eval(compose_cfg(conf, ["thread1.replay.record=null"]))[SET]
+    ds = TM.build_eval(compose_cfg(conf, ["thread1.replay.record=null"]))[sset]
     n_mb = len(ds) if not a.smoke else a.smoke
     batches = [{k: ds[i][k] for k in ("input_ids", "attention_mask", "position_ids", "labels", "modality_ids")}
                for i in range(n_mb)]
-    ref = m1_rows("A42", CKPT)
+    ref = m1_rows("A42", CKPT, sset)
     # G1: the order equals M-A1's capture
     g1 = all(np.array_equal(b["input_ids"][:, :-1].numpy(), r["input_ids"]) for b, r in zip(batches, ref))
     g1c = not np.array_equal(batches[0]["input_ids"][1:, :-1].numpy(), ref[0]["input_ids"][:-1])
@@ -107,6 +132,10 @@ def cmd_capture(a):
 
     passes = [(1, 0), (2, 0), (3, 0)] + ([(1, 1), (2, 1), (3, 1)] if kind == "rand" else [(None, 0)])
     ces, deps, checks, info = {}, {}, {"G1": bool(g1), "G1_control_differs": bool(g1c), "G2": True}, []
+    g5_mb = {n: [] for n in list(G5_MODS.values()) + ["Date"]}      # the own pass: per micro-batch mean CE per target mod
+    g5_ids = {**{n: i for i, n in G5_MODS.items()}, "Date": 9}
+    if not a.cpu:
+        torch.cuda.reset_peak_memory_stats()
     try:
         with torch.no_grad():
             for depth, seed in passes:
@@ -127,6 +156,13 @@ def cmd_capture(a):
                     valid = b["attention_mask"][:, :-1].numpy().astype(bool)
                     if depth is not None and not (dep[valid] == depth).all():
                         checks["G2"] = False
+                    if depth is None:              # G5: trainer_pt._per_modality_ce's reduction (target frame)
+                        cem = np.stack(ce).astype(np.float64)
+                        lab1, mid1 = b["labels"][:, 1:].numpy(), b["modality_ids"][:, 1:].numpy()
+                        for n, i in g5_ids.items():
+                            mk = (lab1 != -100) & (mid1 == i)
+                            if mk.any():
+                                g5_mb[n].append(float(cem[mk].mean()))
                     ce_l.append(np.stack(ce).astype(np.float32))
                     dep_l.append(dep.astype(np.int8))
                     del hid
@@ -140,11 +176,19 @@ def cmd_capture(a):
     if kind == "learned":
         own = deps["dNone_s0"]
         checks["G2_control_own_uses_several_depths"] = bool(len(np.unique(own)) > 1)
-        m1 = padcat([r["depth"] for r in m1_rows(a.model, CKPT)[:n_mb]], 0)
-        m1c = padcat([r["depth"] for r in m1_rows(a.model, 1980)[:n_mb]], 0)
+        m1 = padcat([r["depth"] for r in m1_rows(a.model, CKPT, sset)[:n_mb]], 0)
+        m1c = padcat([r["depth"] for r in m1_rows(a.model, 1980, sset)[:n_mb]], 0)
         checks["G3_equal_3300"] = bool(np.array_equal(own, m1))
         checks["G3_n_diff_3300"] = int((own != m1).sum())
         checks["G3_control_1980_differs"] = bool(not np.array_equal(own, m1c))
+        if sset != SET:                    # G5 (F-A3): own CE against the run's logged eval at 3300; control 1980
+            lg, lgc = logged_eval(run_dir, sset, CKPT), logged_eval(run_dir, sset, 1980)
+            own_ce = {n: float(np.mean(v)) for n, v in g5_mb.items() if v}
+            checks["G5_own_ce"] = own_ce
+            checks["G5_logged_3300"] = {n: lg.get(n) for n in own_ce}
+            checks["G5_diff"] = {n: (own_ce[n] - lg[n]) if n in lg else None for n in own_ce}
+            checks["G5_pass"] = bool(all(n in lg and abs(own_ce[n] - lg[n]) <= G5_TOL for n in G5_MODS.values()))
+            checks["G5_control_1980_farther"] = bool(all(abs(lgc[n] - lg[n]) > G5_TOL for n in G5_MODS.values()))
     checks["G4_finite"] = bool(all(np.isfinite(v[padcat([b["attention_mask"][:, :-1].numpy() for b in batches], 0) > 0]).all()
                                    for v in ces.values()))
     if kind == "rand":
@@ -156,14 +200,19 @@ def cmd_capture(a):
     if kind == "learned":
         ok = ok and checks["G2_control_own_uses_several_depths"] and checks["G3_control_1980_differs"] and \
             (checks["G3_equal_3300"] or a.cpu)
+        if sset != SET:                    # G5 gates the full-size GPU unit only (a smoke's few rows are not the set)
+            ok = ok and checks["G5_control_1980_farther"] and (checks["G5_pass"] or bool(a.smoke) or a.cpu)
     else:
         ok = ok and checks["G4_gate_seeds_differ"] and checks["G4_gate_seed_mean_gap"] < 0.01
     checks["pass"] = bool(ok)
     np.savez_compressed(d_out / "ce.npz", **ces, **{f"depth_{k}": v for k, v in deps.items()})
-    doc = {"model": a.model, "set": SET, "run_dir": str(run_dir), "config": conf, "kind": kind, "checkpoint": CKPT,
+    doc = {"model": a.model, "set": sset, "run_dir": str(run_dir), "config": conf, "kind": kind, "checkpoint": CKPT,
            "loaded": str(loaded), "card": card, "precision": "fp32" if not amp else "fp16 autocast",
            "torch": torch.__version__, "tree": TREE, "n_microbatches": n_mb, "passes": info, "checks": checks,
-           "seconds": round(time.time() - t0, 1), "rule": "mor-clouds notes §6, 2026-12-18 12:42 CET"}
+           "peak_mem_gib": (None if a.cpu else round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)),
+           "seconds": round(time.time() - t0, 1),
+           "rule": ("mor-clouds notes §6, 2026-12-18 12:42 CET" if sset == SET
+                    else "mor-features notes §R2 (F-A3), 2026-12-20 16:14 CET")}
     (d_out / "capture.json").write_text(json.dumps(doc, indent=1) + "\n")
     print(json.dumps(checks, indent=1))
     return 0 if ok else 1
@@ -518,6 +567,7 @@ def main():
     c.add_argument("--cpu", action="store_true")
     c.add_argument("--prec", choices=("fp32", "fp16"), default="fp32")
     c.add_argument("--card", default="GTX TITAN X")
+    c.add_argument("--set", choices=SETS, default=SET)
     r = sp.add_parser("read")
     r.add_argument("--tag", default="")
     sp.add_parser("selftest")
