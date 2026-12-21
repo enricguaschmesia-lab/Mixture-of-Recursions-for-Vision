@@ -371,6 +371,30 @@ def read(a) -> int:
                     d[X]["gap_rule"] = "V5 has one seed: max(gap_A, gap_R, gap_V8) per measure (plan 6.1.1)"
                     d[X]["gap_from"] = {m: max(("A", "R", "V8"), key=lambda Y: gp[m][Y]) for m in ("E1", "map3")}
         r["vs_comparators_one_seed_descriptive"] = d
+    # M2 (descriptive, plan 6.1.4.5): the routed per-row map CE at 3300 against A and R (each seed's own; R43 has no stored
+    # unit, as for the warm-up's read); bootstrap 95% CI over rows; the A42 cross-card check from the units' dirs
+    m2 = {}
+    for tag, r in res["runs"].items():
+        k = r["seed"]
+        u = WR.m2_units(a.units, tag)
+        if u is None:
+            continue
+        for X in (f"A{k}", f"R{k}"):
+            v = WR.m2_units(a.units, X)
+            if v is None:
+                m2[f"{tag} - {X}"] = "no stored unit"
+                continue
+            for st in WR.MAPS:
+                assert np.array_equal(u[st][1], v[st][1]), f"M2 {tag} vs {X} {st}: not the same rows"
+                m2[f"{tag} - {X} {st}"] = WR.boot(u[st][0] - v[st][0])
+    cc = {}
+    for d in (a.units or []):
+        q = Path(d) / "A42_3300_check.json"
+        if q.exists():
+            j = json.loads(q.read_text())
+            cc[str(d)] = {"card": j.get("card"), "pass": str(j.get("cross_card_pass")) == "True",
+                          "check": j.get("cross_card_check")}
+    res["M2"] = {"pairs": m2, "cross_card_check_A42": cc}
     if {"HX990_42", "HX990_43"} <= set(res["runs"]):
         a42, a43 = res["runs"]["HX990_42"], res["runs"]["HX990_43"]
         uni = a42["outcome"]["outcome"] == "uniform" and a43["outcome"]["outcome"] == "uniform"
@@ -441,6 +465,12 @@ def report(res: dict) -> str:
         s = res["screen"]
         L.append(f"## The screen: HX-s43 may run (with Enric's go): {s['HX_s43_may_run']}; closes: {s['closes']}; "
                  f"back to mor-orch: {s['back_to_mor_orch']}")
+    if res.get("M2", {}).get("pairs"):
+        L.append("## M2 (descriptive): routed per-row map CE at 3300, HX - X, mean [95% CI over rows]")
+        for kk, v in res["M2"]["pairs"].items():
+            L.append(f"- {kk}: " + (v if isinstance(v, str) else f"{v['mean']:+.5f} [{v['lo']:+.5f}, {v['hi']:+.5f}]"))
+        for d, c in res["M2"]["cross_card_check_A42"].items():
+            L.append(f"- A42 cross-card check ({c['card']}): pass {c['pass']}; {c['check']}")
     if "two_seeds" in res:
         ts = res["two_seeds"]
         L.append("## Two seeds")
