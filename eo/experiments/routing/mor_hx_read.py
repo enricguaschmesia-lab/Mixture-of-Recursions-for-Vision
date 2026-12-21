@@ -379,6 +379,27 @@ def read(a) -> int:
                           else "not shown; reported part by part"),
             "C1": {w: WR.c1_pair(a42["table"][w], a43["table"][w]) for w in ("plateau", "late")},
         }
+        if uni:
+            # mor-orch, 21 Dec: state C1's degeneracy under a uniform outcome plainly; a remark that changes no verdict
+            c1 = res["two_seeds"]["C1"]
+            per = {m: {w: (None if "delta" not in c1[w] else round(abs(c1[w]["delta"][m]), 5)) for w in ("plateau", "late")}
+                   for m in WR.SLOTS}
+            for m in per:
+                xs = [x for x in per[m].values() if x is not None]
+                per[m]["max"] = max(xs) if xs else None
+            res["two_seeds"]["C1_remark"] = {
+                "text": ("Both seeds read uniform: every slot sits at depth 2.000, so Spearman's rho ranks differences "
+                         "of thousandths between the seeds and is undefined in substance. C1's other half, every "
+                         "|delta| <= 0.3, holds by a wide margin (each slot's max |delta| below). C1 fails as written, "
+                         "so §6.0's claim is not carried and the label 'learned not to route' is not given; the "
+                         "mechanism verdict is defined by D2 on both seeds, not by C1, and stands. This edge was "
+                         "missed in the design: plan §6.1.3 ('passes C1 almost by construction') and mor-orch's "
+                         "review of §6.1.4. C1 is not amended; treating identical uniform tables as passing C1 would "
+                         "be post hoc and is Enric's decision."),
+                "max_abs_delta_per_slot": per,
+                "band": WR.C1_BAND, "band_holds": all(per[m]["max"] is not None and per[m]["max"] <= WR.C1_BAND
+                                                       for m in per),
+                "changes_no_verdict": True}
         if gp is not None and all(r.get("E1") is not None and r.get("map3") is not None for r in (a42, a43)):
             hx = {42: {"E1": a42["E1"], "map3": a42["map3"]}, 43: {"E1": a43["E1"], "map3": a43["map3"]}}
             cmp = {X: {m: WR.compare(hx, meas, gp, X, m) for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8")}
@@ -421,7 +442,25 @@ def report(res: dict) -> str:
         L.append(f"## The screen: HX-s43 may run (with Enric's go): {s['HX_s43_may_run']}; closes: {s['closes']}; "
                  f"back to mor-orch: {s['back_to_mor_orch']}")
     if "two_seeds" in res:
-        L.append(f"## Two seeds: {json.dumps(res['two_seeds'], default=float)[:2000]}")
+        ts = res["two_seeds"]
+        L.append("## Two seeds")
+        L.append(f"- **mechanism verdict:** {ts['mechanism']}")
+        for w, c in ts["C1"].items():
+            L.append(f"- C1 {w}: passes {c.get('passes')}; rho {c.get('rho')}, p_exact {c.get('p_exact')}, "
+                     f"max |delta| {c.get('max_abs')} ({c.get('argmax')}), mean |delta| {c.get('mean_abs')}")
+        if "C1_remark" in ts:
+            rk = ts["C1_remark"]
+            L.append(f"- *Remark (changes no verdict):* {rk['text']}")
+            L.append("  - max |delta| per slot between the seeds (plateau, late; max): " + "; ".join(
+                f"{m} {v['plateau']}, {v['late']}; {v['max']}" for m, v in rk["max_abs_delta_per_slot"].items())
+                + f". Every |delta| <= {rk['band']}: {rk['band_holds']}")
+        if "compare" in ts:
+            for X, c in ts["compare"].items():
+                L.append(f"- vs {X}: " + json.dumps(c, default=float))
+            L.append(f"- verdict (§6.0's reading): {json.dumps(ts['verdict'], default=float)}")
+            L.append(f"- label: {ts['label']}")
+        else:
+            L.append("- the comparisons on E1 and map3 wait for both seeds' E1")
     return "\n".join(L) + "\n"
 
 
