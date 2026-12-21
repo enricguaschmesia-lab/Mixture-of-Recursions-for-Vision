@@ -161,6 +161,13 @@ def honest_share(L: dict, s: int = S_SWITCH) -> dict:
             "drawing_all_active": all(x is True for x in pre_act), "holds": bool(ok)}
 
 
+def honest_none(L: dict) -> dict:
+    """HX0 (6.1.4.6, rate 0): every line's honest block draws nothing (n 0, active false), from the switch to 3300."""
+    rows = [L["rows"][int(x)].get("honest") for x in L["steps"]]
+    ok = bool(rows) and all(h is not None and int(h.get("n", -1)) == 0 and h.get("active") is False for h in rows)
+    return {"lines": len(rows), "positions": int(L["honest"].sum()), "holds": bool(ok and int(L["honest"].sum()) == 0)}
+
+
 def dense_check(L: dict) -> dict:
     ch = [float(L["rows"][int(x)]["dense"]["check"]) for x in L["steps"] if "dense" in L["rows"][int(x)]]
     return {"max": max(ch) if ch else None, "lines": len(ch),
@@ -269,9 +276,10 @@ def counts_ok(tag: str, run_dir: Path, joblogs, seed: int, L: dict, t: dict) -> 
     base = WR.counts_ok(tag, rd, [tmp], S_SWITCH, seed, t)
     del keep
     ck = dict(base["checks"])
-    dc, hs = dense_check(L), honest_share(L)
+    dc = dense_check(L)
+    hs = honest_none(L) if tag.startswith("HX0") else honest_share(L)
     ck["dense_check_le_0.05"] = dc["holds"]
-    ck["honest_share"] = hs["holds"]
+    ck["honest_none" if tag.startswith("HX0") else "honest_share"] = hs["holds"]
     return {"checks": ck, "counts": all(ck.values()), "dense_check": dc, "honest_share": hs}
 
 
@@ -284,7 +292,7 @@ def read_run(tag, run_dir, a, comps) -> dict:
     res = {"run": str(run_dir), "seed": seed}
     res["count"] = counts_ok(tag, run_dir, a.joblogs, seed, L, t)
     res["abort_rule"] = abort_reading(run_dir, L)
-    cov = coverage(L)
+    cov = coverage(L) if not tag.startswith("HX0") else {"holds": True, "not_applicable": "HX0: rate 0, no honest position"}
     res["coverage"] = cov
     res["table"] = {k: WR.win_table(t, *w[k]) for k in ("plateau", "late", "anneal")}
     res["D2"] = {"late": d2_share(L, *w["late"]), "anneal": d2_share(L, *w["anneal"])}
@@ -350,6 +358,20 @@ def read(a) -> int:
                          "HX_s43_may_run": bool(ok and o in ("uniform", "partial")),
                          "closes": ("lock-in survives honest exits (one seed)" if ok and o == "mixed" else None),
                          "back_to_mor_orch": (None if ok else "the run does not count or has no coverage")}
+    # HX0-s42 (6.1.4.6, fixed 20 Dec 14:03): when HX-s42 reads uniform, HX0 uniform: the warm start alone does it; HX0
+    # mixed: the ongoing honest positions do it; HX0 partial: not attributed. HX-s42 partial: HX0 descriptive only.
+    r0 = res["runs"].get("HX0990_42")
+    if r0 is not None and r42 is not None:
+        o42, o0 = r42["outcome"]["outcome"], r0["outcome"]["outcome"]
+        if not r0["count"]["counts"]:
+            att = "HX0-s42 does not count: back to mor-orch"
+        elif o42 == "uniform":
+            att = {"uniform": "the warm start alone does it (honest exits at the switch are enough)",
+                   "mixed": "the ongoing honest positions do it",
+                   "partial": "not attributed"}.get(o0, "not attributed")
+        else:
+            att = f"HX-s42 reads {o42}: HX0-s42 reported beside it, descriptive only"
+        res["HX0"] = {"HX_s42": o42, "HX0_s42": o0, "attribution": att}
     # single-seed differences beside (descriptive); the two-seed verdicts only when both seeds are read
     meas = comps["meas"]
     gp = None
@@ -446,10 +468,15 @@ def report(res: dict) -> str:
         L.append(f"## {tag}: counts {c['counts']} ({', '.join(k for k, v in c['checks'].items() if not v) or 'every check'}"
                  f"{' fails' if not c['counts'] else ' holds'})")
         L.append(f"- abort rule: {json.dumps(r['abort_rule'])}")
-        L.append(f"- honest share per window: {c['honest_share']['windows']}; anneal positions "
-                 f"{c['honest_share']['anneal_positions']}; dense.check max {c['dense_check']['max']}")
-        L.append(f"- coverage: min {r['coverage']['min']} at {r['coverage']['min_at']} (bar {COVER_MIN}): "
-                 f"{'holds' if r['coverage']['holds'] else 'FAILS'}")
+        hs = c["honest_share"]
+        if "windows" in hs:
+            L.append(f"- honest share per window: {hs['windows']}; anneal positions "
+                     f"{hs['anneal_positions']}; dense.check max {c['dense_check']['max']}")
+            L.append(f"- coverage: min {r['coverage']['min']} at {r['coverage']['min_at']} (bar {COVER_MIN}): "
+                     f"{'holds' if r['coverage']['holds'] else 'FAILS'}")
+        else:
+            L.append(f"- honest positions: {hs['positions']} over {hs['lines']} lines (rate 0: none drawn: "
+                     f"{'holds' if hs['holds'] else 'FAILS'}); dense.check max {c['dense_check']['max']}; coverage n/a")
         o = r["outcome"]
         L.append(f"- **outcome (anneal): {o['outcome']}**; D2 anneal {r['D2']['anneal']:.4f}, late {r['D2']['late']:.4f}; "
                  f"slots >= 0.7 from 2: {o.get('slots_far_0.7')}; U1 anneal {r['U1_anneal']:.4f}")
@@ -465,6 +492,9 @@ def report(res: dict) -> str:
         s = res["screen"]
         L.append(f"## The screen: HX-s43 may run (with Enric's go): {s['HX_s43_may_run']}; closes: {s['closes']}; "
                  f"back to mor-orch: {s['back_to_mor_orch']}")
+    if "HX0" in res:
+        L.append(f"## HX0-s42 (6.1.4.6): HX-s42 {res['HX0']['HX_s42']}, HX0-s42 {res['HX0']['HX0_s42']}: "
+                 f"**{res['HX0']['attribution']}**")
     if res.get("M2", {}).get("pairs"):
         L.append("## M2 (descriptive): routed per-row map CE at 3300, HX - X, mean [95% CI over rows]")
         for kk, v in res["M2"]["pairs"].items():

@@ -1,0 +1,18 @@
+# @package _global_
+#
+# ARM HX0-mx — Paper C MoR analyses plan 6.1.4.6 (the control HX0-s42; Enric's go 21 Dec 11:26): the honest-exits arm's
+# switch at honest rate 0. Warm-started from R42's checkpoint-990 (eo/train/warm_start.py, source eo_mor_mx/r_mx) as
+# HX-s42, a fresh learned router trained as router-dense's dense_mx, with no honest position drawn. Seed 42.
+# At rate 0, hx_mx is dense_mx bit for bit (gate HX1, eo/scripts/verify_honest_exits.py), so HX0 separates the warm start
+# from the ongoing honest positions. Notes: /data/enric/reports/paper_c/mor_router_inputs/notes/mor-warmup.md.
+#
+# The diff from hx_mx IN FULL:
+#   * mor.token.honest.rate: 0 (no position drawn; the honest block's lines log n 0, active false).
+defaults:
+  - hx_mx
+  - _self_
+
+mor:
+  token:
+    honest:
+      rate: 0.0
