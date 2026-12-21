@@ -1,0 +1,27 @@
+# @package _global_
+#
+# Paper C, the consistency test, Step 6 (MM-5B's accuracy), 6.7's E2 (rule fixed 2026-12-20, 13:23; Enric's go "Run E2",
+# 2026-12-21): S''', MM-5B's specialist S' (eo_seg/mm5b_s5) with repeat-factor sampling of rare-class crops. It is S'
+# unchanged but for two things (gate Q4, eo/experiments/paper_c/consistency_step6_rfs.py):
+#   * seg.repeat: rfs (eo/data/mm5b_dataset.py, REPEAT-FACTOR SAMPLING): LVIS's rule at t = 0.1 over the 5% root's
+#     10,116 training crops (their L3 presence at >= 64 px, the root's RFS_L3/): mean r 1.1132, 2,054 crops repeated, so
+#     an epoch serves 11,232 examples (cut to whole batches of 32), 351 steps. The selection set is S''s, served whole.
+#   * the schedule in steps, keeping S''s schedule in epochs: up to 50 epochs of 351 steps (17,550), warmup one epoch,
+#     the last 20 % decaying, an eval and a save every epoch, and S''s plateau stop (counted in evals, i.e. epochs) on
+#     the selection CE.
+# Seeds 42 and 43 on the command line (seed=...).
+#   launch (lts4):  bash eo/scripts/train_eo.sh --gpu a100 --arm mm5bs5rfs --config eo_seg/mm5b_s5_rfs \
+#                       --init-from <N6's map base> seg.root=<the site's directory holding mm5b/> seed=42
+defaults:
+  - mm5b_s5
+  - _self_
+
+seg:
+  repeat: rfs                      # repeat-factor sampling (t = 0.1, the default seg.repeat_t)
+num_train_steps: 17550             # 50 epochs x 351 steps
+stop_steps: 17550
+num_warmup_steps: 351              # one epoch
+lr_scheduler_kwargs:
+  num_decay_steps: 3510            # the last 20 %, linear
+save_steps: 351                    # every epoch
+eval_steps: 351

@@ -59,6 +59,22 @@ would change H-full's recorded data settings. `build` reads seg.void; spec_from_
 (void_ok), so a mixture, which builds its stream from spec_from_cfg, cannot drop the rule silently.
 Gate: eo/experiments/paper_c/consistency_step6_void.py (G1-G3).
 
+REPEAT-FACTOR SAMPLING (Paper C consistency, Step 6, 6.7's E2; opt-in, off by default). `seg.repeat: rfs` (with
+`seg.repeat_t`, default 0.1) serves each training crop r times an epoch on average, by LVIS's rule: class c gets
+r_c = max(1, sqrt(t / f_c)), f_c the share of the role's crops holding at least 64 labelled px of c at L3, and a crop's
+r is the largest r_c of its classes (1 if it holds none). The presence comes from the root's RFS_L3/ (samples.npy, the
+crop ids; present.npy, (crops, 18) bool), written by eo/experiments/paper_c/consistency_step6_rfs.py; a root without it
+is refused. Each draw epoch e, keyed on (seed, RFS_KEY, e): every crop gets floor(r) copies, and the extra copies are a
+systematic sample over a random order of the crops with inclusion probability exactly r - floor(r) (so each crop
+appears r times in expectation, and the extras number floor or ceil of their sum); the multiset is permuted and cut to
+epoch_size = (sum floor(r) + floor(sum (r - floor r))) cut to whole batches, the same every epoch, as HF and
+SegEpochCallback need. The j-th occurrence of a crop in an epoch draws its view among the crop's own views, the first
+(j = 0) by SegDataset's key and a repeat by (seed, the view stream, e, crop, j). The train role only: the selection
+set, the test role and every default run are unchanged. Like the void rule it is the dataset's argument, never an
+MM5BSpec field; `build` reads it, spec_from_cfg refuses it unless build asks (repeat_ok), so a mixture cannot drop it
+silently, and format_of_view (thread1_mix's path) refuses an rfs dataset.
+Gate: eo/experiments/paper_c/consistency_step6_rfs.py.
+
 Gate: eo/scripts/verify_mm5b_formats.py (F1-F6). Runs in `.venv`: numpy, pandas, torch. Never imports terratorch.
 """
 from __future__ import annotations
@@ -91,6 +107,12 @@ EVAL_KEY = SD.DERANGE_SEED                       # the selection set's deal: a c
 MIX = "mix"
 VOIDS = ("kept", "ignored")                      # the void rule (module docstring): "kept" is every earlier run's
 VOID_DIR = "VOID_224"                            # <root>/mm5b/tok/VOID_224/void.npy: (n_views, 196) bool
+REPEATS = ("none", "rfs")                        # repeat-factor sampling (module docstring): "none" is every earlier run's
+RFS_DIR = "RFS_L3"                               # <root>/mm5b/tok/RFS_L3/{samples,present}.npy and metadata.json
+RFS_KEY = 73                                     # the RFS draw's RNG key tag
+RFS_MIN_PX = 64                                  # a crop holds class c when at least this many of its L3 px are c
+RFS_T = 0.1                                      # LVIS's t, the default
+RFS_CLASSES = 18                                 # L3's classes
 ORDERS: Tuple[str, ...] = tuple("".join(map(str, p)) for n in LEVELS for p in itertools.permutations(LEVELS, n))
 ALIASES = {"d1": "1", "d2": "2", "d3": "3", "c": "123"}
 #: The mix's slots in order, (name, format, share): ties in the split go to the earlier slot.
@@ -181,13 +203,27 @@ class MM5BDataset(SD.SegDataset):
     orders_itself = True
 
     def __init__(self, spec: MM5BSpec, max_length: Optional[int] = None, seed: int = 42, batch: int = 1,
-                 allow_test: bool = False, void: str = "kept"):
+                 allow_test: bool = False, void: str = "kept", repeat: str = "none",
+                 repeat_t: Optional[float] = None):
         if not isinstance(spec, MM5BSpec):
             raise TypeError(f"{TASK} takes an MM5BSpec, not {type(spec).__name__}")
         spec.validate(allow_test)
         if void not in VOIDS:
             raise ValueError(f"void {void!r}: one of {VOIDS}")
+        if repeat not in REPEATS:
+            raise ValueError(f"repeat {repeat!r}: one of {REPEATS}")
+        if repeat == "none" and repeat_t is not None:
+            raise ValueError("repeat_t is rfs's: repeat 'none' takes none")
+        if repeat == "rfs":
+            if spec.split != "train":
+                raise ValueError(f"repeat 'rfs' is the train role's; role {spec.split} is served whole")
+            repeat_t = RFS_T if repeat_t is None else float(repeat_t)
+            if not 0 < repeat_t <= 1:
+                raise ValueError(f"repeat_t {repeat_t}: in (0, 1]")
         self.void_rule = void
+        self.repeat_rule, self.repeat_t = repeat, repeat_t
+        self.repeat_factor: Optional[np.ndarray] = None              # rfs: each crop's r, aligned with self.samples
+        self._rfs: Tuple[Optional[int], Optional[Tuple[np.ndarray, np.ndarray]]] = (None, None)
         self.spec, self.seed, self.batch = spec, int(seed), max(int(batch), 1)
         self.lay = MV.for_base(spec.base_vocab, spec.map_layout)
         self.V = self.lay.base
@@ -281,10 +317,77 @@ class MM5BDataset(SD.SegDataset):
             if self.epoch_size == 0:
                 raise ValueError(f"{len(self.samples)} crops < one batch of {self.batch}")
             self._eval_deal = None
+            if self.repeat_rule == "rfs":
+                self._rfs_load(tok)
         else:
             self.epoch_size = len(self.views)
             self._eval_deal = deal(self.epoch_size, (EVAL_KEY, FORMAT_KEY))
         self._derange = None
+
+    # ------------------------------------------------------------------ repeat-factor sampling (module docstring)
+    def _rfs_load(self, tok: Path) -> None:
+        d = tok / RFS_DIR
+        if not all((d / f).is_file() for f in ("samples.npy", "present.npy", "metadata.json")):
+            raise RuntimeError(f"{tok} has no {RFS_DIR}: repeat 'rfs' needs the root's class presence "
+                               f"(eo/experiments/paper_c/consistency_step6_rfs.py)")
+        meta = json.loads((d / "metadata.json").read_text())
+        samples, present = np.load(d / "samples.npy"), np.load(d / "present.npy")
+        if (meta.get("task") != TASK or meta.get("level") != "L3" or int(meta.get("min_px", -1)) != RFS_MIN_PX
+                or present.dtype != np.bool_ or present.shape != (len(samples), RFS_CLASSES)
+                or len(np.unique(samples)) != len(samples)):
+            raise RuntimeError(f"{d}: not {TASK}'s L3 presence at >= {RFS_MIN_PX} px ({present.shape}, {present.dtype})")
+        at = np.argsort(samples)
+        if not np.array_equal(samples[at], self.samples):
+            raise RuntimeError(f"{d}: its crops are not role {self.spec.split}'s {len(self.samples)} crops")
+        has = present[at]
+        f = has.mean(0)
+        rc = np.where(f > 0, np.maximum(1.0, np.sqrt(self.repeat_t / np.maximum(f, 1e-12))), 1.0)
+        r = np.maximum(np.where(has.any(1), (has * rc[None]).max(1), 1.0), 1.0)
+        self.repeat_class_factor, self.repeat_factor = rc, r
+        self._rfs_base = np.floor(r).astype(np.int64)
+        self._rfs_frac = r - self._rfs_base
+        n = int(self._rfs_base.sum()) + int(np.floor(self._rfs_frac.sum() + 1e-9))
+        self.epoch_size = (n // self.batch) * self.batch
+
+    def _rfs_epoch(self, epoch: int) -> Tuple[np.ndarray, np.ndarray]:
+        """(the epoch's crops in order, each one's occurrence j within the epoch), length epoch_size."""
+        e = int(epoch)
+        if self._rfs[0] != e:
+            n = len(self.samples)
+            rng = np.random.default_rng([self.seed, RFS_KEY, e])
+            perm = rng.permutation(n)
+            cum = np.cumsum(self._rfs_frac[perm])
+            u = float(rng.random())
+            m = int(np.ceil(cum[-1] - u)) if n and cum[-1] > u else 0
+            extra = perm[np.searchsorted(cum, u + np.arange(m), side="right")]
+            multi = np.concatenate([np.repeat(np.arange(n), self._rfs_base), extra])
+            if len(multi) < self.epoch_size:
+                raise RuntimeError(f"draw epoch {e}: {len(multi)} examples < epoch_size {self.epoch_size}")
+            idx = multi[rng.permutation(len(multi))][: self.epoch_size]
+            occ, seen = np.zeros(len(idx), np.int64), np.zeros(n, np.int64)
+            for j, s in enumerate(idx):
+                occ[j] = seen[s]
+                seen[s] += 1
+            self._rfs = (e, (self.samples[idx], occ))
+        return self._rfs[1]
+
+    def order(self, epoch: int) -> np.ndarray:
+        """SegDataset's order; under rfs the epoch's crops with their repeats (module docstring)."""
+        if self.repeat_rule == "rfs":
+            return self._rfs_epoch(epoch)[0]
+        return super().order(epoch)
+
+    def view_at(self, i: int, epoch: Optional[int] = None) -> int:
+        if self.repeat_rule != "rfs":
+            return super().view_at(i, epoch)
+        e = self.draw_epoch if epoch is None else int(epoch)
+        samp, occ = self._rfs_epoch(e)
+        s, j = int(samp[int(i)]), int(occ[int(i)])
+        if j == 0:
+            return self.draw_view(s, e)
+        vs = self._sample_views[s]
+        rng = np.random.default_rng([self.seed, SD._DRAW_STREAM, e, s, j])
+        return int(vs[rng.integers(len(vs))])
 
     # ------------------------------------------------------------------ formats
     def _epoch_deal(self, epoch: int) -> Tuple[np.ndarray, Dict[int, int]]:
@@ -319,6 +422,9 @@ class MM5BDataset(SD.SegDataset):
             raise KeyError(f"view {v} is not in role {self.spec.split}")
         if self.spec.split != "train":
             return self.format_at(self._index_of[v])
+        if self.repeat_rule == "rfs":
+            raise ValueError("repeat 'rfs' serves a crop more than once an epoch, so a view has no one format: "
+                             "index the dataset (format_at) instead")
         e = self.draw_epoch if epoch is None else int(epoch)
         pos = self._epoch_deal(e)[1].get(int(self._sample_of[v]))
         if pos is None:
@@ -416,13 +522,34 @@ def void_of(cfg) -> str:
     return v
 
 
-def spec_from_cfg(cfg, want: str, void_ok: bool = False) -> Optional[MM5BSpec]:
+def repeat_of(cfg) -> Tuple[str, Optional[float]]:
+    """(seg.repeat, seg.repeat_t) (module docstring, REPEAT-FACTOR SAMPLING): ("none", None) when absent."""
+    sc = cfg.get("seg") or {}
+    r = sc.get("repeat", None)
+    r = "none" if r is None else str(r)
+    if r not in REPEATS:
+        raise ValueError(f"seg.repeat {r!r}: one of {REPEATS}")
+    t = sc.get("repeat_t", None)
+    if r == "none":
+        if t is not None:
+            raise ValueError(f"seg.repeat_t {t!r} is rfs's: seg.repeat is 'none'")
+        return r, None
+    t = RFS_T if t is None else float(t)
+    if not 0 < t <= 1:
+        raise ValueError(f"seg.repeat_t {t}: in (0, 1]")
+    return r, t
+
+
+def spec_from_cfg(cfg, want: str, void_ok: bool = False, repeat_ok: bool = False) -> Optional[MM5BSpec]:
     sc = cfg.get("seg") or {}
     if str(sc.get("task")) != TASK:
         raise ValueError(f"seg.task {sc.get('task')!r}: this builder is {TASK}'s")
     if void_of(cfg) != "kept" and not void_ok:
         raise ValueError(f"seg.void {void_of(cfg)!r}: only {TASK}'s own build() applies the void rule; this caller "
                          f"would drop it")
+    if repeat_of(cfg)[0] != "none" and not repeat_ok:
+        raise ValueError(f"seg.repeat {repeat_of(cfg)[0]!r}: only {TASK}'s own build() applies repeat-factor "
+                         f"sampling; this caller would drop it")
     for k in _REFUSED:
         if sc.get(k, None) is not None:
             raise ValueError(f"seg.{k} {sc.get(k)!r}: {TASK}'s sequences take none")
@@ -442,14 +569,18 @@ def spec_from_cfg(cfg, want: str, void_ok: bool = False) -> Optional[MM5BSpec]:
 
 
 def build(cfg, want: str = "train") -> Optional[MM5BDataset]:
-    spec = spec_from_cfg(cfg, want, void_ok=True)
+    spec = spec_from_cfg(cfg, want, void_ok=True, repeat_ok=True)
     if spec is None:
         return None
     batch = int(cfg.get("total_batch_size") or 1) if want == "train" else 1
     void = void_of(cfg)
-    ds = MM5BDataset(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch, void=void)
+    repeat, repeat_t = repeat_of(cfg) if want == "train" else ("none", None)   # the selection set is served whole
+    ds = MM5BDataset(spec, max_length=int(cfg.max_length), seed=int(cfg.get("seed", 42)), batch=batch, void=void,
+                     **({"repeat": repeat, "repeat_t": repeat_t} if repeat != "none" else {}))
     print(f"seg {want}: {TASK} arm {spec.arm} split {spec.split} format {spec.fmt} layout {spec.map_layout}: "
           f"{len(ds.samples)} crops, {len(ds)} examples an epoch, {ds.required} tokens (max_length {ds.max_length})"
           + (f"; void cells ignored ({float(ds.void[ds.views.view.values].mean()):.4f} of the role's cells)"
-             if ds.void is not None else ""))
+             if ds.void is not None else "")
+          + (f"; repeat-factor sampling at t {ds.repeat_t} (mean r {float(ds.repeat_factor.mean()):.4f}, "
+             f"{int((ds.repeat_factor > 1).sum())} crops repeated)" if ds.repeat_rule == "rfs" else ""))
     return ds
