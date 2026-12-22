@@ -189,12 +189,21 @@ def ws5_resume(dest: Path, tcfg) -> dict:
             "site_changes": len(json.loads((dest / WS.RECORD).read_text()).get("mixture", {}).get("site_changes", []))}
 
 
-def check_one(dest, source, scfg_name, tcfg_name, overrides=(), tag="") -> bool:
+def ws1_router_seed(dest: Path, want: int) -> dict:
+    got = json.loads((dest / WS.RECORD).read_text()).get("router_seed")
+    if got != want:
+        raise AssertionError(f"warm_start.json's router_seed is {got}, not {want}")
+    return {"router_seed": got}
+
+
+def check_one(dest, source, scfg_name, tcfg_name, overrides=(), tag="", router_seed=None) -> bool:
+    """router_seed: the fresh router's draw the copy must hold (default: the target config's seed)."""
     dest, source = Path(dest), Path(source)
     tcfg = WS.compose(tcfg_name, list(overrides))
-    seed = int(tcfg.seed)
+    seed = int(tcfg.seed) if router_seed is None else int(router_seed)
     ok = True
     for name, fn in ((f"WS1_strict_load{tag}", lambda: ws1(dest, source, tcfg_name, seed)),
+                     (f"WS1_router_seed{tag}", lambda: ws1_router_seed(dest, seed)),
                      (f"WS2_adam_carried{tag}", lambda: ws2(dest, source, scfg_name, tcfg_name, seed)),
                      (f"WS3_lr_continues{tag}", lambda: ws3(dest, source, tcfg)),
                      (f"WS5_branch_resume{tag}", lambda: ws5_resume(dest, tcfg))):
@@ -352,6 +361,8 @@ def main(argv=None):
     c.add_argument("--source-config", required=True)
     c.add_argument("--target-config", required=True)
     c.add_argument("--override", action="append", default=[])
+    c.add_argument("--router-seed", type=int, default=None,
+                   help="the router draw the copy was made with, if not the target's seed (HXNP-R, plan 6.1.4.12)")
     c.add_argument("--out", type=Path, default=None)
     f = sub.add_parser("full")
     f.add_argument("--out", type=Path, default=OUT)
@@ -363,7 +374,7 @@ def main(argv=None):
         if a.out == OUT_WU:
             a.out = HX["OUT"]
     if a.cmd == "check":
-        ok = check_one(a.dest, a.source, a.source_config, a.target_config, a.override)
+        ok = check_one(a.dest, a.source, a.source_config, a.target_config, a.override, router_seed=a.router_seed)
         if a.out:
             a.out.write_text(json.dumps({"passes": ok, "results": RESULTS}, indent=1, default=str) + "\n")
         print("ALL PASS" if ok else "FAILED")

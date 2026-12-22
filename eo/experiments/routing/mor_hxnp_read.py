@@ -7,6 +7,8 @@ as written. Built on mor_hx_read.py (its loader, table, staleness) and mor_warmu
     python eo/experiments/routing/mor_hxnp_read.py dc [--dc990 DIR] [--dc3300 DIR] --out DIR
     python eo/experiments/routing/mor_hxnp_read.py read --runs '{"NP42": DIR, "NP43": DIR}' --joblogs DIR [DIR ...] \
         [--hx0 DIR] [--dc DIR] --out DIR
+    python eo/experiments/routing/mor_hxnp_read.py read-nr --runs '{"NR42": DIR, "NR43": DIR}' --joblogs DIR [DIR ...] \
+        --done '{"NP42": DIR, "NP43": DIR}' --out DIR
 
 DC (descriptive, read by no verdict): router-info's captures of R42 and R43 (every position forced to depth 1, 2, 3, gate
 seeds 0 and 1, E1's 256 rows and PASTIS's 482) at checkpoint-990 (<model>_<set>_ck990) and, beside, the existing 3300
@@ -27,6 +29,13 @@ HXNP, per run (6.1.4.10):
 Descriptive, never a gate: the first 50 updates, the table in 100-update windows, the hard mean, the exits' CE per depth
 per slot on explored positions (991-1020 and W2), staleness, seed 42 against HX0-s42 over the same updates, the logged
 evals at 1155 and 1320 against HX0-s42's and R's.
+
+HXNP-R (read-nr; §6.1.4.12, written 2026-12-22 22:10 before any code, run or number of it): HXNP with the fresh router's
+draw crossed, NR42 = R42's checkpoint with router draw 43, NR43 = R43's with draw 42; with NP42 and NP43 a 2x2 of
+checkpoint and draw. A run counts by HXNP's rule and its warm_start.json names the intended router seed. Its class, over
+W2, each body modality pooled over the streams: "split" (S1GRD's share at depth 1 > 0.90, every other's at depth 2
+> 0.90), "one depth (2)" (every modality's share at depth 2 > 0.90), else "other"; equality at 2 decimals passes neither.
+Settled also needs every modality's mean depth to move by at most 0.10 from W1 to W2 (the nine slots hide S1GRD).
 """
 from __future__ import annotations
 
@@ -317,6 +326,139 @@ def two_seeds(r42: dict, r43: dict) -> dict:
             "outcomes": {"42": o42["outcome"], "43": o43["outcome"]}}
 
 
+# ================================================================================================ HXNP-R (6.1.4.12)
+NR_DRAW = {"NR42": 43, "NR43": 42}      # tag (its checkpoint's seed) -> the fresh router's draw
+SPLIT_MOD = "S1GRD"
+
+
+def by_modality(L: dict, a: int, b: int) -> dict:
+    """{body modality: {n, shares per depth, mean depth}}, router-routed positions pooled over the streams."""
+    bm = H.body_mask(L)
+    c = (L["counts"] - L["honest"])[H.sel(L, a, b)].sum(0) * bm[:, :, None]
+    out = {}
+    for i, m in enumerate(L["classes"]):
+        v = c[:, i].sum(0)
+        if v.sum() > 0:
+            s = v / v.sum()
+            out[m] = {"n": int(v.sum()), "shares": [float(x) for x in s],
+                      "mean": float((s * np.arange(1, L["D"] + 1)).sum())}
+    return out
+
+
+def nr_class(mods: dict) -> dict:
+    """6.1.4.12's class of one run from W2's shares per modality."""
+    def over(m, d):
+        return round(mods[m]["shares"][d - 1], 2) > ONE + 1e-12
+    if SPLIT_MOD not in mods or len(mods) < 2:
+        return {"class": "other", "off": {"missing": SPLIT_MOD}}
+    rest = [m for m in mods if m != SPLIT_MOD]
+    rest2 = all(over(m, 2) for m in rest)
+    k = "split" if rest2 and over(SPLIT_MOD, 1) else "one depth (2)" if rest2 and over(SPLIT_MOD, 2) else "other"
+    return {"class": k, "off": {m: [round(x, 4) for x in v["shares"]] for m, v in mods.items()
+                                if round(v["shares"][1], 2) <= ONE + 1e-12}}
+
+
+def nr_settled(m1: dict, m2: dict, slots: dict) -> dict:
+    mv = {m: round(abs(m2[m]["mean"] - m1[m]["mean"]), 4) for m in m2 if m in m1}
+    return {"settled": bool(mv) and slots["settled"] and set(m1) == set(m2)
+            and all(round(v, 2) <= SETTLE + 1e-12 for v in mv.values()), "moves": mv}
+
+
+def nr_reading(r42: dict, r43: dict) -> dict:
+    """The two runs together; r = {counts, class, settled}. NR42 = R42 with draw 43, NR43 = R43 with draw 42."""
+    if not (r42["counts"] and r43["counts"]):
+        return {"letter": None, "reading": "not read: a run does not count (back to mor-orch)"}
+    ONE2 = "one depth (2)"
+    k, rd = {("split", ONE2): ("checkpoint", "the split follows the checkpoint (with its data order), in all four cells"),
+             (ONE2, "split"): ("draw", "the split follows the router's draw, in all four cells"),
+             (ONE2, ONE2): ("both", "the split needs both R42's checkpoint and draw 42 (1 cell of 4)"),
+             ("split", "split"): ("either", "either one is enough: only R43's checkpoint with draw 43 gives one depth "
+                                            "(3 cells of 4)")}.get(
+        (r42["class"], r43["class"]), ("third", "a third behaviour; neither factor is named"))
+    mv = [t for t, r in (("NR42", r42), ("NR43", r43)) if not r["settled"]]
+    return {"letter": k, "reading": rd + (f"; at 1390, still moving: {', '.join(mv)}" if mv else ""),
+            "classes": {"NR42": r42["class"], "NR43": r43["class"]}, "still_moving": mv}
+
+
+def s1grd_gap(L: dict, a: int, b: int):
+    """S1GRD's exit CE at depth 1 minus at depth 2 on explored positions, pooled over the streams."""
+    acc = np.zeros(1 + L["D"])
+    for x in L["steps"][H.sel(L, a, b)]:
+        for k, v in ((L["rows"][int(x)].get("dense") or {}).get("by_class", {})).items():
+            if L["classes"][int(k) % len(L["classes"])] == SPLIT_MOD:
+                acc += np.asarray(v[:1 + L["D"]], dtype=np.float64)
+    return round(float((acc[1] - acc[2]) / acc[0]), 4) if acc[0] > 0 else None
+
+
+NR_WINDOWS = {"991-1000": (991, 1000), "1001-1020": (1001, 1020), "W1": W1, "W2": W2}
+
+
+def nr_cell(run_dir: Path) -> dict:
+    L = H.load(run_dir)
+    t = H.table(L, "router")
+    mods = {k: by_modality(L, *w) for k, w in NR_WINDOWS.items()}
+    st = settled(WR.win_table(t, *W1), WR.win_table(t, *W2))
+    return {"run": str(run_dir), "router_seed": json.loads((Path(run_dir) / "warm_start.json").read_text())["router_seed"],
+            "modalities": mods, **nr_class(mods["W2"]), "settled": nr_settled(mods["W1"], mods["W2"], st),
+            "S1GRD_d1_minus_d2": {"991-1020": s1grd_gap(L, 991, 1020), "W2": s1grd_gap(L, *W2)},
+            "hard_mean": hard_trace(L, S_SWITCH + 1, STOP)}
+
+
+def cmd_read_nr(a) -> int:
+    runs, done = json.loads(a.runs), json.loads(a.done)
+    if set(runs) != set(NR_DRAW) or set(done) != {"NP42", "NP43"}:
+        raise SystemExit("read-nr needs --runs NR42 and NR43 and --done NP42 and NP43")
+    cells = {t: nr_cell(Path(d)) for t, d in {**done, **runs}.items()}
+    want = {"NP42": ("split", 42), "NP43": ("one depth (2)", 43)}
+    for t, (k, s) in want.items():
+        if cells[t]["class"] != k or cells[t]["router_seed"] != s:
+            raise SystemExit(f"{t} reads {cells[t]['class']} with draw {cells[t]['router_seed']}, not {k} with {s}")
+    res = {"rule": "plan 6.1.4.12 (2026-12-22 22:10)", "cells": cells, "hxnp": {}}
+    v = {}
+    for t, d in runs.items():
+        r = read_run(t, Path(d), a)
+        ok = cells[t]["router_seed"] == NR_DRAW[t]
+        r["count"]["checks"]["router_seed"] = ok
+        r["count"]["counts"] = r["count"]["counts"] and ok
+        x = {c: logged_at(trainer_state(Path(done["NP" + t[2:]])), c) for c in (1155, 1320)}
+        for c in x:
+            y = r["logged"][c]["run"]
+            r["logged"][c]["minus_NP"] = {k: round(y[k] - x[c][k], 5) for k in y if k in x[c]} if y and x[c] else None
+        res["hxnp"][t] = r
+        v[t] = {"counts": r["count"]["counts"], "class": cells[t]["class"], "settled": cells[t]["settled"]["settled"]}
+    res["reading"] = nr_reading(v["NR42"], v["NR43"])
+    L = [f"# HXNP-R read ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})",
+         "Rule: docs/plans/paper_c_mor_analyses.md 6.1.4.12 (2026-12-22 22:10, before any code, run or number)", "",
+         f"**Reading: {res['reading']['reading']}**", "",
+         "| cell | checkpoint | router draw | counts | class | settled | S1GRD d1/d2/d3 in W2 | S1GRD d1 - d2, 991-1020 / W2 |",
+         "|---|---|---|---|---|---|---|---|"]
+    for t in ("NP42", "NR42", "NR43", "NP43"):
+        c = cells[t]
+        g = c["modalities"]["W2"].get(SPLIT_MOD, {"shares": []})
+        L.append(f"| {t} | R{t[2:]} | {c['router_seed']} | {v[t]['counts'] if t in v else 'read in 6.1.4.10'} | {c['class']} | "
+                 f"{c['settled']['settled']} | {' / '.join(f'{x:.3f}' for x in g['shares'])} | "
+                 f"{c['S1GRD_d1_minus_d2']['991-1020']} / {c['S1GRD_d1_minus_d2']['W2']} |")
+    for t in runs:
+        r = res["hxnp"][t]
+        L += ["", f"## {t}", f"- checks failing: {[k for k, x in r['count']['checks'].items() if not x] or 'none'}",
+              f"- 6.1.4.10's outcome: {r['outcome']['outcome']}, shares {[round(x, 4) for x in r['shares_W2']]}",
+              f"- modalities not at depth 2 in W2: {cells[t]['off']}",
+              f"- hard mean per 50 updates: {cells[t]['hard_mean']}",
+              f"- logged evals: {json.dumps(r['logged'])}"]
+    L += ["", "## Shares at depth 1 / 2 / 3 per modality"]
+    for w in NR_WINDOWS:
+        L += ["", f"| {w} | " + " | ".join(("NP42", "NR42", "NR43", "NP43")) + " |", "|---|---|---|---|---|"]
+        for m in cells["NP42"]["modalities"][w]:
+            L.append(f"| {m} | " + " | ".join(" / ".join(f"{x:.3f}" for x in cells[t]["modalities"][w][m]["shares"])
+                     if m in cells[t]["modalities"][w] else "-" for t in ("NP42", "NR42", "NR43", "NP43")) + " |")
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "read.json").write_text(json.dumps(res, indent=1, default=float))
+    (out / "read.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+    return 0
+
+
 def report(res: dict) -> str:
     L = [f"# HXNP read ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})",
          "Rule: docs/plans/paper_c_mor_analyses.md §6.1.4.10 (2026-12-22 12:44, before any code, run or number)", ""]
@@ -420,6 +562,31 @@ def selftest() -> int:
     dg = dc_group(g, 1)
     rec("DC: planted d1 - d2 = 0.1 read exactly", abs(dg["diffs"]["d1-d2"]["mean"] - 0.1) < 1e-12)
     rec("DC: d3 tied with d2 (noise only), d1 not", 3 in dg["tied_with_best"] and 1 not in dg["tied_with_best"])
+    # HXNP-R (6.1.4.12)
+    def mm(g, r=(0.0, 1.0, 0.0), **kw):
+        return {m: {"shares": list(s), "mean": s[0] + 2 * s[1] + 3 * s[2]}
+                for m, s in {"S1GRD": g, "S2L2A": r, "DEM": r, **kw}.items()}
+    d1, d2, d3 = (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+    rec("NR: S1GRD at 1, the rest at 2: split", nr_class(mm(d1))["class"] == "split")
+    rec("NR: everything at 2: one depth (2)", nr_class(mm(d2))["class"] == "one depth (2)")
+    rec("NR: another modality at 1 too: other", nr_class(mm(d1, DEM=d1))["class"] == "other")
+    rec("NR: another modality at 1 alone: other", nr_class(mm(d2, DEM=d1))["class"] == "other")
+    rec("NR: everything at 1: other", nr_class(mm(d1, d1))["class"] == "other")
+    rec("NR: S1GRD at 3: other", nr_class(mm(d3))["class"] == "other")
+    rec("NR: S1GRD 0.904 at 1 rounds to 0.90: other", nr_class(mm((0.904, 0.096, 0.0)))["class"] == "other")
+    rec("NR: S1GRD 0.906 at 1: split", nr_class(mm((0.906, 0.094, 0.0)))["class"] == "split")
+    rec("NR: a rest modality at 0.90 at 2: other", nr_class(mm(d1, DEM=(0.1, 0.9, 0.0)))["class"] == "other")
+    rec("NR: no S1GRD counted: other", nr_class({"DEM": {"shares": list(d2)}, "S2L2A": {"shares": list(d2)}})["class"] == "other")
+    sl = {"settled": True}
+    rec("NR: S1GRD moving 0.3 is not settled though the slots are", not nr_settled(mm((0.3, 0.7, 0.0)), mm(d2), sl)["settled"])
+    rec("NR: no move is settled", nr_settled(mm(d1), mm(d1), sl)["settled"])
+    q = {k: {"counts": True, "class": k, "settled": True} for k in ("split", "one depth (2)", "other")}
+    s_, o_, x_ = q["split"], q["one depth (2)"], q["other"]
+    for a_, b_, want in ((s_, o_, "checkpoint"), (o_, s_, "draw"), (o_, o_, "both"), (s_, s_, "either"), (x_, o_, "third"),
+                         (s_, x_, "third"), (x_, x_, "third")):
+        rec(f"NR reading: {a_['class']} + {b_['class']} = {want}", nr_reading(a_, b_)["letter"] == want)
+    rec("NR reading: a run that does not count is not read", nr_reading(dict(s_, counts=False), o_)["letter"] is None)
+    rec("NR reading: still moving is said", "still moving: NR43" in nr_reading(s_, dict(o_, settled=False))["reading"])
     n_ok = sum(ok for _, ok in res)
     print(f"selftest: {n_ok}/{len(res)}")
     return 0 if n_ok == len(res) else 1
@@ -439,9 +606,17 @@ def main() -> int:
     r.add_argument("--hx0", default=str(HX0))
     r.add_argument("--dc", default=None)
     r.add_argument("--out", required=True)
+    n = sp.add_parser("read-nr")
+    n.add_argument("--runs", required=True)
+    n.add_argument("--done", required=True)
+    n.add_argument("--joblogs", nargs="+", required=True)
+    n.add_argument("--hx0", default=str(HX0))
+    n.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.cmd == "selftest":
         return selftest()
+    if a.cmd == "read-nr":
+        return cmd_read_nr(a)
     return cmd_dc(a) if a.cmd == "dc" else cmd_read(a)
 
 
