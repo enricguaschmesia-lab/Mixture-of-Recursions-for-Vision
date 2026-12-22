@@ -40,6 +40,23 @@ CLOUDSEN12, KUROSIWO). The image rows apply to that modality in every stream, BE
 its task's codes, by the label frame; dates, task tokens, delimiters and padding take depth Nr. The key needs the input
 ids (a map code's task is its row's task token): `slot_key_for`. The table record (`identity`) of a mixture table also
 names its frame, so a cell checkpoint never resumes under a mixture table or the reverse. The cell's frame is unchanged.
+
+THE CODE MODE (the MoR code table, CT; Paper C's MoR thread, 2026-12-21). `codes` in place of `rows` gives every IMAGE CODE
+one fixed depth, keyed by the position's INPUT token id (the code the learned router reads there), from a file built by
+eo/train/code_table.py:
+
+    mor:
+      rand_router: true
+      token:
+        depth_table:
+          codes: eo/train/code_tables/ct_s42.json   # relative to the repository root
+          sha256: <the file's sha256>
+          gate: draw                                 # the random router's gate, the only one this mode takes
+
+A position whose input is an image code (ids 0..81,174) takes that code's depth, with the top of the layer's own Nr
+uniforms as its gate; EVERY OTHER position keeps the random router's own draw bit for bit (its router weights are the
+layer's uniforms, untouched). The key is `slot_key_for`'s: each position's depth index 0..Nr-1, or -1 for the draw.
+The record names the file's sha256 and the gate. Either frame (cell or mixture); no per-modality slot is involved.
 """
 from __future__ import annotations
 
@@ -55,6 +72,10 @@ SLOT_OF_MODALITY = {"S2L2A": 0, "S1GRD": 1, "S1RTC": 1, "DEM": 2, "NDVI": 3, "LU
 GATES = ("draw", "one")
 KEYS = ("rows", "gate", "seed")
 ROW_TOL = 1e-6
+#: THE CODE MODE's block, and its only gate
+CODE = "code"
+CODE_KEYS = ("codes", "sha256", "gate")
+CODE_GATES = ("draw",)
 
 
 def _get(node, key, default=None):
@@ -104,6 +125,8 @@ def read_block(cfg) -> Optional[Dict]:
     blk = _plain(blk)
     if not isinstance(blk, dict):
         raise ValueError(f"mor.token.depth_table must be a mapping with {list(KEYS)}, got {type(blk).__name__}")
+    if "codes" in blk:
+        return _read_code_block(cfg, blk)
     extra, missing = sorted(set(blk) - set(KEYS)), [k for k in KEYS if k not in blk]
     if extra or missing:
         raise ValueError(f"mor.token.depth_table must hold exactly {list(KEYS)}: unknown {extra}, missing {missing}")
@@ -143,6 +166,38 @@ def read_block(cfg) -> Optional[Dict]:
     return out
 
 
+def _read_code_block(cfg, blk: Dict) -> Dict:
+    """THE CODE MODE's settings: {"mode": "code", "codes", "sha256", "gate", "n", "ids" ((81,175,) long depth index of
+    each image id), "seed" (0, unused), ["frame"]}. Raises ValueError."""
+    extra, missing = sorted(set(blk) - set(CODE_KEYS)), [k for k in CODE_KEYS if k not in blk]
+    if extra or missing:
+        raise ValueError(f"mor.token.depth_table in its code mode must hold exactly {list(CODE_KEYS)}: unknown {extra}, "
+                         f"missing {missing}")
+    n = int(_get(_get(cfg, "recursive") or {}, "num_recursion") or 0)
+    if n < 2:
+        raise ValueError(f"recursive.num_recursion {n}: a depth table needs at least two depths")
+    if blk["gate"] not in CODE_GATES:
+        raise ValueError(f"mor.token.depth_table.gate {blk['gate']!r}: the code mode keeps the random router's gate, "
+                         f"{list(CODE_GATES)}")
+    sha = blk["sha256"]
+    if not isinstance(sha, str) or len(sha) != 64 or any(ch not in "0123456789abcdef" for ch in sha):
+        raise ValueError(f"mor.token.depth_table.sha256 {sha!r} must be the file's sha256, 64 lowercase hex digits")
+    from eo.train import code_table as CT
+    tab = CT.read(CT.resolve(blk["codes"]), sha256=sha, n=n)
+    # "seed" is not the block's: the code mode draws nothing of its own, but the trainer and run_pass hand every table
+    # forward a draw seed from it (and the layer refuses a forward without one), so it is the constant 0, outside the
+    # record (`identity`)
+    out = {"mode": CODE, "codes": str(blk["codes"]), "sha256": sha, "gate": str(blk["gate"]), "n": n,
+           "ids": tab["id_depth"], "seed": 0}
+    if frame_of(cfg) == MIX_FRAME:
+        out["frame"] = MIX_FRAME
+    return out
+
+
+def is_code(table: Optional[Dict]) -> bool:
+    return table is not None and table.get("mode") == CODE
+
+
 def config_problems(cfg, n_gpus: int = 1) -> list:
     """What else a table run needs, as a list of problems (empty = fine). `read_block` must pass first."""
     mor = _get(cfg, "mor") or {}
@@ -167,6 +222,8 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
         except Exception as e:              # noqa: BLE001 - reported as a problem
             p.append(f"the mixture's class key: {str(e).splitlines()[0]}")
         return p
+    if "codes" in (_plain(_get(tok, "depth_table")) or {}):
+        return p                            # THE CODE MODE keys input codes, not slots: no active-modality check
     active = list(_get(_get(cfg, "multimodal") or {}, "active_modalities") or [])
     if not active:
         p.append("multimodal.active_modalities is empty: the table needs the run's modalities")
@@ -179,6 +236,8 @@ def config_problems(cfg, n_gpus: int = 1) -> list:
 
 def cdf(table: Dict) -> torch.Tensor:
     """(len(SLOTS), n) float64 cumulative rows, the last column exactly 1."""
+    if is_code(table):
+        raise ValueError("a code table (mor.token.depth_table.codes) has no rows")
     c = torch.tensor([table["rows"][s] for s in table.get("slots", SLOTS)], dtype=torch.float64).cumsum(-1)
     c[:, -1] = 1.0
     return c
@@ -210,6 +269,9 @@ _MIX_KEYS: Dict[int, object] = {}
 def slot_key_for(table: Dict, inputs, modality_ids: torch.Tensor) -> torch.Tensor:
     """The slot key in the table's frame: the cell's `slot_key(modality_ids)`, or the mixture's
     (eo/routing/mx_classes.MixKey.table_slot_key), which needs the batch's input_ids and attention_mask."""
+    if is_code(table):                      # THE CODE MODE: each position's input code's depth index, -1 for the draw
+        from eo.train import code_table as CT
+        return CT.key(table["ids"], inputs["input_ids"])
     if table.get("frame", "cell") != MIX_FRAME:
         return slot_key(modality_ids)
     from eo.routing import mx_classes as MX
@@ -245,7 +307,13 @@ TRANSPLANT = "transplant.json"
 
 
 def identity(table: Dict) -> Dict:
-    """What defines a table run's draws: its rows, gate and seed (a resume that changes any of them is refused)."""
+    """What defines a table run's draws: its rows, gate and seed (a resume that changes any of them is refused); in
+    THE CODE MODE the file's sha256 and the gate."""
+    if is_code(table):
+        out = {"mode": CODE, "sha256": table["sha256"], "gate": table["gate"]}
+        if table.get("frame", "cell") == MIX_FRAME:
+            out["frame"] = MIX_FRAME
+        return out
     out = {"rows": {s: [float(v) for v in table["rows"][s]] for s in table.get("slots", SLOTS)}, "gate": table["gate"],
            "seed": int(table["seed"])}
     if table.get("frame", "cell") == MIX_FRAME:
@@ -258,8 +326,10 @@ def write_record(ckpt_dir, table: Dict, global_step: int, origin: str) -> None:
     from pathlib import Path
     d = Path(ckpt_dir)
     d.mkdir(parents=True, exist_ok=True)
-    (d / FILE).write_text(json.dumps({"version": 1, "table": identity(table), "global_step": int(global_step),
-                                      "origin": origin}, indent=1) + "\n")
+    rec = {"version": 1, "table": identity(table), "global_step": int(global_step), "origin": origin}
+    if is_code(table):
+        rec["codes"] = table["codes"]       # the file's path, for the reader; the identity is its sha256
+    (d / FILE).write_text(json.dumps(rec, indent=1) + "\n")
 
 
 def resume_problem(ckpt_dir, table: Optional[Dict]) -> Optional[str]:

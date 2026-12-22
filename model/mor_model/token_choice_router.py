@@ -89,7 +89,8 @@ class MoRLlamaDecoderLayer(nn.Module):
             self.eo_table = DT.read_block(self.cfg)
             if self.eo_table["n"] != self.num_recursion:
                 raise ValueError(f"mor.token.depth_table: rows over {self.eo_table['n']} depths, the layer has {self.num_recursion}")
-            self.eo_table_cdf = DT.cdf(self.eo_table)
+            # EO (the MoR code table, 2026-12-21): the code mode has no rows; its key is each position's depth itself
+            self.eo_table_cdf = None if DT.is_code(self.eo_table) else DT.cdf(self.eo_table)
             self._eo_draw_depths = DT.draw_depths
         # EO (MoR task mixture, P0 M3, 2026-12-07): under training.loss_per_microbatch (Paper C Thread 1's weighting) the
         # trainer passes no num_items_in_batch and divides each micro-batch's total by the accumulation steps itself, so the
@@ -121,6 +122,13 @@ class MoRLlamaDecoderLayer(nn.Module):
         bs, seq_len, _ = r.shape
         if tuple(slot.shape) != (bs, seq_len):
             raise ValueError(f"mor.token.depth_table: slot key {tuple(slot.shape)} for a ({bs}, {seq_len}) batch")
+        if self.eo_table_cdf is None:
+            # EO (the MoR code table, 2026-12-21; eo/train/depth_table.py, THE CODE MODE): the key is the depth index of
+            # each position's input code, -1 where the input is no image code. Those positions keep r, the random
+            # router's own draw, bit for bit; a keyed one takes its code's depth with the draw's gate, the top of r.
+            key = slot.to(r.device)
+            tab = torch.zeros_like(r).scatter_(-1, key.clamp(min=0).unsqueeze(-1), r.amax(-1, keepdim=True).clamp_min(1e-4))
+            return torch.where((key >= 0).unsqueeze(-1), tab, r)
         dep = self._eo_draw_depths(slot.to(r.device), seed, self.eo_table_cdf)
         w = r.amax(-1) if self.eo_table["gate"] == "draw" else torch.ones_like(r[..., 0])
         out = torch.zeros_like(r)

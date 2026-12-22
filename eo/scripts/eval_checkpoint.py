@@ -318,6 +318,29 @@ def logged_eval(run_dir: Path, step: int):
     return out or None
 
 
+def model_table(model):
+    """The depth table (mor.token.depth_table, B1 Step 8) a model's MoR layer holds, or None."""
+    return next((m.eo_table for m in TF.find_mor_layers(model) if getattr(m, "eo_table", None) is not None), None)
+
+
+def table_refusal(model, ck_path):
+    """Why `model` cannot score a checkpoint trained under mor.token.depth_table, or None. Such a checkpoint is scored
+    under ITS table only: with another config its depths would be another table's, or the random draw's, without a
+    word (B1 Step 8; the code mode's file is named by its sha256, 2026-12-21)."""
+    if ck_path is None or not (Path(ck_path) / "depth_table.json").is_file():
+        return None
+    from eo.train import depth_table as DT
+    return DT.resume_problem(Path(ck_path), model_table(model))
+
+
+def depth_table_doc(tbl: dict) -> dict:
+    """metrics.json's record of the table a depth-table model was scored under: its rows, gate and seed, or in the
+    code mode (the MoR code table, 2026-12-21) the file, its sha256 and the gate."""
+    if tbl.get("mode") == "code":
+        return {"mode": "code", "codes": tbl["codes"], "sha256": tbl["sha256"], "gate": tbl["gate"]}
+    return {"rows": tbl["rows"], "gate": tbl["gate"], "seed": tbl["seed"]}
+
+
 def write_json(path: Path, doc) -> None:
     tmp = path.with_suffix(".tmp")
     tmp.write_bytes((json.dumps(doc, indent=2) + "\n").encode("utf-8"))
@@ -464,14 +487,9 @@ def main() -> int:
             raise SystemExit("`extended_base` is a --model-config checkpoint name")
         else:
             model, cfg = G.build_model(args.arm_config, ck_path)
-        if ck_path is not None and (Path(ck_path) / "depth_table.json").is_file():
-            # B1 Step 8: a checkpoint trained under mor.token.depth_table is scored under ITS table only; with another
-            # config its depths would be another table's, or the random draw's, without a word
-            from eo.train import depth_table as DT
-            mt = next((m.eo_table for m in TF.find_mor_layers(model) if getattr(m, "eo_table", None) is not None), None)
-            why = DT.resume_problem(Path(ck_path), mt)
-            if why:
-                raise SystemExit(f"{ck}: {why}: score a table run with its own config")
+        why = table_refusal(model, ck_path)
+        if why:
+            raise SystemExit(f"{ck}: {why}: score a table run with its own config")
         if int(cfg.dataloader_num_workers) != args.num_workers:
             raise SystemExit(f"--num-workers {args.num_workers} != config's "
                              f"{cfg.dataloader_num_workers}: modality orders would differ from training")
@@ -530,9 +548,9 @@ def main() -> int:
                     "model_config": args.model_config, "loaded": loaded, "vocab": int(model.config.vocab_size),
                     "vocab_layout": V.__name__.rsplit(".", 1)[-1],
                     "logged_eval": logged_eval(run_dir, step) if ck not in ("untrained", "extended_base") else None})
-        tbl = next((m.eo_table for m in TF.find_mor_layers(model) if getattr(m, "eo_table", None) is not None), None)
+        tbl = model_table(model)
         if tbl is not None:      # B1 Step 8: a model trained under mor.token.depth_table; run_pass draws from it
-            doc["depth_table"] = {"rows": tbl["rows"], "gate": tbl["gate"], "seed": tbl["seed"]}
+            doc["depth_table"] = depth_table_doc(tbl)
         if rf is not None:
             doc["trained_recursions"] = rf.n_trained
             doc["gate_seed"] = args.gate_seed

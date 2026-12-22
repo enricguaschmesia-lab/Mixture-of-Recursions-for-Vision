@@ -1393,8 +1393,10 @@ def check_depth_table(ctx: PreflightContext) -> CheckResult:
     cfg = _load_config(ctx.config_path, ctx.overrides)
     from eo.train import depth_table as DT
     hint = ("mor.token.depth_table needs exactly rows (the slots S2L2A, S1, DEM, NDVI, LULC, each a probability vector "
-            "over depths 1..Nr), gate (draw or one) and seed (an integer), on a random router of a Coords-free run. A "
-            "transplant's copy needs transplant.json, written by eo/train/transplant.py.")
+            "over depths 1..Nr), gate (draw or one) and seed (an integer), on a random router of a Coords-free run; or, "
+            "in its code mode, exactly codes (a table file built by eo/train/code_table.py, relative to the repository "
+            "root), sha256 (the file's) and gate draw. A transplant's copy needs transplant.json, written by "
+            "eo/train/transplant.py.")
     try:
         table = DT.read_block(cfg)
     except ValueError as e:
@@ -1414,9 +1416,12 @@ def check_depth_table(ctx: PreflightContext) -> CheckResult:
             return CheckResult("depth table", False, why, hint)
     if table is None:
         return CheckResult("depth table", True, "n/a (no mor.token.depth_table)")
-    rows = "; ".join(f"{s} {table['rows'][s]}" for s in table.get("slots", DT.SLOTS))
-    return CheckResult("depth table", True, f"gate {table['gate']}, seed {table['seed']}: {rows}"
-                       + (f"; resumes {ck.name}" if ck is not None else ""))
+    if DT.is_code(table):       # the MoR code table (2026-12-21): a file of per-code depths
+        desc = f"code table {table['codes']} (sha256 {table['sha256'][:12]}), gate {table['gate']}"
+    else:
+        rows = "; ".join(f"{s} {table['rows'][s]}" for s in table.get("slots", DT.SLOTS))
+        desc = f"gate {table['gate']}, seed {table['seed']}: {rows}"
+    return CheckResult("depth table", True, desc + (f"; resumes {ck.name}" if ck is not None else ""))
 
 
 def _load_config(path: Path, overrides: Optional[Dict[str, object]] = None) -> dict:

@@ -1,0 +1,20 @@
+# @package _global_
+#
+# ARM CT-mx — R-mx with a fixed random per-code depth table, seed 42 (the MoR code table; Paper C's MoR thread, design and
+# rule written 2026-12-21 22:58 CET, before any table or number). The diff from r_mx IN FULL: mor.token.depth_table in its
+# code mode (eo/train/depth_table.py, THE CODE MODE; eo/train/code_table.py). Every position whose INPUT is an image code
+# (S2L2A, S1GRD, S1RTC, DEM, NDVI, LULC; ids 0..81,174, in every stream) takes that code's depth from the file, drawn
+# once at random per code at A42's own top-1 depth shares on E1 at checkpoint-3300, per modality, over the train split's
+# code counts; its gate is the random router's (the top of the layer's three uniforms). Every other position keeps
+# R-mx's own draw bit for bit. So CT differs from R only at image-code positions: one fixed depth per code at A's load,
+# against a uniform draw per position and forward. Gate: eo/scripts/verify_codetable.py.
+defaults:
+  - r_mx
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      codes: eo/train/code_tables/ct_s42.json
+      sha256: f59f618838a5377be746522f2da3540f17609abcc05f571ed70a6f3188f83b1f
+      gate: draw
