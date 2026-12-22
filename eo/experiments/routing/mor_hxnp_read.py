@@ -470,6 +470,7 @@ def cmd_read_nr(a) -> int:
 
 # ================================================================================================ HXNP-C (6.1.4.13)
 ANNEAL = (2971, 3300)
+LATE = (1981, 2970)
 AT_1390 = {42: "split", 43: "one depth (2)"}
 CONT_STEP = 1320
 
@@ -511,6 +512,20 @@ def nc_sentence(k42: str, k43: str) -> dict:
     if set(ks) <= {"split", ONE2}:
         return {"condition": "stays, stronger", "text": "without a budget the router can split by modality on either seed"}
     return {"condition": "stays", "text": "one seed splits by modality, the other takes one depth other than 2"}
+
+
+def nc_late(sentence: dict, late: dict, anneal: dict) -> dict:
+    """The late window's class (1981-2970) beside the anneal's, per seed (6.1.4.13, added 22 Dec 22:47 before any number
+    after update 1390). If one differs, the sentence must say the table changed in the anneal; under "goes" the text about
+    how fast, not where, is withdrawn: the split was there until the learning rate fell."""
+    ch = {s: f"{late[s]} -> {anneal[s]}" for s in sorted(anneal) if late[s] != anneal[s]}
+    out = {**sentence, "late": dict(late), "changed_in_anneal": ch}
+    if ch:
+        say = "the table changed in the anneal (" + "; ".join(f"seed {s}: {v}" for s, v in ch.items()) + ")"
+        out["text"] = (f"{say}: before it, the router without a budget had not reached one depth of 2 on every seed; the final "
+                       f"depths are one depth on both, and the sentence must say when" if sentence["condition"] == "goes"
+                       else f"{sentence['text']}; {say}, and the sentence must say so")
+    return out
 
 
 def nc_quality(k42: str, k43: str, cmp: dict) -> dict:
@@ -555,10 +570,11 @@ def cmd_read_nc(a) -> int:
     for t, d in {**runs, **hx0}.items():
         L = H.load(d)
         r = R[t]
-        r["modalities"] = {"anneal": by_modality(L, *ANNEAL)}
+        r["modalities"] = {"anneal": by_modality(L, *ANNEAL), "late": by_modality(L, *LATE)}
         r["windows_330"] = {f"{x}-{x + 329}": {m: [round(s, 3) for s in v["shares"]] for m, v in by_modality(L, x, x + 329).items()}
                             for x in range(S_SWITCH + 1, 3300, 330)}
         r["class"] = nc_class(r["modalities"]["anneal"])
+        r["class_late"] = nc_class(r["modalities"]["late"])
         r["S1GRD_d1_minus_d2"] = {f"{x}-{x + 329}": s1grd_gap(L, x, x + 329) for x in range(S_SWITCH + 1, 3300, 330)}
         if t in runs:
             s = r["seed"]
@@ -588,7 +604,8 @@ def cmd_read_nc(a) -> int:
     both = set(runs) == {"HX0NC_42", "HX0NC_43"}
     if both and all(R[t]["count"]["counts"] for t in runs):
         k = [R[f"HX0NC_{s}"]["class"]["class"] for s in (42, 43)]
-        res["sentence"] = nc_sentence(*k)
+        res["sentence"] = nc_late(nc_sentence(*k), {s: R[f"HX0NC_{s}"]["class_late"]["class"] for s in (42, 43)},
+                                  dict(zip((42, 43), k)))
         L.append(f"**The condition \"with a compute budget\" {res['sentence']['condition']}**: {res['sentence']['text']}")
         if all(R[t].get("E1") is not None and R[t]["map3"] is not None for t in {**runs, **hx0}):
             meas = dict(comps["meas"])
@@ -613,6 +630,7 @@ def cmd_read_nc(a) -> int:
     for t, r in res["runs"].items():
         L += ["", f"## {t}: counts {r['count']['counts']} (failing: {[k for k, v in r['count']['checks'].items() if not v] or 'none'})",
               f"- **class, anneal: {r['class']['class']}**; shares {r['class']['shares']}; modalities not wholly at 2: {r['class']['not_at_2']}",
+              f"- class, late (1981-2970): {r['class_late']['class']}; shares {r['class_late']['shares']}; not wholly at 2: {r['class_late']['not_at_2']}",
               f"- E1 {r.get('E1')}, map3 {r['map3']}; C2 {'stable' if r['C2']['stable'] else 'not stable'}",
               f"- S1GRD exit CE d1 - d2 per 330 updates: {r['S1GRD_d1_minus_d2']}"]
         if t in runs:
@@ -772,6 +790,13 @@ def selftest() -> int:
     for x, y, want in ((o2, o2, "goes"), (sp_, o2, "stays"), (sp_, sp_, "stays, stronger"), (o2, sp_, "stays, stronger"),
                        (o2, o1, "changes"), (o1, o1, "changes"), (ot, o2, "stays"), (sp_, ot, "stays"), (o1, sp_, "stays")):
         rec(f"NC sentence: {x} / {y}: {want}", nc_sentence(x, y)["condition"] == want)
+    same = nc_late(nc_sentence(o2, o2), {42: o2, 43: o2}, {42: o2, 43: o2})
+    rec("NC late: equal classes leave the sentence as it is", same["text"] == nc_sentence(o2, o2)["text"] and not same["changed_in_anneal"])
+    van = nc_late(nc_sentence(o2, o2), {42: sp_, 43: o2}, {42: o2, 43: o2})
+    rec("NC late: a split gone only in the anneal: 'how fast, not where' is withdrawn", "how fast" not in van["text"]
+        and "changed in the anneal (seed 42: split -> one depth (2))" in van["text"] and list(van["changed_in_anneal"]) == [42])
+    app = nc_late(nc_sentence(sp_, o2), {42: o2, 43: o2}, {42: sp_, 43: o2})
+    rec("NC late: a split that appears in the anneal is said too", app["condition"] == "stays" and "changed in the anneal" in app["text"])
 
     def cq(h, v, h3="level", v3="level"):
         c = {X: {m: {"state": "level"} for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8", "HX0")}
