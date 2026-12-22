@@ -515,7 +515,7 @@ def nc_sentence(k42: str, k43: str) -> dict:
 
 
 def nc_late(sentence: dict, late: dict, anneal: dict) -> dict:
-    """The late window's class (1981-2970) beside the anneal's, per seed (6.1.4.13, added 22 Dec 22:47 before any number
+    """The late window's class (1981-2970) beside the anneal's, per seed (6.1.4.13, added 22 Dec 22:45 before any number
     after update 1390). If one differs, the sentence must say the table changed in the anneal; under "goes" the text about
     how fast, not where, is withdrawn: the split was there until the learning rate fell."""
     ch = {s: f"{late[s]} -> {anneal[s]}" for s in sorted(anneal) if late[s] != anneal[s]}
