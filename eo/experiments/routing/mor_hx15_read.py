@@ -32,7 +32,8 @@ IMAGE = KINDS[:6]
 TARGET = 1.5
 BUDGET_W = [(a, a + 329) for a in range(1321, 3301, 330)]       # the six windows of rule 1
 TABLE_W = BUDGET_W[2:]                                          # the four windows of rule 2, from 1,981
-SAVES = {"plateau": (2890, 2910, 2930, 2950, 2970), "end": (3220, 3240, 3260, 3280, 3300)}
+# uneven gaps: saves 20 apart all hit the same point of a 4-update swing (point 5's finding; the plan, 23 Dec)
+SAVES = {"plateau": (2891, 2910, 2933, 2950, 2970), "end": (3221, 3240, 3263, 3280, 3300)}
 TIES = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/hx15/gain_ties.json")
 MOVE = 0.20       # a depth's share that differs by more between two of the four windows is movement, not sampling noise
 KEEP, GAP, KAPPA, KAPPA_LO, RHO, RHO_P, MIN_SEEN, MIN_CODES = 0.90, 0.10, 0.60, 0.40, 0.50, 0.01, 20, 30
