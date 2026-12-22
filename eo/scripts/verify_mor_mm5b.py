@@ -213,7 +213,13 @@ def xm3() -> None:
     at = np.flatnonzero(ds.schedule.codes == TM.ALL_STREAMS.index("mm5b"))
     tok = {int(lay.bo(f"mm5b_l{lv}")): lv for lv in (1, 2, 3)}
     bad, orders, ctl_in, ctl_first, by, n = [], set(), [], [], {}, 0
-    for i in (at[0], at[1], at[len(at) // 3], at[len(at) // 2], at[-1]):
+    # five picks over the run, then the stream's next micro-batches until all 15 written orders have been checked
+    picks = [at[0], at[1], at[len(at) // 3], at[len(at) // 2], at[-1]] + list(at[2:40])
+    done = 0
+    for i in picks:
+        if done >= 5 and len(orders) == 15:
+            break
+        done += 1
         b = ds[int(i)]
         ids, mids, am = b["input_ids"], b["modality_ids"], b["attention_mask"]
         want = _want_classes(key, ids, am)
@@ -237,7 +243,7 @@ def xm3() -> None:
         first[m] = lv0[m]
         ctl_first.append(int((first != want).sum()))
     record("XM3 MM-5B's class key equals a plain recount from the ids", not bad and len(orders) == 15,
-           f"5 micro-batches, {n:,} positions, {len(orders)} written orders {sorted(orders)}; {by}; off {bad or 'none'}; "
+           f"{done} micro-batches, {n:,} positions, {len(orders)} written orders {sorted(orders)}; {by}; off {bad or 'none'}; "
            f"{time.time() - t0:.0f} s")
     record("XM3 control: the input frame", min(ctl_in) > 0, f"positions off {ctl_in}")
     record("XM3 control: every map code under its row's first level", min(ctl_first) > 0, f"positions off {ctl_first}")
