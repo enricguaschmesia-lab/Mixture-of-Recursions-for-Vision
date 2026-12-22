@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM HX15-mx, seed 42 (Paper C MoR analyses, L15; written 2026-12-22 on the Paper C orchestrator's request, NOT cleared
+# to run: no job script exists): HX with a compute budget of 1.5 passes. No single depth meets it, so the router has to
+# choose who gets a second pass. The diff from hx_mx IN FULL: mor.token.compute.target 1.5 (hx_mx: 2.0).
+# Gate: eo/scripts/verify_hx15.py.
+defaults:
+  - hx_mx
+  - _self_
+
+mor:
+  token:
+    compute:
+      target: 1.5

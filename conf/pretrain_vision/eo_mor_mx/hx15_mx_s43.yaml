@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM HX15-mx, seed 43. The diff from hx15_mx IN FULL: seed 43, thread1.replay.record null (as hx_mx_s43 from hx_mx).
+defaults:
+  - hx15_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null
