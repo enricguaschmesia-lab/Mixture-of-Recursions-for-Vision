@@ -26,7 +26,15 @@ ben2; PASTIS, CLOUDSEN12, KUROSIWO on their own streams (`primary_slot`). THE TA
 image slots apply to that modality in every stream, BEN to BEN's class tokens, each map slot to its task's codes; every
 other position (dates, task tokens, delimiters, padding, the last position) is -1 and takes the deepest depth.
 
-Gate: eo/scripts/verify_mor_mx.py (MX1). Runs in `.venv`: torch only, no terratorch.
+MM-5B (Paper C, meeting point 5, 2026-12-22), OPT-IN: `MixKey(vocab, mm5b=True)`, which the trainer takes when the run's
+thread1.tasks names mm5b (`for_config`). It adds one stream, `mm5b`, and one class per map level, MAP_MM5B_L1..L3
+(STREAMS_MM5B, CLASSES_MM5B): the names are appended, so every index above is unchanged. A row of MM-5B holds one to
+three map blocks, each behind its level's task token (eo/data/mm5b_dataset.py); a map code counts under the level of
+the last MM-5B task token before it, and the task tokens themselves under Task. The three classes have no primary slot
+and no table slot. Without the option nothing changes, and an MM-5B row is refused as before.
+
+Gate: eo/scripts/verify_mor_mx.py (MX1); MM-5B: eo/scripts/verify_mor_mm5b.py. Runs in `.venv`: torch only, no
+terratorch.
 """
 from __future__ import annotations
 
@@ -42,6 +50,11 @@ CLASS_INDEX = {c: i for i, c in enumerate(CLASSES)}
 STREAMS: Tuple[str, ...] = ("single", "temporal", "ben1", "ben2", "pastis", "cloudsen12", "kurosiwo")
 STREAM_INDEX = {s: i for i, s in enumerate(STREAMS)}
 MAP_STREAM = {"PASTIS": "pastis", "CLOUDSEN12": "cloudsen12", "KUROSIWO": "kurosiwo"}
+#: MM-5B's stream and level classes (module docstring, MM-5B; opt-in), appended to the names above
+MM5B_STREAM = "mm5b"
+MM5B_LEVELS = (1, 2, 3)
+CLASSES_MM5B: Tuple[str, ...] = CLASSES + tuple(f"MAP_MM5B_L{lv}" for lv in MM5B_LEVELS)
+STREAMS_MM5B: Tuple[str, ...] = STREAMS + (MM5B_STREAM,)
 
 SLOTS: Tuple[str, ...] = ("S2L2A", "S1", "DEM", "NDVI", "LULC", "BEN", "PASTIS", "CLOUDSEN12", "KUROSIWO")
 IMAGE_SLOTS = SLOTS[:5]
@@ -79,9 +92,10 @@ def primary_cells() -> Dict[str, List[Tuple[int, int]]]:
 
 class MixKey:
     """The class key for one vocabulary size (85,680: map_c). Holds the lookup tables on CPU; every method takes and
-    returns tensors on the caller's device."""
+    returns tensors on the caller's device. `classes` and `streams` are its names, in index order; `mm5b` adds MM-5B's
+    (module docstring)."""
 
-    def __init__(self, vocab_size: int):
+    def __init__(self, vocab_size: int, mm5b: bool = False):
         from eo.data import map_vocab as MV
         from eo.data import temporal_vocab_nc as TV
         from eo.train.stream_losses import StreamClassifier
@@ -90,6 +104,15 @@ class MixKey:
             raise ValueError(f"the mixture's class key is for the compact map layout ({MV.TOTAL_VOCAB_SIZE_C}), "
                              f"not {vocab_size} ({lay.name})")
         self.vocab_size = int(vocab_size)
+        self.mm5b = bool(mm5b)
+        self.classes = CLASSES_MM5B if self.mm5b else CLASSES
+        self.streams = STREAMS_MM5B if self.mm5b else STREAMS
+        self.level_ids: Dict[int, int] = {}                 # MM-5B's level -> its task token (opt-in)
+        if self.mm5b:
+            tag = MV.TASK_TAGS[MM5B_STREAM]
+            if len(tag) != len(MM5B_LEVELS):
+                raise ValueError(f"map_vocab tag {MM5B_STREAM} names {len(tag)} rows, not one per level")
+            self.level_ids = {lv: int(lay.bo(f"mm5b_l{lv}")) for lv in MM5B_LEVELS}
         self.task_ids = {t: int(lay.bo(t)) for t in MAP_TASKS}
         self.other_task_ids = sorted(int(v) for k, v in lay.bo_map.items() if k not in MAP_TASKS)
         self.image_bo = [int(TV.get_modality(m).bo_id) for m in IMAGE]
@@ -102,7 +125,7 @@ class MixKey:
         lut[MODALITY_ID["Date"]] = CLASS_INDEX["Date"]
         lut[MODALITY_ID["MAP"]] = -3
         self.lut = lut
-        slot = torch.full((len(CLASSES),), -1, dtype=torch.long)
+        slot = torch.full((len(self.classes),), -1, dtype=torch.long)
         for c, s in TABLE_SLOT_OF_CLASS.items():
             slot[CLASS_INDEX[c]] = s
         self.slot_of_class = slot
@@ -122,6 +145,26 @@ class MixKey:
         return f"ben{vals[0]}"
 
     # ------------------------------------------------------------------ classes
+    @torch.no_grad()
+    def level_classes(self, input_ids: torch.Tensor, modality_ids: torch.Tensor) -> torch.Tensor:
+        """(B, L) class index of each position's own map code by MM-5B's level: the last MM-5B task token at or before
+        it; -1 where none came before. Raises on a row that holds one of the other tasks' tokens, or a map code before
+        its first task token. MM-5B rows only (module docstring)."""
+        lev = torch.zeros_like(modality_ids)
+        for lv, t in self.level_ids.items():
+            lev = torch.where(input_ids == t, torch.full_like(lev, lv), lev)
+        known = set(self.level_ids.values())
+        for t in list(self.task_ids.values()) + [t for t in self.other_task_ids if t not in known]:
+            if bool((input_ids == t).any()):
+                raise ValueError("an MM-5B micro-batch holds another task's token")
+        at = torch.arange(lev.shape[1], device=lev.device).expand_as(lev)
+        last = torch.cummax(torch.where(lev > 0, at, torch.zeros_like(at)), dim=1).values
+        cur = torch.gather(lev, 1, last)
+        if bool(((modality_ids == MODALITY_ID["MAP"]) & (cur == 0)).any()):
+            raise ValueError("a map code stands before its row's first MM-5B task token")
+        base = self.classes.index("MAP_MM5B_L1") - 1
+        return torch.where(cur > 0, cur + base, torch.full_like(cur, -1))
+
     @torch.no_grad()
     def row_task(self, input_ids: torch.Tensor, modality_ids: torch.Tensor) -> torch.Tensor:
         """(B,) class index of each row's map codes (MAP_<task>), -1 for a row without map codes. Raises on a map row
@@ -153,11 +196,15 @@ class MixKey:
         if bool((nxt == -2).any()):
             bad = sorted(torch.unique(mids[:, 1:][nxt == -2]).tolist())
             raise ValueError(f"a position predicts modality id(s) {bad}, which the mixture's class key does not know")
-        task = self.row_task(input_ids, mids)                             # (B,)
-        nxt = torch.where(nxt == -3, task.unsqueeze(1).expand_as(nxt), nxt)
         nxt_id = input_ids[:, 1:]
         is_task = torch.zeros_like(nxt_id, dtype=torch.bool)
-        for t in self.task_ids.values():
+        mm5b = self.mm5b and any(bool((input_ids == t).any()) for t in self.level_ids.values())
+        if mm5b:                                                          # MM-5B's levels, one task token per block
+            nxt = torch.where(nxt == -3, self.level_classes(input_ids, mids)[:, 1:], nxt)
+        else:
+            task = self.row_task(input_ids, mids)                         # (B,)
+            nxt = torch.where(nxt == -3, task.unsqueeze(1).expand_as(nxt), nxt)
+        for t in (self.level_ids if mm5b else self.task_ids).values():
             is_task |= nxt_id == t
         real = attention_mask[:, :-1].bool()
         zero = torch.where(is_task, torch.full_like(nxt, CLASS_INDEX["Task"]),
@@ -169,16 +216,23 @@ class MixKey:
 
     @torch.no_grad()
     def stream_class(self, input_ids, modality_ids, attention_mask) -> Tuple[str, torch.Tensor]:
-        """(stream, (B, L) combined key stream_index * len(CLASSES) + class, -1 at the last position)."""
+        """(stream, (B, L) combined key stream_index * len(classes) + class, -1 at the last position)."""
         s = self.stream(input_ids)
         cls = self.position_class(input_ids, modality_ids, attention_mask)
-        return s, torch.where(cls >= 0, cls + STREAM_INDEX[s] * len(CLASSES), cls)
+        return s, torch.where(cls >= 0, cls + self.streams.index(s) * len(self.classes), cls)
 
     @torch.no_grad()
     def table_slot_key(self, input_ids, modality_ids, attention_mask) -> torch.Tensor:
         """(B, L) long table slot (index into SLOTS) of each position, -1 where none (module docstring)."""
         cls = self.position_class(input_ids, modality_ids, attention_mask)
         return torch.where(cls >= 0, self.slot_of_class.to(cls.device)[cls.clamp(min=0)], cls)
+
+
+def for_config(cfg) -> MixKey:
+    """The class key of a run on the mixture: with MM-5B's stream and level classes when its thread1.tasks names mm5b,
+    else the cell's own (module docstring, MM-5B)."""
+    tasks = ((cfg.get("thread1", None) or {}).get("tasks", None) or {})
+    return MixKey(int(cfg.model_config.vocab_size), mm5b=MM5B_STREAM in tasks)
 
 
 def input_frame_class(key: MixKey, input_ids, modality_ids, attention_mask) -> torch.Tensor:

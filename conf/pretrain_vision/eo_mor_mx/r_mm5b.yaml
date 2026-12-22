@@ -1,0 +1,23 @@
+# @package _global_
+#
+# ARM R-mm5b, seed 42 (Paper C, meeting point 5, 2026-12-22; docs plan paper_c_mor_analyses.md §6.4): the random router on
+# the mixture cell with MM-5B in the mix. The diff from r_mx IN FULL: MM-5B as a fifth task, as H-full adds it
+# (eo_consistency/hfull.yaml): its specialist's config and order, its five formats (each level direct, the chain
+# L1 -> L2 -> L3, F's 15 orders), the root of crops at least 60% labelled, H-full's exposure. No new ids: its three task
+# tokens are map_c rows no other task of the cell writes.
+#
+# The exposure, 205,920 examples = 39 epochs of 5,280 = 9,806 micro-batches of at most 21, is H-full's, and so is its
+# share of the task slots (9,806 of 28,208, 34.8%), because the other four tasks keep the cell's exposures (18,402
+# micro-batches; H-full keeps the same four). MM-5B's slots come out of the replay: 34,398 micro-batches of the run's
+# 52,800 in the cell (65.1%), 24,592 here (46.6%). Task slots an update: 8 or 9 of 16 (the cell's 5 or 6).
+#
+# Every save is kept (330, ..., 3300), so checkpoint-990 holds its optimizer, scheduler and RNG states.
+# Class key: eo/routing/mx_classes.py with MM-5B's stream and its three level classes (opt-in, read from this block).
+# Gate: eo/scripts/verify_mor_mm5b.py.
+defaults:
+  - r_mx
+  - _self_
+
+thread1:
+  tasks:
+    mm5b: {config: eo_seg/mm5b_s, exposure: 205920, overrides: []}     # 39 epochs of 5,280

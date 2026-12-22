@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM R-mm5b, seed 43. The diff from r_mm5b IN FULL: seed 43, thread1.replay.record null (see a_mx_s43.yaml).
+defaults:
+  - r_mm5b
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

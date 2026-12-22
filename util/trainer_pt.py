@@ -347,14 +347,15 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
             # n_streams x n_classes combined classes (stream-major); the line's "counts" is that flat list, and the
             # header names "streams" and "stream_classes" so a reader reshapes it (n_streams, n_classes, Nr).
             from eo.routing import mx_classes as MX
+            key = MX.for_config(cfg)            # with MM-5B's stream and level classes when the run trains on it (point 5)
             layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == "token"]
             if len(layers) != 1:
                 raise ValueError(f"per-update depth shares need one token-choice MoR layer, found {len(layers)}")
             self._eo_depth = {
                 "layer": layers[0],
-                "classes": [f"{s}/{c}" for s in MX.STREAMS for c in MX.CLASSES],
-                "streams": list(MX.STREAMS), "stream_classes": list(MX.CLASSES),
-                "mix": MX.MixKey(int(cfg.model_config.vocab_size)),
+                "classes": [f"{s}/{c}" for s in key.streams for c in key.classes],
+                "streams": list(key.streams), "stream_classes": list(key.classes),
+                "mix": key,
                 "n_rec": int(cfg.recursive.num_recursion), "acc": None, "soft": None, "started": False,
                 "delim": None, "pad": None,
             }
