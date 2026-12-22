@@ -287,6 +287,44 @@ def lr_factor(step: int, fired) -> float:
     return 1.0 if step < t0 else max(0.0, (t0 + d - step) / d)
 
 
+TM_LOG = Path("/data/enric/logs/paper_c/tm3b2_queue.log")             # TerraMind's test, which goes first on the shared disk
+LEDGER = Path("/data/enric/reports/paper_c/gpu_ledger.md")
+
+
+def yields(log: str, ledger: str, start: float, t: float) -> bool:
+    """Whether to pause for TerraMind's decoding: over 20 min since its last decoded unit (or since our start, if later),
+    32 if another session's unit took the GTX Titan X in between. Never once its queue has ended, stopped or has all 32."""
+    ts = lambda s, f: time.mktime(time.strptime(s, f))
+    lines = log.splitlines()[1:]                                                 # the first line is an old test's
+    if any("QUEUE DONE" in x or "] STOP" in x for x in lines):
+        return False
+    dec = [x for x in lines if "] dec_" in x and x.rstrip().endswith(" done")]
+    if len({x.split("] ")[1] for x in dec}) >= 32:
+        return False
+    ref = max([start] + [ts(x[1:20], "%Y-%m-%d %H:%M:%S") for x in dec])
+    other = any(len(c) >= 5 and c[0] >= time.strftime("%Y-%m-%d %H:%M", time.localtime(ref)) and "mor" in c[1].lower()
+                and "Titan X" in c[3] and c[4].startswith("start")
+                for c in ([y.strip() for y in x.split("|")] for x in ledger.splitlines()[-200:]))
+    return t - ref > 60 * (32 if other else 20)
+
+
+def give_way(start: float, cap: float = 1800.0) -> None:
+    """Between epochs: wait while `yields`, at most `cap` s before one more epoch (if a pause that long has not helped, we
+    are not the cause). OUT/paused is touched while waiting, so that the queue's watchdog leaves the idle card alone."""
+    t0, flag = time.time(), OUT / "paused"
+    try:
+        while time.time() - t0 < cap and yields(TM_LOG.read_text(), LEDGER.read_text(), start, time.time()):
+            if not flag.exists():
+                print(f"[{now()}] paused for TerraMind's decoding", flush=True)
+            flag.touch()
+            time.sleep(15)
+    except (OSError, ValueError) as err:
+        print(f"give_way: {err!r}; carrying on", flush=True)
+    if flag.exists():
+        flag.unlink()
+        print(f"[{now()}] going on after {time.time() - t0:.0f} s", flush=True)
+
+
 def cmd_train(a) -> int:
     import torch
     import torch.nn.functional as F
@@ -320,7 +358,7 @@ def cmd_train(a) -> int:
         m.load_state_dict(z["model"]), opt.load_state_dict(z["opt"]), scaler.load_state_dict(z["scaler"])
         S = z["S"]
         print(f"resumed after epoch {S['epoch']}", flush=True)
-    nw = 0 if cpu else 2
+    nw, began = 0 if cpu else 2, time.time()
     val_views = np.sort(va.views.view.to_numpy())
     n_ep, n_steps = (2, 3) if a.smoke else (EPOCHS, E)
     if a.smoke:
@@ -341,6 +379,8 @@ def cmd_train(a) -> int:
         return s / n
 
     while S["epoch"] < n_ep and not (S["fired"] and S["epoch"] * E >= S["fired"]["stop_step"]):
+        if not a.smoke:
+            give_way(began)
         e, t0 = S["epoch"], time.time()
         views = np.asarray([tr.view_at(i, e) for i in range(E * BATCH)])
         S["views"][e] = hashlib.sha256(views.astype(np.int64).tobytes()).hexdigest()
