@@ -14,7 +14,16 @@ at 4 decimals, strict. "not settled" is reported inside "level" when the mean an
 sense); it never changes the form's verdict. `check` reproduces read3.json's stored CT verdicts and the mor-warmup
 reads' HX/HX0 verdicts with these functions, and fails on a planted wrong gap (the control).
 
-    python eo/experiments/routing/mor_ov_rules.py [--out DIR]
+The gap wording (note §24.6 and §25.7, added 23 Dec before any V5-s43 or R44 number, at mor-orch's request): a verdict
+can turn into a gain because the gap shrank, not because the difference grew. Every row is also read with the older
+gap (V5's borrowed gap; R's two-seed gap), and the pair fixes the words (`wording`): a gain under both gaps "beats"; a
+gain under the new, smaller gap only is "ahead, but the verdict depends on which seed gap is used"; a gain under the
+older gap only leaves the new verdict standing, with the disagreement stated. `--wording` writes where each wording
+applies, built on rules.json's stored regions (checked), to rules_wording.json and .md; rules.json is left as written.
+
+    python eo/experiments/routing/mor_ov_rules.py [--out DIR]          # the regions (rules.json, rules.md)
+    python eo/experiments/routing/mor_ov_rules.py --wording [--out DIR]   # the wording regions (rules_wording.*)
+    python eo/experiments/routing/mor_ov_rules.py --read V5_43|R44 --run-files DIR --e1-dir DIR [--out DIR]
 """
 from __future__ import annotations
 
@@ -238,6 +247,56 @@ def base(state: str) -> str:
     return "level" if state == "not settled" else state
 
 
+# ------------------------------------------------------------------------------------------------- the gap wording
+def wkey(now: str, older: str) -> str:
+    """The wording's case, from the verdict under the new gap and under the older gap (same differences, same form)."""
+    n, o = base(now), base(older)
+    if n == o and n in ("gain", "behind"):
+        return "beats" if n == "gain" else "behind"
+    if n in ("gain", "behind"):
+        return ("ahead" if n == "gain" else "behind") + ", depends on the gap"
+    if o in ("gain", "behind"):
+        return f"{now} stands; the older gap: {o}"
+    return now
+
+
+WORDS = {
+    "beats": "{beats} (a gain under both gaps)",
+    "behind": "behind (under both gaps)",
+    "ahead, depends on the gap": "ahead, but the verdict depends on which seed gap is used: a gain only under the new, "
+                                 "smaller gap. Not a claim; the text says no more than \"ahead by about a seed gap\"",
+    "behind, depends on the gap": "behind, but the verdict depends on which seed gap is used: behind only under the new, "
+                                  "smaller gap. Not a claim; the text says no more than \"behind by about a seed gap\"",
+}
+
+
+def wording(now: str, older: str, beats: str = "beats") -> str:
+    """mor-orch's words (23 Dec): gain under both gaps "beats"; under the new, smaller gap only "ahead, but the verdict
+    depends on which seed gap is used"; under the older gap only, the new verdict stands and the disagreement is stated.
+    The same for "behind", which no row of either rule can reach (note §24.3, §25.4)."""
+    k = wkey(now, older)
+    if k in WORDS:
+        return WORDS[k].format(beats=beats)
+    if " stands; " in k:
+        return f"{now}: the new verdict stands; under the older gap it reads {base(older)}, and the disagreement is stated"
+    return f"{now} (the older gap: {older})"
+
+
+def today_status(m: dict) -> dict:
+    """R44's read opens with today's status (mor-orch, 23 Dec): A against R on two seeds, plan 6.1.1's form with R's
+    two-seed gap, and the seed that keeps it level."""
+    out = {}
+    for q in MEAS:
+        g2 = abs(m["R43"][q] - m["R42"][q])
+        d = {k: m[f"A{k}"][q] - m[f"R{k}"][q] for k in (42, 43)}
+        st = form2(d, g2)
+        mg = {k: r4(d[k] + g2) for k in d}
+        why = "".join(f", because seed {k} is inside R's gap by {mg[k]:.4f}" for k in d if not mg[k] < 0) if st == "level" else ""
+        out[q] = {"state": st, "margin": mg, "gap_R2": g2, "d": {k: round(v, 6) for k, v in d.items()},
+                  "text": f"A against R on {q} is {st} with two seeds{why}"}
+    return out
+
+
 def read(unit: str, run_files: Path, e1_dir: Path, out: Path) -> int:
     """The run's E1 (pooled CE over image tokens, mor_codetable_read.e1_load) and map3 (the logged eval at 3300,
     mor_codetable_read.logged/map3), then every row of the rule above at that value. Refuses a run that does not count
@@ -271,6 +330,12 @@ def read(unit: str, run_files: Path, e1_dir: Path, out: Path) -> int:
     m = load()
     res = {"unit": unit, "run_files": str(run_files), "e1_dir": str(e1_dir), "value": val, "counts": not why,
            "why_not": why, "read_at": __import__("time").strftime("%F %T %Z"), "rows": {}}
+
+    def row(label, today, new, older, d, g_new, g_old, beats, **extra):
+        flip = base(today) != base(new)
+        return {"row": label, "today": today, "now": new, "flip": flip, "older_gap_verdict": older,
+                "yardstick_only": flip and base(older) == base(today), "wording": wording(new, older, beats),
+                "d": {k: round(x, 6) for k, x in d.items()}, "gap_new": g_new, "gap_older": g_old, **extra}
     if not why and unit == "V5_43":
         for q in MEAS:
             bg = borrowed_gap(m, q)
@@ -278,12 +343,13 @@ def read(unit: str, run_files: Path, e1_dir: Path, out: Path) -> int:
                 f = form2 if form == "2" else settled3
                 today = f(v5_d(m, arm, seeds, q, None), bg)
                 new = v5_state(m, arm, seeds, form, q, val[q])
-                res["rows"].setdefault(q, []).append({
-                    "row": label, "role": role, "today": today, "now": new, "flip": base(today) != base(new),
-                    "d": {k: round(x, 6) for k, x in v5_d(m, arm, seeds, q, val[q]).items()},
-                    "gap_V5": abs(val[q] - m["V5"][q]),
-                    "beside_borrowed_gap": v5_state(m, arm, seeds, form, q, val[q], gap=bg)})
+                older = v5_state(m, arm, seeds, form, q, val[q], gap=bg)
+                res["rows"].setdefault(q, []).append(row(
+                    label, today, new, older, v5_d(m, arm, seeds, q, val[q]), abs(val[q] - m["V5"][q]), bg,
+                    "beats V5 by more than a seed gap", role=role, gap_V5=abs(val[q] - m["V5"][q]),
+                    beside_borrowed_gap=older))
     if not why and unit == "R44":
+        res["today_status"] = today_status(m)
         for q in MEAS:
             r42, r43 = m["R42"][q], m["R43"][q]
             g3 = r3_gap(m, q, val[q])
@@ -294,22 +360,120 @@ def read(unit: str, run_files: Path, e1_dir: Path, out: Path) -> int:
                     today = settled3({**d, 44: m["CT44"][q] - (r42 + r43) / 2}, abs(r43 - r42))
                 d[44] = m[f"{arm}44"][q] - val[q]
                 new = settled3(d, g3)
-                res["rows"].setdefault(q, []).append({
-                    "row": f"{arm} against R, three seeds paired, R's three-seed gap", "today": today, "now": new,
-                    "flip": base(today) != base(new), "d": {k: round(x, 6) for k, x in d.items()}, "gap_R3": g3,
-                    "beside_two_seed_gap_held": settled3(d, abs(r43 - r42))})
+                older = settled3(d, abs(r43 - r42))
+                res["rows"].setdefault(q, []).append(row(
+                    f"{arm} against R, three seeds paired, R's three-seed gap", today, new, older, d, g3,
+                    abs(r43 - r42), f"{arm} beats random by more than R's seed gap", gap_R3=g3,
+                    beside_two_seed_gap_held=older))
     out.mkdir(parents=True, exist_ok=True)
     (out / f"read_{unit}.json").write_text(json.dumps(res, indent=1))
-    L = [f"# {unit}: read {res['read_at']}", "", f"- value: E1 {val['E1']}, map3 {val['map3']}",
-         f"- counts: {res['counts']}" + (f" ({'; '.join(why)})" if why else "")]
+    L = [f"# {unit}: read {res['read_at']}", ""]
+    if "today_status" in res:
+        L += ["Today's status, by this same rule (two seeds, plan 6.1.1's form, R's two-seed gap): "
+              + "; ".join(t["text"] for t in res["today_status"].values()) + ".", ""]
+    L += [f"- value: E1 {val['E1']}, map3 {val['map3']}",
+          f"- counts: {res['counts']}" + (f" ({'; '.join(why)})" if why else "")]
+    older_name = "V5's borrowed gap" if unit == "V5_43" else "R's two-seed gap"
     for q, rows in res["rows"].items():
         L.append(f"\n## {q}\n")
         for r in rows:
-            L.append(f"- {r['row']}: {r['today']} -> **{r['now']}**" + (" (FLIP)" if r["flip"] else "")
-                     + f"; d {r['d']}")
+            fl = ""
+            if r["flip"]:
+                fl = (f" (FLIP, the yardstick's alone: under the older gap it stays {base(r['older_gap_verdict'])})"
+                      if r["yardstick_only"] else " (FLIP)")
+            L.append(f"- **{r['row']}**: today {r['today']} -> now **{r['now']}**{fl}. Beside it, {older_name} held "
+                     f"({r['gap_older']:.6f}): {r['older_gap_verdict']}. Wording: {r['wording']}. d {r['d']}; "
+                     f"the new gap {r['gap_new']:.6f}.")
     (out / f"read_{unit}.md").write_text("\n".join(L) + "\n")
     print("\n".join(L))
     return 0 if res["counts"] else 3
+
+
+def wording_rule(m: dict, stored: dict) -> tuple[dict, list]:
+    """Where each wording applies, as intervals of v (V5_43) and x (R44), on rules.json's grids. Each row's new-gap and
+    older-gap regions must equal rules.json's stored ones (the wording is built on the pre-registered regions)."""
+    res, ck, swapped_fails = {"v5_s43": {}, "r44": {}}, [], 0
+
+    def mono(tag, keys, gnew, gold):
+        nonlocal swapped_fails
+        a = [i for i, k in enumerate(keys) if k.endswith(", depends on the gap")]
+        b = [i for i, k in enumerate(keys) if " stands; the older gap: " in k]
+        ok = all(gnew[i] < gold[i] for i in a) and all(gnew[i] > gold[i] for i in b)
+        swapped_fails += bool(a or b) and not (all(gnew[i] > gold[i] for i in a) and all(gnew[i] < gold[i] for i in b))
+        return {"check": f"{tag}: a verdict under one gap only is under the smaller gap ({len(a)} + {len(b)} grid points)",
+                "ok": bool(ok)}
+    for q in MEAS:
+        v42, bg, step = m["V5"][q], borrowed_gap(m, q), 1e-5
+        xs = np.round(np.arange(v42 - 0.12, v42 + 0.12 + step / 2, step), 6)
+        rows = []
+        for i, (label, arm, seeds, form, role) in enumerate(V5_ROWS):
+            st = [v5_state(m, arm, seeds, form, q, float(x)) for x in xs]
+            so = [v5_state(m, arm, seeds, form, q, float(x), gap=bg) for x in xs]
+            s = stored["v5_s43"][q]["rows"][i]
+            ck.append({"check": f"V5 {q}, {label}: built on rules.json's own-gap and borrowed-gap regions",
+                       "ok": s["row"] == label and intervals(xs, st) == s["regions_own_gap"]
+                       and intervals(xs, so) == s["regions_borrowed_gap_descriptive"]})
+            keys = [wkey(a, b) for a, b in zip(st, so)]
+            ck.append(mono(f"V5 {q}, {label}", keys, np.abs(xs - v42), np.full(len(xs), bg)))
+            rows.append({"row": label, "arm": arm, "role": role, "regions": intervals(xs, keys)})
+        res["v5_s43"][q] = {"V5_42": v42, "older_gap": bg, "rows": rows}
+    for q in MEAS:
+        r42, r43, step = m["R42"][q], m["R43"][q], 1e-5
+        g2 = abs(r43 - r42)
+        xs = np.round(np.arange(min(r42, r43) - 0.08, max(r42, r43) + 0.08 + step / 2, step), 6)
+        rows = []
+        for i, arm in enumerate(("A", "CT")):
+            d2 = {k: m[f"{arm}{k}"][q] - m[f"R{k}"][q] for k in (42, 43)}
+            st, so, gn = [], [], []
+            for x in xs:
+                d = {**d2, 44: m[f"{arm}44"][q] - float(x)}
+                g3 = r3_gap(m, q, float(x))
+                st.append(settled3(d, g3)); so.append(settled3(d, g2)); gn.append(g3)
+            s = stored["r44"][q]["rows"][i]
+            ck.append({"check": f"R44 {q}, {arm} against R: built on rules.json's three-seed-gap and two-seed-gap regions",
+                       "ok": s["arm"] == arm and intervals(xs, st) == s["regions"]
+                       and intervals(xs, so) == s["regions_two_seed_gap_held_descriptive"]})
+            keys = [wkey(a, b) for a, b in zip(st, so)]
+            ck.append(mono(f"R44 {q}, {arm} against R", keys, np.array(gn), np.full(len(xs), g2)))
+            rows.append({"row": f"{arm} against R", "arm": arm, "regions": intervals(xs, keys)})
+        res["r44"][q] = {"R42": r42, "R43": r43, "older_gap": g2, "rows": rows}
+    ck.append({"check": "control: with the gaps' roles swapped, the smaller-gap check fails on some row", "ok": swapped_fails > 0,
+               "rows_failing_swapped": swapped_fails})
+    # the words themselves, and a control: the mapping is not symmetric in its two arguments
+    w = {p: wording(*p, beats="beats X") for p in [("gain", "gain"), ("gain", "level"), ("gain", "not settled"),
+                                                   ("level", "gain"), ("not settled", "gain"), ("level", "level")]}
+    ck += [{"check": "wording: gain under both gaps -> 'beats'", "ok": w[("gain", "gain")].startswith("beats X")},
+           {"check": "wording: gain under the new gap only -> 'ahead, but the verdict depends on which seed gap is used'",
+            "ok": all(w[p].startswith("ahead, but the verdict depends on which seed gap is used") and
+                      "ahead by about a seed gap" in w[p] for p in [("gain", "level"), ("gain", "not settled")])},
+           {"check": "wording: gain under the older gap only -> the new verdict stands, the disagreement stated",
+            "ok": w[("level", "gain")].startswith("level: the new verdict stands")
+            and w[("not settled", "gain")].startswith("not settled: the new verdict stands")},
+           {"check": "control: the swapped pair (level, gain) does not read 'depends'", "ok": "depends" not in w[("level", "gain")]},
+           {"check": "wording: no gain under either gap -> the new verdict", "ok": w[("level", "level")].startswith("level")}]
+    # R44's opening line, and a control: seed 42 moved 0.0008 further would make today's two-seed verdict a gain
+    ts = today_status(m)["E1"]
+    d0 = {k: m[f"A{k}"]["E1"] - m[f"R{k}"]["E1"] for k in (42, 43)}
+    ck += [{"check": "today: A against R on E1, two seeds: level, seed 42 inside R's gap by 0.0007, seed 43 not",
+            "ok": ts["state"] == "level" and ts["margin"][42] == 0.0007 and ts["margin"][43] < 0, "text": ts["text"]},
+           {"check": "control: seed 42 moved by -0.0008 makes it a gain",
+            "ok": form2({**d0, 42: d0[42] - 0.0008}, ts["gap_R2"]) == "gain"}]
+    return res, ck
+
+
+def md_wording(w: dict) -> str:
+    L = ["# The gap wording's regions (mor_ov_rules.py --wording; note §24.6 and §25.7)", "",
+         "Keys: 'beats' = a gain under both gaps; 'ahead, depends on the gap' = a gain under the new, smaller gap only "
+         "(the text says no more than \"ahead by about a seed gap\"); '<verdict> stands; the older gap: gain' = the new "
+         "verdict stands and the disagreement is stated; otherwise the new verdict.", ""]
+    for unit, name in (("v5_s43", "V5-s43: v = V5_43; the older gap is V5's borrowed gap"),
+                       ("r44", "R44: x = R44; the older gap is R's two-seed gap")):
+        for q, r in w[unit].items():
+            L += [f"## {name}, {q} (older gap {r['older_gap']:.6f})", ""]
+            for row in r["rows"]:
+                L.append(f"- **{row['row']}**: " + "; ".join(f"[{a['from']:.6f}, {a['to']:.6f}] {a['state']}" for a in row["regions"]))
+            L.append("")
+    return "\n".join(L)
 
 
 def md(v5: dict, r44: dict) -> str:
@@ -342,9 +506,21 @@ def main() -> int:
     ap.add_argument("--read", choices=("V5_43", "R44"), help="read the run instead of writing the regions")
     ap.add_argument("--run-files", type=Path, help="the pulled reading files of the run")
     ap.add_argument("--e1-dir", type=Path, help="run_e1_ov.sh's e1_<unit> directory")
+    ap.add_argument("--wording", action="store_true", help="write the gap wording's regions (rules_wording.*)")
+    ap.add_argument("--stored", type=Path, default=OUT / "rules.json", help="the pre-registered regions to build on")
     a = ap.parse_args()
     if a.read:
         return read(a.read, a.run_files, a.e1_dir, a.out)
+    if a.wording:
+        m = load()
+        w, ck = wording_rule(m, json.loads(a.stored.read_text()))
+        a.out.mkdir(parents=True, exist_ok=True)
+        (a.out / "rules_wording.json").write_text(json.dumps({"checks": ck, "stored": str(a.stored), **w}, indent=1))
+        (a.out / "rules_wording.md").write_text(md_wording(w))
+        bad = [c for c in ck if not c["ok"]]
+        print(f"wording checks: {len(ck) - len(bad)} of {len(ck)} pass" + ("" if not bad else f"; FAIL: {bad}"))
+        print(md_wording(w))
+        return 1 if bad else 0
     m = load()
     ck = check(m)
     v5, r44 = v5_rule(m), r44_rule(m)
