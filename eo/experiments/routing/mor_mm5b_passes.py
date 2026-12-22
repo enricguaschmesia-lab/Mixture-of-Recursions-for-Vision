@@ -51,6 +51,7 @@ SPLITS = {"true2": ("12", {}, 2), "true3": ("123", {}, 3), "wrong2": ("12", {1: 
 PAIRS = ((1, 1), (1, 2), (2, 1))
 GATES = (0, 1)
 MARGIN = 0.005
+ONE_SEED = "one seed, no class"
 #: Student's t, 0.975 quantile, by degrees of freedom (no scipy in .venv): 15 scenes; 6 in a planted check
 T975 = {14: 2.1447866879, 5: 2.5705818356}
 
@@ -292,7 +293,11 @@ def analyse(zs: dict) -> dict:
             L[name] = r
         res["levels"][f"L{lv}"] = L
     if len(seeds) < 2:
-        res["note"] = "one seed: reported as one seed, with no class"
+        res["note"] = ONE_SEED
+        for L in res["levels"].values():
+            L["uses parent"] = ONE_SEED
+            for r in (L["second pass"], L["third pass"]):
+                r.update({"D class": ONE_SEED, "share side": ONE_SEED, "J class": ONE_SEED, "C2 class": ONE_SEED, "sentence": ONE_SEED})
     # descriptive: the gain of a pass on each direct level and each order; child against parents
     res["direct gains"] = {f"L{lv}": {k: [interval(C[s][f"none{lv}|L{lv}|{k - 1}"] - C[s][f"none{lv}|L{lv}|{k}"], zs[s]["scene"]) for s in seeds]
                                       for k in (2, 3)} for lv in (1, 2, 3)}
@@ -449,6 +454,7 @@ def selftest(quiet=False):
     check("the share: same nats, less left", run(0.0, 0.0, share=1.5, **q)["levels"]["L2"]["second pass"]["share side"], "larger")
     check("parents unused", run(0.0, 0.0, use=0.0, noise=0.01)["levels"]["L2"]["uses parent"], False)
     check("parents used", run(0.0, 0.0, **q)["levels"]["L2"]["uses parent"], True)
+    check("one seed gives no class", {two(analyse({s: _plant(0.012, 0.012, s, **q)})) for s in (42, 43)}, {(ONE_SEED, ONE_SEED)})
     p = {s: _plant(0.0, 0.0, s, **q) for s in (42, 43)}
     check("C1 holds", analyse(p)["controls"]["C1"]["ok"], True)
     p[43]["ce"]["true|L1|2"] = np.roll(p[43]["ce"]["true|L1|2"], 1, axis=1)
