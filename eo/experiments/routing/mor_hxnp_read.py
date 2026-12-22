@@ -9,6 +9,9 @@ as written. Built on mor_hx_read.py (its loader, table, staleness) and mor_warmu
         [--hx0 DIR] [--dc DIR] --out DIR
     python eo/experiments/routing/mor_hxnp_read.py read-nr --runs '{"NR42": DIR, "NR43": DIR}' --joblogs DIR [DIR ...] \
         --done '{"NP42": DIR, "NP43": DIR}' --out DIR
+    python eo/experiments/routing/mor_hxnp_read.py read-nc --runs '{"HX0NC_42": DIR, "HX0NC_43": DIR}' \
+        --hx0-runs '{"HX0990_42": DIR, "HX0990_43": DIR}' --done '{"NP42": DIR, "NP43": DIR}' --joblogs DIR [DIR ...] \
+        --e1 E1_ROOT --units DIR [DIR ...] --out DIR
 
 DC (descriptive, read by no verdict): router-info's captures of R42 and R43 (every position forced to depth 1, 2, 3, gate
 seeds 0 and 1, E1's 256 rows and PASTIS's 482) at checkpoint-990 (<model>_<set>_ck990) and, beside, the existing 3300
@@ -36,6 +39,12 @@ checkpoint and draw. A run counts by HXNP's rule and its warm_start.json names t
 W2, each body modality pooled over the streams: "split" (S1GRD's share at depth 1 > 0.90, every other's at depth 2
 > 0.90), "one depth (2)" (every modality's share at depth 2 > 0.90), else "other"; equality at 2 decimals passes neither.
 Settled also needs every modality's mean depth to move by at most 0.10 from W1 to W2 (the nine slots hide S1GRD).
+
+HXNP-C (read-nc; §6.1.4.13, written 2026-12-22 22:30 before any code of it and any number after update 1390): HXNP
+resumed from checkpoint-1320 to 3300, the price still 0 (tags HX0NC_<seed>: mor_hx_read's HX0 rules apply). Class over the
+anneal window: "one depth (d)" (more than 0.90 of all body positions at d), "split" (S1GRD > 0.90 at depth 1, the other
+modalities pooled > 0.90 at depth 2), else "other"; equality at 2 decimals passes nothing. Then what both seeds together
+do to the condition "with a compute budget", and quality against A, R, V5, V8 and the same seed's HX0 by the seed-gap rule.
 """
 from __future__ import annotations
 
@@ -459,6 +468,166 @@ def cmd_read_nr(a) -> int:
     return 0
 
 
+# ================================================================================================ HXNP-C (6.1.4.13)
+ANNEAL = (2971, 3300)
+AT_1390 = {42: "split", 43: "one depth (2)"}
+CONT_STEP = 1320
+
+
+def nc_class(mods: dict) -> dict:
+    """6.1.4.13's class of one run from a window's shares per modality (n and shares)."""
+    def pooled(ms):
+        c = sum(np.asarray(mods[m]["shares"]) * mods[m]["n"] for m in ms)
+        return c / c.sum()
+
+    def over(x):
+        return round(float(x), 2) > ONE + 1e-12
+    al = pooled(mods)
+    d = int(np.argmax(al)) + 1
+    rest = [m for m in mods if m != SPLIT_MOD]
+    if over(al[d - 1]):
+        k = f"one depth ({d})"
+    elif SPLIT_MOD in mods and rest and over(mods[SPLIT_MOD]["shares"][0]) and over(pooled(rest)[1]):
+        k = "split"
+    else:
+        k = "other"
+    return {"class": k, "shares": [round(float(x), 4) for x in al],
+            "not_at_2": {m: [round(x, 4) for x in v["shares"]] for m, v in mods.items() if round(v["shares"][1], 2) < 0.995}}
+
+
+def nc_sentence(k42: str, k43: str) -> dict:
+    """What the two seeds together do to the closing sentence's condition "with a compute budget"."""
+    ks, ONE2 = (k42, k43), "one depth (2)"
+    if "other" in ks:
+        return {"condition": "stays", "text": "what the router does without a budget is described by modality; no general sentence"}
+    if ks == (ONE2, ONE2):
+        return {"condition": "goes", "text": "a router trained fairly ends up giving nearly every token the same depth, with or "
+                                             "without a compute budget; at 1390 seed 42 still kept S1GRD at depth 1, so the "
+                                             "budget changes how fast, not where it ends"}
+    if "split" not in ks:
+        return {"condition": "changes", "text": "one depth needs no budget; two passes does, or depends on the seed"}
+    if ks == ("split", ONE2):
+        return {"condition": "stays", "text": "for full training: without it, one modality, on one of two seeds, stays at one pass"}
+    if set(ks) <= {"split", ONE2}:
+        return {"condition": "stays, stronger", "text": "without a budget the router can split by modality on either seed"}
+    return {"condition": "stays", "text": "one seed splits by modality, the other takes one depth other than 2"}
+
+
+def nc_quality(k42: str, k43: str, cmp: dict) -> dict:
+    """cmp[X][measure]["state"] over X in A, R, V5, V8, HX0. "Routing doesn't pay" is contradicted only if neither seed reads
+    one depth and the arm is a gain over both HX0 and V8 on one measure without being behind on the other, on both seeds."""
+    one = [k.startswith("one depth") for k in (k42, k43)]
+    st = {X: {m: cmp[X][m]["state"] for m in ("E1", "map3")} for X in cmp}
+    if one[0] != one[1]:
+        return {"contradicts": False, "states": st, "text": "the classes differ between the seeds: quality is said per seed and "
+                                                            "carries nothing; a split seed better than its HX0 is a signal that needs a seed"}
+    g = any(all(st[X][m] == "gain" and st[X][o] != "behind" for X in ("HX0", "V8")) for m, o in (("E1", "map3"), ("map3", "E1")))
+    if g and not any(one):
+        return {"contradicts": True, "states": st, "text": "routing without a budget beats HX0 and V8 on both seeds: back to the "
+                                                           "orchestrator and Enric before anything is written"}
+    h = st["HX0"]
+    w = ("worse than" if "behind" in h.values() and "gain" not in h.values() else "better than" if "gain" in h.values()
+         and "behind" not in h.values() else "mixed against" if "gain" in h.values() else "level with")
+    return {"contradicts": False, "states": st, "text": f"without a budget the model is {w} the same model with it"}
+
+
+def repeat_check(cont: Path, done: Path, step: int = CONT_STEP, stop: int = STOP) -> dict:
+    """Updates step+1..stop ran twice from the same save: the positions whose depth differs, per window."""
+    a, b = H.load(cont), H.load(done)
+    out = {}
+    for w in ((step + 1, step + 1), (step + 1, step + 10), W2):
+        x, y = a["counts"][H.sel(a, max(w[0], step + 1), min(w[1], stop))], b["counts"][H.sel(b, max(w[0], step + 1), min(w[1], stop))]
+        out[f"{max(w[0], step + 1)}-{min(w[1], stop)}"] = {"net_moved": int(np.abs(x - y).sum() / 2), "of": int(x.sum())}
+    la, lb = by_modality(a, step + 1, stop), by_modality(b, step + 1, stop)
+    return {"moved": out, "class_1291_1390": nc_class(by_modality(a, *W2))["class"],
+            "class_1291_1390_hxnp": nc_class(by_modality(b, *W2))["class"],
+            "max_share_change": round(max(abs(p - q) for m in la if m in lb for p, q in zip(la[m]["shares"], lb[m]["shares"])), 4)}
+
+
+def cmd_read_nc(a) -> int:
+    runs, hx0, done = json.loads(a.runs), json.loads(a.hx0_runs), json.loads(a.done)
+    if set(runs) != {"HX0NC_42", "HX0NC_43"} and not a.partial:
+        raise SystemExit("read-nc reads both seeds together; --partial for one seed's numbers (no reading)")
+    comps = H.comparators()
+    a.d42 = str(H.D42)
+    R = {t: H.read_run(t, Path(d), a, comps) for t, d in {**runs, **hx0}.items()}
+    res = {"rule": "plan 6.1.4.13 (2026-12-22 22:30)", "runs": {}}
+    for t, d in {**runs, **hx0}.items():
+        L = H.load(d)
+        r = R[t]
+        r["modalities"] = {"anneal": by_modality(L, *ANNEAL)}
+        r["windows_330"] = {f"{x}-{x + 329}": {m: [round(s, 3) for s in v["shares"]] for m, v in by_modality(L, x, x + 329).items()}
+                            for x in range(S_SWITCH + 1, 3300, 330)}
+        r["class"] = nc_class(r["modalities"]["anneal"])
+        r["S1GRD_d1_minus_d2"] = {f"{x}-{x + 329}": s1grd_gap(L, x, x + 329) for x in range(S_SWITCH + 1, 3300, 330)}
+        if t in runs:
+            s = r["seed"]
+            pz = {"lines": len(L["steps"]), **price_zero(L)}
+            cr = Path(d) / "continued.json"
+            c = json.loads(cr.read_text()) if cr.exists() else {}
+            r["count"]["checks"].update({"price_exactly_0": pz["holds"], "continued_from_hxnp": Path(c.get("source_run", "")).name
+                                         == Path(done[f"NP{s}"]).name and c.get("step") == CONT_STEP})
+            r["count"]["counts"] = all(r["count"]["checks"].values())
+            r["price"] = pz
+            r["holds_from_1390"] = r["class"]["class"] == AT_1390[s]
+            r["repeat"] = repeat_check(Path(d), Path(done[f"NP{s}"]))
+            h = f"HX0990_{s}"
+            r["minus_HX0"] = {"E1": WR.e1_paired(WR.e1_load(Path(a.e1) / f"e1_{t}"), WR.e1_load(Path(a.e1) / f"e1_{h}"))
+                              if a.e1 and (Path(a.e1) / f"e1_{t}").exists() else None,
+                              "map3": round(r["map3"] - R[h]["map3"], 5) if r["map3"] is not None else None,
+                              "logged_3300": {k: round(v - R[h]["logged_3300"][k], 5) for k, v in (r["logged_3300"] or {}).items()}}
+            u = WR.m2_units(a.units, t)
+            r["M2"] = {}
+            for X in (h, f"A{s}", f"R{s}", f"V8{s}", "V5") if u else ():
+                v = WR.m2_units(a.units, X)
+                r["M2"][X] = "no stored unit" if v is None else {st: WR.boot(u[st][0] - v[st][0]) for st in WR.MAPS
+                                                                 if np.array_equal(u[st][1], v[st][1])}
+        res["runs"][t] = r
+    L = [f"# HXNP-C read ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})", "Rule: docs/plans/paper_c_mor_analyses.md 6.1.4.13 "
+         "(2026-12-22 22:30, before any code of it and any number after update 1390)", ""]
+    both = set(runs) == {"HX0NC_42", "HX0NC_43"}
+    if both and all(R[t]["count"]["counts"] for t in runs):
+        k = [R[f"HX0NC_{s}"]["class"]["class"] for s in (42, 43)]
+        res["sentence"] = nc_sentence(*k)
+        L.append(f"**The condition \"with a compute budget\" {res['sentence']['condition']}**: {res['sentence']['text']}")
+        if all(R[t].get("E1") is not None and R[t]["map3"] is not None for t in {**runs, **hx0}):
+            meas = dict(comps["meas"])
+            meas.update({f"HX0{s}": {m: R[f"HX0990_{s}"][m] for m in ("E1", "map3")} for s in (42, 43)})
+            gp = WR.gaps(meas)
+            for m in gp:
+                gp[m]["HX0"] = abs(meas["HX043"][m] - meas["HX042"][m])
+            me = {s: {m: R[f"HX0NC_{s}"][m] for m in ("E1", "map3")} for s in (42, 43)}
+            res["compare"] = {X: {m: WR.compare(me, meas, gp, X, m) for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8", "HX0")}
+            res["quality"] = nc_quality(*k, res["compare"])
+            L.append(f"**Quality:** {res['quality']['text']}; contradicts \"routing doesn't pay\": {res['quality']['contradicts']}")
+            L += ["", "| against | E1 d42 / d43 (gap) | E1 | map3 d42 / d43 (gap) | map3 |", "|---|---|---|---|---|"]
+            for X, c in res["compare"].items():
+                L.append(f"| {X} | " + " | ".join(f"{c[m]['d'][42]:+.4f} / {c[m]['d'][43]:+.4f} ({c[m]['gap']:.4f}) | {c[m]['state']}"
+                                                  for m in ("E1", "map3")) + " |")
+            res["U2"] = {s: {m: round(me[s][m] - meas[f"U2{s}"][m], 5) for m in ("E1", "map3")} for s in (42, 43)}
+            L.append(f"- minus fixed depth 2 (U2), descriptive: {res['U2']}")
+        else:
+            L.append("**Quality:** not read, an E1 or a map3 is missing")
+    else:
+        L.append("**Not read:** " + ("a run does not count (back to the orchestrator)" if both else "one seed alone carries no reading"))
+    for t, r in res["runs"].items():
+        L += ["", f"## {t}: counts {r['count']['counts']} (failing: {[k for k, v in r['count']['checks'].items() if not v] or 'none'})",
+              f"- **class, anneal: {r['class']['class']}**; shares {r['class']['shares']}; modalities not wholly at 2: {r['class']['not_at_2']}",
+              f"- E1 {r.get('E1')}, map3 {r['map3']}; C2 {'stable' if r['C2']['stable'] else 'not stable'}",
+              f"- S1GRD exit CE d1 - d2 per 330 updates: {r['S1GRD_d1_minus_d2']}"]
+        if t in runs:
+            L += [f"- the class at 1390 ({AT_1390[r['seed']]}) holds: {r['holds_from_1390']}; price nonzero lines {r['price']['n_bad']} of {r['price']['lines']}",
+                  f"- minus HX0 of the same seed: {r['minus_HX0']}", f"- updates 1321-1390 run twice: {r['repeat']}",
+                  f"- M2, routed map CE per row: {r['M2']}"]
+        L.append("- shares at depth 1 / 2 / 3 per 330 updates, S1GRD: " + str({w: v.get(SPLIT_MOD) for w, v in r["windows_330"].items()}))
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "read.json").write_text(json.dumps(res, indent=1, default=float))
+    (out / "read.md").write_text("\n".join(L) + "\n")
+    print("\n".join(L))
+    return 0
+
+
 def report(res: dict) -> str:
     L = [f"# HXNP read ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})",
          "Rule: docs/plans/paper_c_mor_analyses.md §6.1.4.10 (2026-12-22 12:44, before any code, run or number)", ""]
@@ -587,6 +756,34 @@ def selftest() -> int:
         rec(f"NR reading: {a_['class']} + {b_['class']} = {want}", nr_reading(a_, b_)["letter"] == want)
     rec("NR reading: a run that does not count is not read", nr_reading(dict(s_, counts=False), o_)["letter"] is None)
     rec("NR reading: still moving is said", "still moving: NR43" in nr_reading(s_, dict(o_, settled=False))["reading"])
+    # HXNP-C (6.1.4.13); n in the proportions of the mixture (S1GRD 22%)
+    def mc(g, r=d2, km=d2):
+        return {m: {"n": n, "shares": list(s)} for m, n, s in (("S1GRD", 22, g), ("S2L2A", 74, r), ("MAP_KUROSIWO", 4, km))}
+    rec("NC: all at 2: one depth (2)", nc_class(mc(d2))["class"] == "one depth (2)")
+    rec("NC: S1GRD at 1: split", nc_class(mc(d1))["class"] == "split")
+    rec("NC: HX0-s43's table (S1GRD 12% and a map 35% at 3) is one depth (2)",
+        nc_class(mc((0, .88, .12), km=(0, .65, .35)))["class"] == "one depth (2)")
+    rec("NC: all at 1: one depth (1)", nc_class(mc(d1, d1, d1))["class"] == "one depth (1)")
+    rec("NC: S1GRD half at 1: other", nc_class(mc((.5, .5, 0)))["class"] == "other")
+    rec("NC: S1GRD at 3: other", nc_class(mc(d3))["class"] == "other")
+    rec("NC: S1GRD 0.904 at 1 rounds to 0.90: other", nc_class(mc((.904, .096, 0)))["class"] == "other")
+    rec("NC: S1GRD at 1 and the rest 80% at 2: other", nc_class(mc(d1, (0, .8, .2)))["class"] == "other")
+    o2, o1, sp_, ot = "one depth (2)", "one depth (1)", "split", "other"
+    for x, y, want in ((o2, o2, "goes"), (sp_, o2, "stays"), (sp_, sp_, "stays, stronger"), (o2, sp_, "stays, stronger"),
+                       (o2, o1, "changes"), (o1, o1, "changes"), (ot, o2, "stays"), (sp_, ot, "stays"), (o1, sp_, "stays")):
+        rec(f"NC sentence: {x} / {y}: {want}", nc_sentence(x, y)["condition"] == want)
+
+    def cq(h, v, h3="level", v3="level"):
+        c = {X: {m: {"state": "level"} for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8", "HX0")}
+        c["HX0"], c["V8"] = {"E1": {"state": h}, "map3": {"state": h3}}, {"E1": {"state": v}, "map3": {"state": v3}}
+        return c
+    rec("NC quality: split on both, gain over HX0 and V8: contradicts", nc_quality(sp_, sp_, cq("gain", "gain"))["contradicts"])
+    rec("NC quality: gain over HX0 only: does not", not nc_quality(sp_, sp_, cq("gain", "level"))["contradicts"])
+    rec("NC quality: gain on E1, behind on map3: does not", not nc_quality(sp_, sp_, cq("gain", "gain", "behind"))["contradicts"])
+    rec("NC quality: one depth on both cannot contradict", not nc_quality(o2, o2, cq("gain", "gain"))["contradicts"])
+    rec("NC quality: classes that differ carry nothing", not nc_quality(sp_, o2, cq("gain", "gain"))["contradicts"]
+        and "carries nothing" in nc_quality(sp_, o2, cq("gain", "gain"))["text"])
+    rec("NC quality: behind HX0 says worse", "worse than" in nc_quality(sp_, sp_, cq("behind", "level"))["text"])
     n_ok = sum(ok for _, ok in res)
     print(f"selftest: {n_ok}/{len(res)}")
     return 0 if n_ok == len(res) else 1
@@ -612,7 +809,16 @@ def main() -> int:
     n.add_argument("--joblogs", nargs="+", required=True)
     n.add_argument("--hx0", default=str(HX0))
     n.add_argument("--out", required=True)
+    c = sp.add_parser("read-nc")
+    for f in ("--runs", "--hx0-runs", "--done", "--out"):
+        c.add_argument(f, required=True)
+    c.add_argument("--joblogs", nargs="+", required=True)
+    c.add_argument("--e1", default=None)
+    c.add_argument("--units", nargs="*", default=[])
+    c.add_argument("--partial", action="store_true")
     a = ap.parse_args()
+    if a.cmd == "read-nc":
+        return cmd_read_nc(a)
     if a.cmd == "selftest":
         return selftest()
     if a.cmd == "read-nr":
