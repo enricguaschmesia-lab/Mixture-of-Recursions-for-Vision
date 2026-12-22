@@ -285,12 +285,22 @@ def crop_native(task: str) -> int:
     return int(tiling.plan(task, P.TASKS[task].native, "crop224")[0][2])
 
 
+def head_task(task: str) -> tuple:
+    """(classes, the ignored label, the native size) of a task's head: eo/maps/palette's tasks, and MM-5B's L3 (Paper C
+    consistency, Step 6, E6; eo/data/mm5b_head_dataset.py)."""
+    from eo.maps import palette as P
+    if task == "mm5b":
+        from eo.data import mm5b_head_dataset as MH
+        return MH.N_CLASSES, MH.IGNORE, MH.NATIVE
+    t = P.TASKS[task]
+    return t.n_classes, t.ignore, crop_native(task)
+
+
 def wrap_model(model: nn.Module, cfg, finetune_report: Optional[Dict] = None) -> tuple:
     """pretrain.py's hook (seg_head.enable), after the fine-tune init applied LoRA: freeze the map rows, add the head.
     Returns (the wrapped model, the head's report). Given the fine-tune init's report, it records the head under
     "seg_head" and sets the report's trainable and total counts to the wrapped model's."""
     from eo.finetune.lora import SplitEmbedding
-    from eo.maps import palette as P
     sh = cfg.seg_head
     if str(cfg.finetune.regime) != "lora":
         raise ValueError(f"Route C trains LoRA adapters and the head; finetune.regime is {cfg.finetune.regime!r}")
@@ -299,14 +309,14 @@ def wrap_model(model: nn.Module, cfg, finetune_report: Optional[Dict] = None) ->
         raise RuntimeError("Route C expects the LoRA'd model's split vocabulary (eo/finetune/lora.apply_lora)")
     emb.new.requires_grad_(False)                    # no map token is written: the map rows would get no gradient
     task = str(cfg.seg.task)
-    t = P.TASKS[task]
-    wrapped = SegHeadModel(model, t.n_classes, t.ignore, crop_native(task), layers=list(sh.get("layers", LAYERS)),
+    n_classes, ignore, native = head_task(task)
+    wrapped = SegHeadModel(model, n_classes, ignore, native, layers=list(sh.get("layers", LAYERS)),
                            copy_start=int(sh.get("copy_start", COPY_START)), channels=list(sh.get("channels", CHANNELS)),
                            dropout=float(sh.get("dropout", 0.1)), loss=str(sh.get("loss", "ce") or "ce"))
     head_n = int(sum(p.numel() for p in wrapped.head.parameters()))
     lm_n = int(sum(p.numel() for p in model.parameters() if p.requires_grad))
-    rep = {"route": "C", "task": task, "n_classes": t.n_classes, "ignore": t.ignore,
-           "native": crop_native(task), "layers": wrapped.layers, "copy_start": wrapped.copy_start,
+    rep = {"route": "C", "task": task, "n_classes": n_classes, "ignore": ignore,
+           "native": native, "layers": wrapped.layers, "copy_start": wrapped.copy_start,
            "channels": list(sh.get("channels", CHANNELS)), "dropout": float(sh.get("dropout", 0.1)),
            "head_lr": float(sh.lr), "loss": wrapped.loss_kind, "head_params": head_n, "lm_trainable_params": lm_n,
            "map_rows": "frozen", "trainable_params": head_n + lm_n}

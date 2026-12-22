@@ -569,6 +569,9 @@ def spec_from_cfg(cfg, want: str, void_ok: bool = False, repeat_ok: bool = False
 
 
 def build(cfg, want: str = "train") -> Optional[MM5BDataset]:
+    if str((cfg.get("seg") or {}).get("route", "map") or "map") == "head":   # Paper C consistency, Step 6, E6: Route C
+        from eo.data.mm5b_head_dataset import build as build_head            # here: it imports this module
+        return build_head(cfg, want)
     spec = spec_from_cfg(cfg, want, void_ok=True, repeat_ok=True)
     if spec is None:
         return None

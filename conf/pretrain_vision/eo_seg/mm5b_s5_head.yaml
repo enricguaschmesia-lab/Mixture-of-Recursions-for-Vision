@@ -1,0 +1,27 @@
+# @package _global_
+#
+# Paper C consistency, Step 6, E6 (docs/plans/paper_c_mm5b_accuracy.md, 6.10): A2's Route C on MM-5B's L3, a diagnostic. A
+# U-Net head on the decoder's hidden states (eo/finetune/seg_head.py) over the crop's S2 block written twice (396 tokens;
+# eo/data/mm5b_head_dataset.py). Its loss is the pixel CE on the 224-px L3 labels, the unlabelled pixels ignored; no map
+# token is written and the map rows are frozen. Everything else is S''s (eo_seg/mm5b_s5): the base, the crops and view
+# draws, LoRA r16 at 3e-3, up to 50 epochs of 316 steps, the plateau stop (here on the pixel CE) and the lowest-CE save.
+# The head's LR is A2's (chosen on PASTIS-1 fold 4). Differs from mm5b_s5 in exactly seg.route, seg.format,
+# seg.eval_format, max_length and the seg_head block (gate H4, eo/experiments/paper_c/consistency_step6_head.py).
+# seg.root must hold LABELS_L3/. The seed on the command line (seed=42).
+defaults:
+  - mm5b_s5
+  - _self_
+
+seg:
+  route: head
+  format: "3"                    # one level a view; its map codes are not served
+  eval_format: "3"
+max_length: 396                  # the S2 block twice
+seg_head:
+  enable: true
+  lr: 1.0e-3
+  layers: [7, 14, 21, 29]        # HF hidden_states indices
+  copy_start: 199                # the second copy's first image token
+  channels: [512, 256, 128, 64]  # terratorch's UNetDecoder, as TerraMind's configs
+  dropout: 0.1                   # TerraMind's head_dropout
+  loss: ce
