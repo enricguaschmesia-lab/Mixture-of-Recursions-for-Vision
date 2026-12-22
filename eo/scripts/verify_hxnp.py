@@ -6,7 +6,9 @@ fail it.
 
     CUDA_VISIBLE_DEVICES= python eo/scripts/verify_hxnp.py --out <dir>/gate.json [--only NP1,NP2]
     (NP3 needs the CPU smokes hx_smoke_hxnp and hx_smoke_hx0np under SMOKES, made by
-     /data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/hx/make_smoke.sh with ARMS="hxnp=hxnp_mx hx0np=hx0_mx")
+     /data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/hx/make_smoke.sh with ARMS="hxnp=hxnp_mx hx0np=hx0_mx:mor.token.compute.deadband=0.0";
+     hx0np's dead band is 0 so that its controller must move off 0 within two updates: at the smoke's hard means,
+     2.02-2.03, inside hx0_mx's 0.05 band, its price would stay 0 too and the control could not fail)
 
   NP1 The configs. hxnp_mx differs from hx0_mx in exactly mor.token.compute.gain and .proportional (both 0.0);
       hxnp_mx_s43 differs from hxnp_mx in exactly seed (43) and thread1.replay.record (null), as hx_mx_s43 from hx_mx;
@@ -18,8 +20,9 @@ fail it.
                                      | and a negative gain are refused
   NP3 The smoke. hxnp_mx's 2-update CPU smoke: every depth-shares line's ct.price and ct.next are exactly 0.0, its
       compute_target.json files hold gain 0, proportional 0 and price_next 0; hx0_mx's smoke from the same data: update 1
-      trains under the same price 0, so checkpoint-1's tensors are equal.
-                                     | hx0_mx's smoke lines: ct.next is nonzero after update 1 (its controller moves)
+      trains under the same price 0 (hx0np at dead band 0, as the control needs), so checkpoint-1's tensors are equal.
+                                     | hx0np's smoke lines (hx0_mx at dead band 0): ct.next is nonzero (its controller
+                                     | moves); the check's own test on them fails
 """
 from __future__ import annotations
 
