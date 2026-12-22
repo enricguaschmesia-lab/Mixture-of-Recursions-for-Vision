@@ -1,0 +1,13 @@
+# @package _global_
+#
+# ARM HX0-mx, seed 43 (Paper C MoR analyses plan 6.1.4.11, the control's second seed; not cleared: the launch needs
+# Enric's go): hx0_mx with hx_mx_s43's two keys (seed 43, and the replay record off, as R43 and every seed-43 run of the
+# mixture), from R43's checkpoint-990.
+defaults:
+  - hx0_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

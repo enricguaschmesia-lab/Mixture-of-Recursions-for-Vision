@@ -343,6 +343,33 @@ def comparators() -> dict:
     return out
 
 
+def hx0_attribution(hx: dict | None, h0: dict | None, seed: int) -> dict | None:
+    """6.1.4.6's attribution for one seed: HX0 against the same seed's HX."""
+    if hx is None or h0 is None:
+        return None
+    o, o0 = hx["outcome"]["outcome"], h0["outcome"]["outcome"]
+    if not h0["count"]["counts"]:
+        a = f"HX0-s{seed} does not count: back to mor-orch"
+    elif o == "uniform":
+        a = {"uniform": "the warm start alone does it (honest exits at the switch are enough)",
+             "mixed": "the ongoing honest positions do it"}.get(o0, "not attributed")
+    else:
+        a = f"HX-s{seed} reads {o}: HX0-s{seed} reported beside it, descriptive only"
+    return {"HX": o, "HX0": o0, "counts": h0["count"]["counts"], "attribution": a}
+
+
+def hx0_two_seeds(a42: dict, a43: dict) -> str:
+    """6.1.4.11's table (written 22 Dec 17:11, before HX0-s43's code, run or number)."""
+    if not (a42["counts"] and a43["counts"]):
+        return "not read: a run does not count (back to mor-orch)"
+    if not (a42["HX"] == a43["HX"] == a42["HX0"] == "uniform"):
+        return "not read by 6.1.4.11: it assumes HX uniform on both seeds and HX0-s42 uniform"
+    return {"uniform": "holds on two seeds: the warm start alone does it (honest exits at the switch are enough)",
+            "mixed": ("the seeds disagree: on seed 43 the ongoing honest positions are needed; the attribution is withdrawn "
+                      "as a general statement and reported per seed; only the combination is claimed"),
+            }.get(a43["HX0"], "not attributed on seed 43, so not shown on two seeds; only the combination is claimed")
+
+
 def read(a) -> int:
     runs = {k: Path(v) for k, v in json.loads(a.runs).items()}
     comps = comparators()
@@ -358,20 +385,14 @@ def read(a) -> int:
                          "HX_s43_may_run": bool(ok and o in ("uniform", "partial")),
                          "closes": ("lock-in survives honest exits (one seed)" if ok and o == "mixed" else None),
                          "back_to_mor_orch": (None if ok else "the run does not count or has no coverage")}
-    # HX0-s42 (6.1.4.6, fixed 20 Dec 14:03): when HX-s42 reads uniform, HX0 uniform: the warm start alone does it; HX0
-    # mixed: the ongoing honest positions do it; HX0 partial: not attributed. HX-s42 partial: HX0 descriptive only.
-    r0 = res["runs"].get("HX0990_42")
-    if r0 is not None and r42 is not None:
-        o42, o0 = r42["outcome"]["outcome"], r0["outcome"]["outcome"]
-        if not r0["count"]["counts"]:
-            att = "HX0-s42 does not count: back to mor-orch"
-        elif o42 == "uniform":
-            att = {"uniform": "the warm start alone does it (honest exits at the switch are enough)",
-                   "mixed": "the ongoing honest positions do it",
-                   "partial": "not attributed"}.get(o0, "not attributed")
-        else:
-            att = f"HX-s42 reads {o42}: HX0-s42 reported beside it, descriptive only"
-        res["HX0"] = {"HX_s42": o42, "HX0_s42": o0, "attribution": att}
+    # HX0 (6.1.4.6, fixed 20 Dec 14:03; per seed, 6.1.4.11): when that seed's HX reads uniform, HX0 uniform: the warm
+    # start alone does it; HX0 mixed: the ongoing honest positions do it; HX0 partial: not attributed. Then the two seeds.
+    att = {k: hx0_attribution(res["runs"].get(f"HX990_{k}"), res["runs"].get(f"HX0990_{k}"), k) for k in (42, 43)}
+    att = {k: v for k, v in att.items() if v is not None}
+    if att:
+        res["HX0"] = {str(k): v for k, v in att.items()}
+    if len(att) == 2:
+        res["HX0"]["two_seeds"] = hx0_two_seeds(att[42], att[43])
     # single-seed differences beside (descriptive); the two-seed verdicts only when both seeds are read
     meas = comps["meas"]
     gp = None
@@ -519,8 +540,12 @@ def report(res: dict) -> str:
         L.append(f"## The screen: HX-s43 may run (with Enric's go): {s['HX_s43_may_run']}; closes: {s['closes']}; "
                  f"back to mor-orch: {s['back_to_mor_orch']}")
     if "HX0" in res:
-        L.append(f"## HX0-s42 (6.1.4.6): HX-s42 {res['HX0']['HX_s42']}, HX0-s42 {res['HX0']['HX0_s42']}: "
-                 f"**{res['HX0']['attribution']}**")
+        for k in ("42", "43"):
+            if k in res["HX0"]:
+                h = res["HX0"][k]
+                L.append(f"## HX0-s{k} (6.1.4.6): HX-s{k} {h['HX']}, HX0-s{k} {h['HX0']}: **{h['attribution']}**")
+        if "two_seeds" in res["HX0"]:
+            L.append(f"## HX0, two seeds (6.1.4.11): **{res['HX0']['two_seeds']}**")
     if res.get("M2", {}).get("pairs"):
         L.append("## M2 (descriptive): routed per-row map CE at 3300, HX - X, mean [95% CI over rows]")
         for kk, v in res["M2"]["pairs"].items():
@@ -609,6 +634,20 @@ def selftest() -> int:
     rec("D2 over router-routed positions is 1.0 when only the honest sit at depth 1",
         abs(d2_share(Ld, 2971, 2972) - 1.0) < 1e-12)
     rec("control: D2 over every position is below 1", float(c[..., 1].sum() / c.sum()) < 1.0)
+    # HX0's attribution per seed (6.1.4.6) and over the two seeds (6.1.4.11)
+    def rr(o, c=True):
+        return {"outcome": {"outcome": o}, "count": {"counts": c}}
+    U = hx0_attribution(rr("uniform"), rr("uniform"), 42)
+    at = {o: hx0_attribution(rr("uniform"), rr(o), 43) for o in ("uniform", "mixed", "partial")}
+    rec("HX0 uniform / mixed / partial attribute as 6.1.4.6", [at[o]["attribution"][:12] for o in at]
+        == ["the warm sta", "the ongoing ", "not attribut"])
+    rec("HX0 two seeds: uniform holds", hx0_two_seeds(U, at["uniform"]).startswith("holds on two seeds"))
+    rec("HX0 two seeds: mixed disagrees", hx0_two_seeds(U, at["mixed"]).startswith("the seeds disagree"))
+    rec("HX0 two seeds: partial not attributed", hx0_two_seeds(U, at["partial"]).startswith("not attributed on seed 43"))
+    rec("HX0 two seeds: a run that does not count is not read",
+        hx0_two_seeds(U, hx0_attribution(rr("uniform"), rr("uniform", False), 43)).startswith("not read: a run"))
+    rec("HX0 two seeds: HX partial on a seed is not read by 6.1.4.11",
+        hx0_two_seeds(U, hx0_attribution(rr("partial"), rr("uniform"), 43)).startswith("not read by 6.1.4.11"))
     print("SELFTEST", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
