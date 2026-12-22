@@ -144,7 +144,8 @@ def cmd_capture(a):
     from eo.generate import conditional as G
 
     run_dir, conf, kind = MODELS[a.model]
-    d_out = OUT / (f"{a.model}_{a.set}" + (f"_smoke{a.smoke}" if a.smoke else ""))
+    ck = int(a.ckpt)              # mor-warmup (plan 6.1.4.10, DC): another save of the same run; rows stay Read-1's
+    d_out = OUT / (f"{a.model}_{a.set}" + (f"_ck{ck}" if ck != CKPT else "") + (f"_smoke{a.smoke}" if a.smoke else ""))
     if (d_out / "capture.json").exists():
         return print("skip, done:", d_out)
     d_out.mkdir(parents=True, exist_ok=True)
@@ -154,7 +155,7 @@ def cmd_capture(a):
     card = "cpu" if a.cpu else torch.cuda.get_device_name(0)
     t0 = time.time()
     torch.manual_seed(42)
-    model, mcfg, loaded = build_temporal(conf, str(run_dir / f"checkpoint-{CKPT}"), device=dev)
+    model, mcfg, loaded = build_temporal(conf, str(run_dir / f"checkpoint-{ck}"), device=dev)
     layer = TF.find_mor_layers(model)[0]
     assert (kind == "learned") == hasattr(layer, "mor_router")
     assert (kind == "table") == (getattr(layer, "eo_table", None) is not None)
@@ -380,7 +381,7 @@ def cmd_capture(a):
                         mods=pad(feats["mods"], -1, np.int8), scored=pad(feats["scored"], False, bool),
                         lengths=np.array([ly["L"] for ly in lay]))
     np.savez_compressed(d_out / "ce.npz", **{k: pad(v, np.nan, np.float32) for k, v in ces.items()})
-    doc = {"model": a.model, "set": a.set, "run_dir": str(run_dir), "config": conf, "kind": kind, "checkpoint": CKPT,
+    doc = {"model": a.model, "set": a.set, "run_dir": str(run_dir), "config": conf, "kind": kind, "checkpoint": ck,
            "loaded": str(loaded), "card": card, "torch": torch.__version__, "tree": TREE, "n_rows": n_rows,
            "n_batches": len(batches), "passes": info, "checks": checks, "seconds": round(time.time() - t0, 1),
            "precision": "fp32" if a.cpu else "fp16 autocast", "smoke": a.smoke, **meta_rows,
@@ -1190,6 +1191,8 @@ def main():
     c.add_argument("--set", choices=("e1", "pastis"), required=True)
     c.add_argument("--smoke", type=int, default=0)
     c.add_argument("--cpu", action="store_true")
+    c.add_argument("--ckpt", type=int, default=CKPT, help="the save to read (default 3300); another one writes "
+                   "<model>_<set>_ck<N> (mor-warmup, plan 6.1.4.10)")
     f = sp.add_parser("fit")
     f.add_argument("units", nargs="+", help="MODEL:SET")
     f.add_argument("--no-hgb", action="store_true")

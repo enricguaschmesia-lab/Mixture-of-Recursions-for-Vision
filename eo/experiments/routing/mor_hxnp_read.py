@@ -1,0 +1,449 @@
+#!/usr/bin/env python
+"""mor-warmup's read of the no-price follow-up HXNP and the depths at the switch DC (CPU, .venv), by the rule of
+docs/plans/paper_c_mor_analyses.md §6.1.4.10 (written 2026-12-22 12:44, before any code, run or number of either), applied
+as written. Built on mor_hx_read.py (its loader, table, staleness) and mor_warmup_read.py (records, logged evals).
+
+    python eo/experiments/routing/mor_hxnp_read.py selftest
+    python eo/experiments/routing/mor_hxnp_read.py dc [--dc990 DIR] [--dc3300 DIR] --out DIR
+    python eo/experiments/routing/mor_hxnp_read.py read --runs '{"NP42": DIR, "NP43": DIR}' --joblogs DIR [DIR ...] \
+        [--hx0 DIR] [--dc DIR] --out DIR
+
+DC (descriptive, read by no verdict): router-info's captures of R42 and R43 (every position forced to depth 1, 2, 3, gate
+seeds 0 and 1, E1's 256 rows and PASTIS's 482) at checkpoint-990 (<model>_<set>_ck990) and, beside, the existing 3300
+ones. Per E1 modality and PASTIS: the mean CE at each depth (the two gate draws averaged per token), d1 - d2 and d3 - d2
+with a 95% bootstrap over rows (2,000 draws), the best depth, and "tied" with every depth whose difference to the best
+has an interval across 0.
+
+HXNP, per run (6.1.4.10):
+  counts    warm records; the in-pod check (hxcheck-<run>.json) passes; the sentinel never stopped it; train_done.json and
+            SHA256SUMS; the run's trainer_state.json at global step 1390 with finite logs after the switch;
+            depth_shares.jsonl with a line for every update 991-1390 and row_trigger; every dense.check <= 0.05; no
+            honest position on any line; the price exactly 0.0 on every ct line (price and next)
+  shares    Dd, the share of router-routed body positions at depth d in W2 = 1291-1390
+  outcome   "one depth (d)" if max Dd >= 0.90; "mixed" if max Dd <= 0.50; "partial" otherwise; equality at the reported
+            2 decimals passes neither
+  settled   every slot's mean depth moves by at most 0.10 (at 2 decimals) from W1 = 1191-1290 to W2
+  two seeds A: both one depth, the same d; B: both one depth, different d; C: otherwise. "Still moving" beside.
+Descriptive, never a gate: the first 50 updates, the table in 100-update windows, the hard mean, the exits' CE per depth
+per slot on explored positions (991-1020 and W2), staleness, seed 42 against HX0-s42 over the same updates, the logged
+evals at 1155 and 1320 against HX0-s42's and R's.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+REPO = HERE.parents[2]
+sys.path.insert(0, str(REPO))
+
+import mor_hx_read as H  # noqa: E402
+import mor_warmup_read as WR  # noqa: E402
+from eo.routing import mx_classes as MX  # noqa: E402
+
+S_SWITCH, STOP = 990, 1390
+W1, W2 = (1191, 1290), (1291, 1390)
+ONE, MIXED, SETTLE = 0.90, 0.50, 0.10
+CHECK_MAX = 0.05
+SLOTS = H.SLOTS
+RI = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/router-info")
+DC990 = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-warmup/hxnp/dc")
+HX0 = Path("/data/enric/runs/pretrain/phase3/mxhx990_hx0_s42_20261221_1453")
+E1_MODS = {1: "S2L2A", 2: "S1GRD", 3: "S1RTC", 4: "DEM", 5: "NDVI", 6: "LULC"}
+PASTIS_MOD = 10
+N_BOOT = 2000
+
+
+# ================================================================================================ DC
+def dc_unit(d: Path) -> dict:
+    """One capture: per E1 modality (or PASTIS) the per-row sums of CE at each depth (gate draws averaged per token)."""
+    cap = json.loads((d / "capture.json").read_text())
+    m = np.load(d / "meta_arrays.npz")
+    z = np.load(d / "ce.npz")
+    scored, mods = m["scored"].astype(bool), m["mods"]
+    assert mods.shape == scored.shape and not scored[:, -1].any(), (mods.shape, scored.shape)
+    lab = np.zeros(scored.shape, dtype=np.int16)          # the label_mod frame: position t predicts t + 1
+    lab[:, :-1] = mods[:, 1:]
+    ce = {}
+    for dd in (1, 2, 3):
+        ks = [k for k in z.files if k.startswith(f"d{dd}_s")]
+        ce[dd] = np.mean([np.where(scored, z[k], 0.0).astype(np.float64) for k in ks], 0)
+    groups = {}
+    for mid in sorted(set(int(x) for x in np.unique(lab[scored]))):
+        name = E1_MODS.get(mid) or ("PASTIS" if mid == PASTIS_MOD else f"mod{mid}")
+        w = scored & (lab == mid)
+        groups[name] = {"n": w.sum(1).astype(np.float64), **{dd: np.where(w, ce[dd], 0.0).sum(1) for dd in (1, 2, 3)}}
+    w = scored
+    groups["all"] = {"n": w.sum(1).astype(np.float64), **{dd: ce[dd].sum(1) for dd in (1, 2, 3)}}
+    return {"checkpoint": cap.get("checkpoint"), "card": cap.get("card"), "gate_seeds": sorted(
+        {int(k.split("_s")[1]) for k in z.files if "_s" in k and "None" not in k}), "checks": cap.get("checks", {}),
+        "groups": groups}
+
+
+def boot_diff(g: dict, a: int, b: int, seed: int) -> dict:
+    """mean CE at depth a minus at depth b, token-weighted, with a 95% bootstrap over rows."""
+    n, x = g["n"], g[a] - g[b]
+    keep = n > 0
+    n, x = n[keep], x[keep]
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, len(n), (N_BOOT, len(n)))
+    bs = x[idx].sum(1) / n[idx].sum(1)
+    return {"mean": float(x.sum() / n.sum()), "lo": float(np.percentile(bs, 2.5)), "hi": float(np.percentile(bs, 97.5)),
+            "rows": int(len(n))}
+
+
+def dc_group(g: dict, seed: int) -> dict:
+    n = g["n"].sum()
+    ce = {d: float(g[d].sum() / n) for d in (1, 2, 3)}
+    best = min(ce, key=ce.get)
+    diffs = {f"d{a}-d2": boot_diff(g, a, 2, seed + a) for a in (1, 3)}
+    to_best = {d: (boot_diff(g, d, best, seed + 10 + d) if d != best else None) for d in (1, 2, 3)}
+    tied = sorted([best] + [d for d, v in to_best.items() if v is not None and v["lo"] <= 0.0 <= v["hi"]])
+    return {"tokens": int(n), "ce": ce, "diffs": diffs, "best": best, "tied_with_best": tied}
+
+
+def dc_read(dc990: Path, dc3300: Path) -> dict:
+    out = {}
+    for model in ("R42", "R43"):
+        for st in ("e1", "pastis"):
+            for ck, base, sfx in ((990, dc990, "_ck990"), (3300, dc3300, "")):
+                d = Path(base) / f"{model}_{st}{sfx}"
+                if not (d / "capture.json").exists():
+                    out[f"{model}_{st}_{ck}"] = {"missing": str(d)}
+                    continue
+                u = dc_unit(d)
+                if u["checkpoint"] != ck:
+                    raise SystemExit(f"{d}: capture.json says checkpoint {u['checkpoint']}, not {ck}")
+                seed = 20261222 + (0 if model == "R42" else 1000) + (0 if st == "e1" else 100) + (0 if ck == 990 else 10)
+                out[f"{model}_{st}_{ck}"] = {"card": u["card"], "gate_seeds": u["gate_seeds"],
+                                             "C1_pass": u["checks"].get("C1_pass"), "C2_pass": u["checks"].get("C2_pass"),
+                                             "groups": {k: dc_group(v, seed) for k, v in u["groups"].items()}}
+    return out
+
+
+def dc_report(r: dict) -> str:
+    L = ["# DC: the depths at the switch (descriptive; plan 6.1.4.10)",
+         "Mean CE per forced depth (gate draws averaged), d1 - d2 and d3 - d2 with 95% row-bootstrap intervals; best depth "
+         "and the depths tied with it (interval of the difference to the best across 0).", ""]
+    for k, v in r.items():
+        if "missing" in v:
+            L.append(f"- {k}: missing ({v['missing']})")
+            continue
+        L.append(f"## {k} ({v['card']}, gate seeds {v['gate_seeds']}, C1 {v['C1_pass']}, C2 {v['C2_pass']})")
+        L.append("| group | tokens | d1 | d2 | d3 | d1 - d2 [95%] | d3 - d2 [95%] | best | tied |")
+        L.append("|---|---|---|---|---|---|---|---|---|")
+        for g, x in v["groups"].items():
+            a, b = x["diffs"]["d1-d2"], x["diffs"]["d3-d2"]
+            L.append(f"| {g} | {x['tokens']} | {x['ce'][1]:.4f} | {x['ce'][2]:.4f} | {x['ce'][3]:.4f} | "
+                     f"{a['mean']:+.4f} [{a['lo']:+.4f}, {a['hi']:+.4f}] | {b['mean']:+.4f} [{b['lo']:+.4f}, {b['hi']:+.4f}] | "
+                     f"{x['best']} | {x['tied_with_best']} |")
+        L.append("")
+    return "\n".join(L)
+
+
+# ================================================================================================ HXNP
+def depth_shares(L: dict, a: int, b: int) -> list:
+    bm = H.body_mask(L)
+    r = (L["counts"] - L["honest"])[H.sel(L, a, b)][:, bm].sum(axis=(0, 1))
+    return [float(x) for x in r / r.sum()] if r.sum() > 0 else [float("nan")] * L["D"]
+
+
+def np_outcome(shares: list) -> dict:
+    """6.1.4.10: one depth (d) if max Dd >= 0.90, mixed if max Dd <= 0.50, partial otherwise; equality at the reported 2
+    decimals passes neither."""
+    m = max(shares)
+    d = int(np.argmax(shares)) + 1
+    r = round(m, 2)
+    if r > ONE + 1e-12:
+        o = f"one depth ({d})"
+    elif r < MIXED - 1e-12:
+        o = "mixed"
+    else:
+        o = "partial"
+    return {"outcome": o, "depth": d if o.startswith("one") else None, "max_share": m, "max_share_2dp": r,
+            "shares": shares}
+
+
+def settled(t1: dict, t2: dict) -> dict:
+    moves = {m: (round(abs(t2[m] - t1[m]), 4) if t1.get(m) is not None and t2.get(m) is not None else None) for m in SLOTS}
+    known = [v for v in moves.values() if v is not None]
+    ok = bool(known) and all(round(v, 2) <= SETTLE + 1e-12 for v in known)
+    return {"settled": ok, "moves": moves, "slots_missing": [m for m, v in moves.items() if v is None]}
+
+
+def price_zero(L: dict) -> dict:
+    ct = [L["rows"][int(x)].get("ct") for x in L["steps"]]
+    bad = [int(x) for x, c in zip(L["steps"], ct) if c is None or c.get("price") != 0.0 or c.get("next") != 0.0]
+    return {"lines": len(ct), "nonzero_or_missing": bad[:10], "n_bad": len(bad), "holds": bool(ct) and not bad}
+
+
+def trainer_state(run_dir: Path) -> dict | None:
+    for p in [Path(run_dir) / "trainer_state.json"] + sorted(Path(run_dir).glob("checkpoint-*/trainer_state.json"),
+                                                             key=lambda q: -int(q.parent.name.split("-")[1])):
+        if p.exists():
+            return json.loads(p.read_text())
+    return None
+
+
+def logged_at(ts: dict | None, step: int) -> dict | None:
+    if not ts:
+        return None
+    out = {k[5:-5]: v for e in ts["log_history"] if e.get("step") == step
+           for k, v in e.items() if k.startswith("eval_") and k.endswith("_loss")}
+    return out or None
+
+
+def counts_np(run_dir: Path, joblogs, seed: int, L: dict, t: dict) -> dict:
+    rd = Path(run_dir)
+    run = rd.name
+    ck = {}
+    ws, br = rd / "warm_start.json", rd / "branch.json"
+    ck["warm_records"] = (ws.exists() and br.exists() and WR.SRC_RUN[seed] in ws.read_text()
+                          and f"checkpoint-{S_SWITCH}" in ws.read_text())
+    hc = [Path(j) / f"hxcheck-{run}.json" for j in joblogs if (Path(j) / f"hxcheck-{run}.json").exists()]
+    ck["in_pod_check"] = bool(hc) and WR._check_passed(hc[0])
+    sl = [Path(j) / f"mxhx-{run}.sentinel.log" for j in joblogs if (Path(j) / f"mxhx-{run}.sentinel.log").exists()]
+    ck["sentinel_never_stopped"] = bool(sl) and not (rd / "sentinel_stop.json").exists() and not any(
+        " STOP" in ln for p in sl for ln in p.read_text().splitlines())
+    ck["done_and_sums"] = (rd / "train_done.json").exists() and (rd / "SHA256SUMS").exists()
+    ts = trainer_state(rd)
+    ck["global_step_1390"] = bool(ts) and ts.get("global_step") == STOP
+    lg = [v for e in (ts or {}).get("log_history", []) if e.get("step", 0) > S_SWITCH
+          for k, v in e.items() if k in ("loss", "grad_norm") or (k.startswith("eval_") and k.endswith("_loss"))]
+    ck["finite"] = bool(lg) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in lg)
+    st = t["steps"]
+    ck["depth_shares_span"] = bool(len(st) and int(st[0]) == S_SWITCH + 1 and int(st[-1]) == STOP
+                                   and len(st) == STOP - S_SWITCH and all(x is not None for x in t["trig"]))
+    dc = H.dense_check(L)
+    ck["dense_check_le_0.05"] = dc["holds"]
+    hn = H.honest_none(L)
+    ck["honest_none"] = hn["holds"]
+    pz = price_zero(L)
+    ck["price_exactly_0"] = pz["holds"]
+    return {"checks": ck, "counts": all(ck.values()), "dense_check": dc, "honest": hn, "price": pz}
+
+
+def exit_ce(L: dict, a: int, b: int) -> dict:
+    """per primary slot, on explored positions: the mean exit CE at each depth (dense.by_class)."""
+    acc = {}
+    S_, C_ = L["streams"], L["classes"]
+    for x in L["steps"][H.sel(L, a, b)]:
+        for k, v in ((L["rows"][int(x)].get("dense") or {}).get("by_class", {})).items():
+            si, ci = divmod(int(k), len(C_))
+            slot = MX.primary_slot(S_[si], C_[ci])
+            if slot is None:
+                continue
+            v = np.asarray(v, dtype=np.float64)
+            D = (len(v) - 2) // 2
+            t = acc.setdefault(slot, np.zeros(1 + D))
+            t += np.concatenate([[v[0]], v[1:1 + D]])
+    return {m: [round(float(x / acc[m][0]), 4) for x in acc[m][1:]] if m in acc and acc[m][0] > 0 else None
+            for m in SLOTS}
+
+
+def hard_trace(L: dict, a: int, b: int, w: int = 50) -> dict:
+    out = {}
+    for x in range(a, b + 1, w):
+        m = [L["rows"][int(s)]["ct"] for s in L["steps"][H.sel(L, x, min(x + w - 1, b))] if "ct" in L["rows"][int(s)]]
+        out[f"{x}-{min(x + w - 1, b)}"] = round(float(np.mean([c["hard_mean"] for c in m])), 4) if m else None
+    return out
+
+
+def read_run(tag: str, run_dir: Path, a) -> dict:
+    seed = int(tag[-2:])
+    L = H.load(run_dir)
+    t = H.table(L, "router")
+    res = {"run": str(run_dir), "seed": seed}
+    res["count"] = counts_np(run_dir, a.joblogs, seed, L, t)
+    res["table"] = {"W1": WR.win_table(t, *W1), "W2": WR.win_table(t, *W2)}
+    res["shares_W2"] = depth_shares(L, *W2)
+    res["outcome"] = np_outcome(res["shares_W2"])
+    res["settled"] = settled(res["table"]["W1"], res["table"]["W2"])
+    # descriptive
+    res["first_50"] = WR.first_updates(t, S_SWITCH)
+    res["windows_100"] = {f"{x}-{x + 99}": WR.win_table(t, x, x + 99) for x in range(S_SWITCH + 1, STOP, 100)}
+    res["shares_100"] = {f"{x}-{x + 99}": [round(v, 4) for v in depth_shares(L, x, x + 99)]
+                         for x in range(S_SWITCH + 1, STOP, 100)}
+    res["hard_mean"] = hard_trace(L, S_SWITCH + 1, STOP)
+    res["exit_ce"] = {"991-1020": exit_ce(L, S_SWITCH + 1, 1020), "W2": exit_ce(L, *W2)}
+    res["staleness"] = {"991-1020": H.staleness(L, S_SWITCH + 1, 1020), "W2": H.staleness(L, *W2)}
+    ts = trainer_state(run_dir)
+    res["logged"] = {}
+    for c in (1155, 1320):
+        x, r = logged_at(ts, c), WR.logged(WR.COMP_RUNS[f"R{seed}"], c)
+        res["logged"][c] = {"run": x, "minus_R": ({k: round(x[k] - r[k], 5) for k in x if k in r} if x and r else None)}
+    if seed == 42 and a.hx0 and Path(a.hx0).exists():
+        L0 = H.load(a.hx0)
+        t0 = H.table(L0, "router")
+        res["vs_HX0_s42"] = {"table_W1": WR.win_table(t0, *W1), "table_W2": WR.win_table(t0, *W2),
+                             "shares_W2": [round(v, 4) for v in depth_shares(L0, *W2)],
+                             "hard_mean": hard_trace(L0, S_SWITCH + 1, STOP)}
+        for c in (1155, 1320):
+            x0 = WR.logged(a.hx0, c)
+            x = res["logged"][c]["run"]
+            res["logged"][c]["minus_HX0"] = ({k: round(x[k] - x0[k], 5) for k in x if k in x0} if x and x0 else None)
+    return res
+
+
+def two_seeds(r42: dict, r43: dict) -> dict:
+    if not (r42["count"]["counts"] and r43["count"]["counts"]):
+        return {"reading": "not read: a run does not count (back to mor-orch)",
+                "counts": {"42": r42["count"]["counts"], "43": r43["count"]["counts"]}}
+    o42, o43 = r42["outcome"], r43["outcome"]
+    moving = [s for s, r in (("42", r42), ("43", r43)) if not r["settled"]["settled"]]
+    if o42["depth"] is not None and o43["depth"] is not None:
+        if o42["depth"] == o43["depth"]:
+            d = o42["depth"]
+            rd = (f"A: without a price, the router picks one depth for every slot within 400 updates: depth {d}"
+                  + ("" if d == 2 else " (so 'depth 2' in HX was the price's)"))
+            letter = "A"
+        else:
+            rd, letter = (f"B: one depth, which depth depends on the seed (s42 {o42['depth']}, s43 {o43['depth']})", "B")
+    else:
+        rd, letter = ("C: without a price the router does not settle on one depth in 400 updates; the paper keeps "
+                      "'with a compute price at mean depth 2'", "C")
+    if moving and letter in ("A", "B"):
+        rd += f"; at 1390, still moving on seed(s) {', '.join(moving)}"
+    elif moving:
+        rd += f" (still moving on seed(s) {', '.join(moving)})"
+    return {"reading": rd, "letter": letter, "still_moving": moving,
+            "outcomes": {"42": o42["outcome"], "43": o43["outcome"]}}
+
+
+def report(res: dict) -> str:
+    L = [f"# HXNP read ({time.strftime('%Y-%m-%d %H:%M:%S %Z')})",
+         "Rule: docs/plans/paper_c_mor_analyses.md §6.1.4.10 (2026-12-22 12:44, before any code, run or number)", ""]
+    for tag, r in res["runs"].items():
+        c = r["count"]
+        L.append(f"## {tag}: counts {c['counts']} ({'every check holds' if c['counts'] else [k for k, v in c['checks'].items() if not v]})")
+        L.append(f"- price: {c['price']['lines']} lines, nonzero or missing {c['price']['n_bad']}; dense.check max "
+                 f"{c['dense_check']['max']}; honest positions {c['honest']['positions']}")
+        o = r["outcome"]
+        L.append(f"- **outcome (W2 {W2[0]}-{W2[1]}): {o['outcome']}**; shares d1/d2/d3 "
+                 + " / ".join(f"{x:.4f}" for x in o["shares"]) + f"; settled {r['settled']['settled']} "
+                 f"(max move {max([v for v in r['settled']['moves'].values() if v is not None], default=None)})")
+        L.append("- table W1: " + ", ".join(f"{m} {v:.3f}" for m, v in r["table"]["W1"].items() if v is not None))
+        L.append("- table W2: " + ", ".join(f"{m} {v:.3f}" for m, v in r["table"]["W2"].items() if v is not None))
+        L.append(f"- shares per 100 updates: {r['shares_100']}")
+        L.append(f"- hard mean per 50 updates: {r['hard_mean']}")
+        L.append(f"- exit CE per depth (explored positions), 991-1020: {r['exit_ce']['991-1020']}")
+        L.append(f"- exit CE per depth, W2: {r['exit_ce']['W2']}")
+        L.append(f"- staleness 991-1020: {r['staleness']['991-1020']}; W2: {r['staleness']['W2']}")
+        L.append(f"- logged evals: {json.dumps(r['logged'])}")
+        if "vs_HX0_s42" in r:
+            v = r["vs_HX0_s42"]
+            L.append(f"- HX0-s42 over the same updates (with the price): shares W2 {v['shares_W2']}; table W2 "
+                     + ", ".join(f"{m} {x:.3f}" for m, x in v["table_W2"].items() if x is not None)
+                     + f"; hard mean {v['hard_mean']}")
+        L.append("")
+    if "two_seeds" in res:
+        L.append(f"## Two seeds: **{res['two_seeds']['reading']}**")
+    return "\n".join(L)
+
+
+def cmd_read(a) -> int:
+    runs = json.loads(a.runs)
+    res = {"rule": "plan 6.1.4.10 (2026-12-22 12:44)", "runs": {}}
+    for tag, d in runs.items():
+        res["runs"][tag] = read_run(tag, Path(d), a)
+    if "NP42" in res["runs"] and "NP43" in res["runs"]:
+        res["two_seeds"] = two_seeds(res["runs"]["NP42"], res["runs"]["NP43"])
+    if a.dc and (Path(a.dc) / "dc.json").exists():
+        res["dc"] = json.loads((Path(a.dc) / "dc.json").read_text())
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "read.json").write_text(json.dumps(res, indent=1, default=float))
+    (out / "read.md").write_text(report(res))
+    print(report(res))
+    return 0
+
+
+def cmd_dc(a) -> int:
+    r = dc_read(Path(a.dc990), Path(a.dc3300))
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "dc.json").write_text(json.dumps(r, indent=1, default=float))
+    (out / "dc.md").write_text(dc_report(r))
+    print(dc_report(r))
+    return 0
+
+
+# ================================================================================================ selftest
+def selftest() -> int:
+    res = []
+
+    def rec(name, cond):
+        res.append((name, bool(cond)))
+        print(("PASS " if cond else "FAIL ") + name)
+    rec("one depth (2) at 0.95", np_outcome([0.02, 0.95, 0.03])["outcome"] == "one depth (2)")
+    rec("one depth (1) at 0.97", np_outcome([0.97, 0.02, 0.01])["outcome"] == "one depth (1)")
+    rec("0.904 rounds to 0.90: partial (edge)", np_outcome([0.05, 0.904, 0.046])["outcome"] == "partial")
+    rec("0.906 rounds to 0.91: one depth", np_outcome([0.05, 0.906, 0.044])["outcome"] == "one depth (2)")
+    rec("mixed at max 0.45", np_outcome([0.45, 0.10, 0.45])["outcome"] == "mixed")
+    rec("0.496 rounds to 0.50: partial (edge)", np_outcome([0.496, 0.008, 0.496])["outcome"] == "partial")
+    rec("partial at 0.70", np_outcome([0.20, 0.70, 0.10])["outcome"] == "partial")
+    t1 = {m: 2.0 for m in SLOTS}
+    rec("settled at a 0.10 move", settled(t1, dict(t1, S2L2A=2.10))["settled"])
+    rec("settled at 0.104 (rounds to 0.10)", settled(t1, dict(t1, S2L2A=2.104))["settled"])
+    rec("not settled at 0.106", not settled(t1, dict(t1, S2L2A=2.106))["settled"])
+    rec("a slot missing in one window is listed, not read", settled(t1, dict(t1, BEN=None))["slots_missing"] == ["BEN"])
+    ok = {"count": {"counts": True}, "settled": {"settled": True}}
+    r2 = dict(ok, outcome=np_outcome([0.01, 0.98, 0.01]))
+    r1 = dict(ok, outcome=np_outcome([0.98, 0.01, 0.01]))
+    rp = dict(ok, outcome=np_outcome([0.30, 0.60, 0.10]))
+    rec("A when both one depth 2", two_seeds(r2, r2)["letter"] == "A" and "depth 2" in two_seeds(r2, r2)["reading"])
+    rec("A at depth 1 says the price set depth 2", "price's" in two_seeds(r1, r1)["reading"])
+    rec("B when the depths differ", two_seeds(r2, r1)["letter"] == "B")
+    rec("C when one seed is partial", two_seeds(r2, rp)["letter"] == "C")
+    mv = dict(r2, settled={"settled": False})
+    rec("still moving said beside A", "still moving on seed(s) 43" in two_seeds(r2, mv)["reading"])
+    nc = dict(r2, count={"counts": False})
+    rec("not read when a run does not count", two_seeds(r2, nc)["reading"].startswith("not read"))
+    # price_zero
+    L = {"steps": np.array([991, 992]), "rows": {991: {"ct": {"price": 0.0, "next": 0.0}},
+                                                 992: {"ct": {"price": 0.0, "next": 0.0}}}}
+    rec("price 0 on every line holds", price_zero(L)["holds"])
+    L["rows"][992]["ct"]["next"] = -1e-12
+    rec("control: a price of -1e-12 fails", not price_zero(L)["holds"])
+    del L["rows"][992]["ct"]
+    rec("control: a missing ct line fails", not price_zero(L)["holds"])
+    # boot_diff on a planted difference
+    g = {"n": np.full(200, 10.0), 1: np.full(200, 51.0), 2: np.full(200, 50.0), 3: np.full(200, 50.0)}
+    g[3] = g[3] + np.random.default_rng(0).normal(0, 0.5, 200)
+    dg = dc_group(g, 1)
+    rec("DC: planted d1 - d2 = 0.1 read exactly", abs(dg["diffs"]["d1-d2"]["mean"] - 0.1) < 1e-12)
+    rec("DC: d3 tied with d2 (noise only), d1 not", 3 in dg["tied_with_best"] and 1 not in dg["tied_with_best"])
+    n_ok = sum(ok for _, ok in res)
+    print(f"selftest: {n_ok}/{len(res)}")
+    return 0 if n_ok == len(res) else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("selftest")
+    d = sp.add_parser("dc")
+    d.add_argument("--dc990", default=str(DC990))
+    d.add_argument("--dc3300", default=str(RI))
+    d.add_argument("--out", required=True)
+    r = sp.add_parser("read")
+    r.add_argument("--runs", required=True)
+    r.add_argument("--joblogs", nargs="+", required=True)
+    r.add_argument("--hx0", default=str(HX0))
+    r.add_argument("--dc", default=None)
+    r.add_argument("--out", required=True)
+    a = ap.parse_args()
+    if a.cmd == "selftest":
+        return selftest()
+    return cmd_dc(a) if a.cmd == "dc" else cmd_read(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

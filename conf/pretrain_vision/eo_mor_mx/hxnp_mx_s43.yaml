@@ -1,0 +1,12 @@
+# @package _global_
+#
+# ARM HXNP-mx, seed 43 (Paper C MoR analyses plan 6.1.4.10): hxnp_mx with hx_mx_s43's two keys (seed 43, and the
+# replay record off, as R43 and every seed-43 run of the mixture), from R43's checkpoint-990.
+defaults:
+  - hxnp_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

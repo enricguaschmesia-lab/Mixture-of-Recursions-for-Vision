@@ -31,6 +31,10 @@ gate W31): position t counts under the modality of the token it predicts (t + 1)
 Positions predicting a BO/EO, padding and the last position are masked (5.5% of positions; every learned run
 put them at depth 3, and with them in, the statistic would price a free 0.166 of depth-3 load).
 
+A FIXED PRICE (added 2026-12-22, Paper C MoR analyses plan 6.1.4.10, the honest-exits arm's no-price follow-up HXNP):
+gain 0 and proportional 0 together hold the price at price_init (0 there: no price at all) while the controller goes
+on measuring and logging the means. gain 0 with a nonzero proportional part is still refused.
+
 WHAT THE CONTROLLER READS (`measure`, added 2026-11-16; Enric: "Hard mean (a)", B1 plan Step 5, decision 12). B1's
 smokes found the router's probabilities stay diffuse, so the soft mean is not the compute: a soft target of 1.8 held
 the soft mean to 0.003 while the hard (top-1) body mean, which is what compute follows, settled at 1.38. So:
@@ -144,10 +148,13 @@ def read_block(cfg) -> Optional[Dict[str, float]]:
     if not 1.0 < out["target"] < float(n_rec):
         raise ValueError(f"mor.token.compute.target {out['target']} must lie strictly between 1 and "
                          f"{n_rec} passes")
-    if out["gain"] <= 0:
-        raise ValueError(f"mor.token.compute.gain {out['gain']} must be positive (the integral part)")
     if out["proportional"] < 0:
         raise ValueError(f"mor.token.compute.proportional {out['proportional']} must not be negative")
+    # A FIXED PRICE (mor-warmup, Paper C plan 6.1.4.10, 2026-12-22): gain 0 together with proportional 0 holds the price
+    # at price_init for the whole run (the controller still measures and logs the means). gain 0 alone stays refused.
+    if out["gain"] < 0 or (out["gain"] == 0 and out["proportional"] != 0):
+        raise ValueError(f"mor.token.compute.gain {out['gain']} must be positive (the integral part), or 0 together "
+                         f"with proportional 0 (a fixed price at price_init)")
     if not 0.0 <= out["confidence"] <= CONFIDENCE_MAX:
         raise ValueError(f"mor.token.compute.confidence {out['confidence']} must lie in [0, {CONFIDENCE_MAX}] "
                          f"(a coefficient on the body positions' mean router entropy, in nats)")

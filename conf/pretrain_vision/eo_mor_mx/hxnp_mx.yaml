@@ -1,0 +1,19 @@
+# @package _global_
+#
+# ARM HXNP-mx — Paper C MoR analyses plan 6.1.4.10 (rule written 22 Dec 12:44, at Enric's "Yes, prepare both"): the
+# honest-exits control HX0 (warm-started from R42's checkpoint-990, a fresh dense router, no honest position) with the
+# compute price held at exactly 0, so the router learns from the dense marginal and the z-loss only. Seed 42; run for
+# 400 updates (991-1390, stop_steps 1390 on the job's command line). Notes:
+# /data/enric/reports/paper_c/mor_router_inputs/notes/mor-warmup.md.
+#
+# The diff from hx0_mx IN FULL:
+#   * mor.token.compute.gain 0 and proportional 0: a fixed price at price_init (0), eo/train/compute_target.py.
+defaults:
+  - hx0_mx
+  - _self_
+
+mor:
+  token:
+    compute:
+      gain: 0.0
+      proportional: 0.0
