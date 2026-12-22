@@ -1,0 +1,17 @@
+# @package _global_
+#
+# ARM LT-mx, seed 44 (the frozen learned table; mor-codetable, Paper C's MoR thread; design and rule: mor-codetable.md §23,
+# written 2026-12-22 before any LT run). The diff from r_mx_s44 IN FULL: mor.token.depth_table in its code mode, as
+# ct_mx_s44.yaml, with A44's own per-code depths at checkpoint-3300 (top-1, E1, fp32) assigned under CT44's realised
+# train-split shares (eo/experiments/routing/mor_lt_tables.py) instead of CT44's random draw. So LT44 differs from
+# CT44 only in which code gets which depth: same seed, same load, no router, map codes on R's per-position draw.
+defaults:
+  - r_mx_s44
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      codes: eo/train/code_tables/lt_s44.json
+      sha256: d1cb6238574432807c3daed7c8317c87d39b54c6df6421cdddb6e3a308ffb8cd
+      gate: draw

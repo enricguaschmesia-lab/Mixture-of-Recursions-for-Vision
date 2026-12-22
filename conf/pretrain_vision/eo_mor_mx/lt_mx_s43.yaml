@@ -1,0 +1,17 @@
+# @package _global_
+#
+# ARM LT-mx, seed 43 (the frozen learned table; mor-codetable, Paper C's MoR thread; design and rule: mor-codetable.md §23,
+# written 2026-12-22 before any LT run). The diff from r_mx_s43 IN FULL: mor.token.depth_table in its code mode, as
+# ct_mx_s43.yaml, with A43's own per-code depths at checkpoint-3300 (top-1, E1, fp32) assigned under CT43's realised
+# train-split shares (eo/experiments/routing/mor_lt_tables.py) instead of CT43's random draw. So LT43 differs from
+# CT43 only in which code gets which depth: same seed, same load, no router, map codes on R's per-position draw.
+defaults:
+  - r_mx_s43
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      codes: eo/train/code_tables/lt_s43.json
+      sha256: 974faedda4f663e926058e52b42779cd9b1e913b6e6679d035183aa46c3e9125
+      gate: draw
