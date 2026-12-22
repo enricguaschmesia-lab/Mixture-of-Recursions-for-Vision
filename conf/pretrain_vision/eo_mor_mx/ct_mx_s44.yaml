@@ -1,0 +1,15 @@
+# @package _global_
+#
+# ARM CT-mx, seed 44 (mor-codetable's third seed, 2026-12-22). The diff from r_mx_s44 IN FULL: mor.token.depth_table in
+# its code mode, as ct_mx.yaml, with seed 44's own table (another random draw, at A44's own top-1 depth shares on E1 at
+# checkpoint-3300).
+defaults:
+  - r_mx_s44
+  - _self_
+
+mor:
+  token:
+    depth_table:
+      codes: eo/train/code_tables/ct_s44.json
+      sha256: e64eacafb869be2e5a5b094d1391d623c55c2282aa1478d75223a10d0644157e
+      gate: draw

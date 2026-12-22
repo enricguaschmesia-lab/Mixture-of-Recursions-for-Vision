@@ -19,6 +19,15 @@ Inputs of `read`:
   --e1       E1 at 3300 (eval_checkpoint.py's per-token arrays, fp32, GTX Titan X) as <E1_ROOT>/e1_<TAG>/checkpoint-3300,
              with treecheck.json (GR4) in E1_ROOT; the comparators' are the stored arrays of E1_STORE.
 Writes read.json and read.md. Exit 1 if a gate of the read fails (nothing is read past it).
+
+The third seed (note §22, 2026-12-22 11:47 CET, and §22.6, 12:13 CET, written before any seed-44 E1 number): A44 is
+A-mx at seed 44, CT44 is ct_s44 (drawn at A44's E1 load) over R-mx at seed 44, both trained as A42/A43 and CT42/CT43.
+
+    python eo/experiments/routing/mor_codetable_read.py selftest3 [--out DIR]
+    python eo/experiments/routing/mor_codetable_read.py read3 --runs '{"CT42": .., "CT43": .., "CT44": .., "A44": ..}' \
+        --weights '{same keys}' --e1 E1_ROOT --out DIR     (E1_ROOT holds e1_CT42, e1_CT43, e1_CT44, e1_A44, treecheck.json)
+
+read3 writes read3.json and read3.md; eo/train/code_tables/ct_s44.json must be in the fork and equal MANIFEST_ct44.txt's.
 """
 from __future__ import annotations
 
@@ -225,8 +234,9 @@ def names_table(r: dict, seed: int) -> bool:
     return t.get("mode") == "code" and t.get("sha256") == TABLE[seed][1] and t.get("gate") == "draw"
 
 
-def gr0(run_dir: Path, w_dir: Path, seed: int) -> dict:
-    """CT_k's checkpoint-3300 files match SHA256SUMS; every checkpoint's depth_table.json names ct_sk's sha256."""
+def gr0(run_dir: Path, w_dir: Path, seed: int, manifest_sha: str = MANIFEST_SHA) -> dict:
+    """CT_k's checkpoint-3300 files match SHA256SUMS; every checkpoint's depth_table.json names ct_sk's sha256; the pod's
+    manifest copy and train_done.json name the manifest it trained from (CT42/CT43's by default; CT44's, note §22)."""
     sums = {}
     for ln in (Path(w_dir) / "SHA256SUMS").read_text().splitlines():
         if ln.strip():
@@ -247,9 +257,9 @@ def gr0(run_dir: Path, w_dir: Path, seed: int) -> dict:
     missing = [c for c in cks if c not in recs]
     # §15 (the manifest route): the pod's copy of the manifest and train_done.json name the manifest that trained
     mc = Path(run_dir) / "joblogs" / f"mxct-{Path(run_dir).name}.manifest.txt"
-    man_copy = mc.is_file() and sha256_file(mc) == MANIFEST_SHA
+    man_copy = mc.is_file() and sha256_file(mc) == manifest_sha
     td = Path(run_dir) / "train_done.json"
-    man_done = td.is_file() and json.loads(td.read_text()).get("manifest_sha256") == MANIFEST_SHA
+    man_done = td.is_file() and json.loads(td.read_text()).get("manifest_sha256") == manifest_sha
     ok = (bool(listed) and not bad and not unlisted and bool(recs) and not wrong and not missing and man_copy
           and man_done)
     return {"ok": ok, "files_listed": len(listed), "bad": bad, "unlisted": unlisted, "records": len(recs),
@@ -738,6 +748,424 @@ def treecheck(a) -> int:
     return 0 if res["ok"] else 1
 
 
+# ======================================================================================== the third seed (note §22)
+# A44 (A-mx at seed 44) and CT44 (ct_s44 drawn at A44's E1 load), read with CT42 and CT43 by the rule of note §22
+# (2026-12-22 11:47 CET) and its clarifications §22.6 (12:13 CET), written before any seed-44 E1 number existed.
+SEEDS3 = (42, 43, 44)
+S44 = {"commit": "81c6c79b7646693944e5c2e44bc1a0824215cca8",
+       "manifest_a44": "0a7f976bb84d7dd1b2e6308d2df3735eed51e999c6579c14a43fc7558312b301",
+       "record": "592fe708090429e65857280f0efa266084488dbb784b86c1a59f40135feb9885",
+       "table44": "eo/train/code_tables/ct_s44.json"}
+MANIFEST_CT44 = Path("/data/enric/rcp_mormx/mor_s44/MANIFEST_ct44.txt")
+READ2 = Path("/data/enric/reports/paper_c/mor_router_inputs/runs/mor-codetable/read/read.json")
+
+
+def r4(x: float) -> float:
+    return round(x, 4)
+
+
+def gaps3(meas: dict) -> dict:
+    """§22.2, §22.3, §22.6: gap_A = the mean of the three pairwise |A_i - A_j|; R's and V8's the two-seed |X43 - X42|;
+    V5's the largest of those three, per measure. The two-seed gap_A beside."""
+    g = {}
+    for m in ("E1", "map3"):
+        a = [meas[f"A{k}"][m] for k in SEEDS3]
+        g[m] = {"A": float(np.mean([abs(a[0] - a[1]), abs(a[0] - a[2]), abs(a[1] - a[2])])),
+                "R": abs(meas["R43"][m] - meas["R42"][m]), "V8": abs(meas["V843"][m] - meas["V842"][m])}
+        g[m]["V5"] = max(g[m]["A"], g[m]["R"], g[m]["V8"])
+        g[m]["A_two_seed"] = abs(meas["A43"][m] - meas["A42"][m])
+    return g
+
+
+def compare3(ct: dict, meas: dict, gp: dict, X: str, m: str) -> dict:
+    """§22.3: d_k = CT_k - X_k where X has seed k, else CT_k - the mean of X's seeds 42 and 43 ("unpaired"); V5's one
+    seed for every k. gain iff the mean d < -g and at least two of three d_k < -g; behind iff the mean d > +g and at
+    least two of three d_k > +g; level otherwise. At 4 decimals, strict (§22.6)."""
+    d, unpaired = {}, []
+    for k in SEEDS3:
+        if X == "V5":
+            ref = meas["V5"][m]
+        elif f"{X}{k}" in meas:
+            ref = meas[f"{X}{k}"][m]
+        else:
+            ref = float(np.mean([meas[f"{X}{j}"][m] for j in (42, 43)]))
+            unpaired.append(k)
+        d[k] = ct[k][m] - ref
+    g = gp[m][X]
+    dm = float(np.mean([d[k] for k in SEEDS3]))
+    n_gain = int(sum(r4(d[k] + g) < 0 for k in SEEDS3))
+    n_behind = int(sum(r4(d[k] - g) > 0 for k in SEEDS3))
+    gain = r4(dm + g) < 0 and n_gain >= 2
+    behind = r4(dm - g) > 0 and n_behind >= 2
+    return {"d": d, "gap": g, "mean_d": dm, "n_gain": n_gain, "n_behind": n_behind, "unpaired": unpaired,
+            "state": "gain" if gain else "behind" if behind else "level"}
+
+
+def question3(delta: dict, gap_a: float, a_e1_state: str | None = None) -> dict:
+    """§22.2: within_k iff delta_k <= gap; reaches iff the mean delta <= gap and at least two of three are within; falls
+    short iff the mean delta > gap and at least two of three are beyond; not settled otherwise (the mean and the
+    majority disagree). "CT gains over A" iff it reaches and §22.3 gives A a gain on E1 (§22.6). At 4 decimals."""
+    within = {k: bool(r4(delta[k] - gap_a) <= 0) for k in SEEDS3}
+    dm = float(np.mean([delta[k] for k in SEEDS3]))
+    mean_within = bool(r4(dm - gap_a) <= 0)
+    nw = int(sum(within.values()))
+    nb = len(SEEDS3) - nw
+    if mean_within and nw >= 2:
+        v = "CT gains over A" if a_e1_state == "gain" else "CT reaches A"
+    elif not mean_within and nb >= 2:
+        v = "CT falls short of A"
+    else:
+        v = "not settled"
+    return {"verdict": v, "delta": delta, "mean_delta": dm, "gap_A": gap_a, "within": within,
+            "beyond": {k: not within[k] for k in SEEDS3}, "n_within": nw, "n_beyond": nb, "mean_within": mean_within}
+
+
+def router_variant3(c1v: dict, c2v: dict, cmp: dict) -> dict:
+    """§22.4 with §22.6: works iff C1 passes on at least one pair of CT seeds, C2 on every CT run, and CT gains over A on
+    one measure without being behind on the other (§22.3's rule); the strict reading, C1 on every pair, beside."""
+    pairs = {p: bool(v.get("passes")) for p, v in c1v.items()}
+    c1_any, c1_all = any(pairs.values()), all(pairs.values())
+    c2p = all(c2v[k]["stable"] for k in SEEDS3)
+    A = {m: cmp["A"][m]["state"] for m in ("E1", "map3")}
+    over_a = any(A[m] == "gain" and A[o] != "behind" for m, o in (("E1", "map3"), ("map3", "E1")))
+    works = bool(c1_any and c2p and over_a)
+    claim = bool(works and any(cmp[X][m]["state"] == "gain" for X in ("R", "V5", "V8") for m in ("E1", "map3")))
+    return {"C1_pairs": pairs, "C1_verdict": "passes on at least one pair" if c1_any else "fails on every pair",
+            "C1_strict_every_pair": c1_all, "C2_verdict": "pass" if c2p else "fail", "over_A": A,
+            "gain_over_A_without_behind": over_a, "works": works, "carries_claim": claim,
+            "works_strict": bool(c1_all and c2p and over_a)}
+
+
+def weights_ok(w_dir: Path) -> dict:
+    """checkpoint-3300's files against the run's SHA256SUMS (gr0's first part): every listed file here and matching, no
+    file here unlisted."""
+    sums = {}
+    for ln in (Path(w_dir) / "SHA256SUMS").read_text().splitlines():
+        if ln.strip():
+            h, f = ln.split(None, 1)
+            sums[f.strip().lstrip("*")] = h
+    listed = {f: h for f, h in sums.items() if f.startswith("./checkpoint-3300/")}
+    bad = [f for f, h in listed.items() if not (Path(w_dir) / f).is_file() or sha256_file(Path(w_dir) / f) != h]
+    here = sorted("./" + str(p.relative_to(w_dir)) for p in (Path(w_dir) / "checkpoint-3300").rglob("*") if p.is_file())
+    unlisted = [f for f in here if f not in sums]
+    return {"ok": bool(listed) and not bad and not unlisted, "files_listed": len(listed), "bad": bad, "unlisted": unlisted}
+
+
+def ga44(run_dir: Path, w_dir: Path) -> dict:
+    """§22.5's "A44 counts": checkpoint-3300's files match SHA256SUMS; train_done.json names the seed-44 A run, its
+    record, manifest and commit; temporal_data.json is the gate's seed-44 record; the pod's manifest copy is
+    MANIFEST_a44's; the job log holds the pod's record check and a clean final sentinel; the sentinel never stopped; the
+    trainer state is finite at 3300 with no identical successive evals; depth_shares.jsonl spans 1..3300."""
+    rd = Path(run_dir)
+    run = rd.name
+    chk = {"weights": weights_ok(w_dir)["ok"]}
+    td = json.loads((rd / "train_done.json").read_text()) if (rd / "train_done.json").is_file() else {}
+    chk["train_done"] = (td.get("run") == run and td.get("arm") == "a" and td.get("seed") == 44
+                         and td.get("record_sha256") == S44["record"] and td.get("manifest_sha256") == S44["manifest_a44"]
+                         and td.get("commit") == S44["commit"] and td.get("config") == "eo_mor_mx/a_mx_s44")
+    chk["record"] = (rd / "temporal_data.json").is_file() and sha256_file(rd / "temporal_data.json") == S44["record"]
+    mc = rd / "joblogs" / f"mxa-{run}.manifest.txt"
+    chk["manifest_copy"] = mc.is_file() and sha256_file(mc) == S44["manifest_a44"]
+    jl = rd / "joblogs" / f"mxa-{run}.log"
+    txt = jl.read_text() if jl.is_file() else ""
+    chk["pod_record_check"] = f"temporal_data.json sha256 {S44['record']} = the gate's seed-44 record" in txt
+    chk["final_sentinel_ok"] = "final sentinel read: OK" in txt
+    sl = rd / "joblogs" / f"mxa-{run}.sentinel.log"
+    chk["sentinel_never_stopped"] = (not (rd / "sentinel_stop.json").exists() and not (rd / "record_stop.json").exists()
+                                     and sl.exists() and not any(" STOP" in ln for ln in sl.read_text().splitlines()))
+    st = rd / "checkpoint-3300" / "trainer_state.json"
+    lg, evals = [], {}
+    if st.exists():
+        h = json.loads(st.read_text())
+        chk["global_step_3300"] = h.get("global_step") == 3300
+        for e in h["log_history"]:
+            lg += [v for k, v in e.items() if k in ("loss", "grad_norm") or (k.startswith("eval_") and k.endswith("_loss"))]
+            ev = {k: v for k, v in e.items() if k.startswith("eval_") and k.endswith("_loss")}
+            if ev:
+                evals.setdefault(int(e["step"]), {}).update(ev)
+    else:
+        chk["global_step_3300"] = False
+    chk["finite"] = bool(lg) and all(isinstance(v, (int, float)) and math.isfinite(v) for v in lg)
+    ks = sorted(evals)
+    chk["no_identical_successive_evals"] = bool(len(ks) >= 2 and not [(a, b) for a, b in zip(ks, ks[1:])
+                                                                       if evals[a] == evals[b]])
+    t = table(rd)
+    chk["depth_shares_span"] = bool(len(t["steps"]) == 3300 and int(t["steps"][0]) == 1 and int(t["steps"][-1]) == 3300)
+    return {"ok": all(chk.values()), "checks": chk, "train_done": td}
+
+
+def gr2_either(e: dict, others: list) -> dict:
+    """GR2 with its control over the other seeds' metrics.json (note §22.6, 12:22 CET): the control fires if any of them
+    fails the tolerance. A seed-44 run could sit within R1_TOL of one other seed on every modality; for CT42/CT43 the
+    list is the one run the two-seed read used, so their gate is unchanged."""
+    gs = [gr2(e, o["metrics"]) for o in others]
+    out = dict(gs[0])
+    out["control_other_metrics_fails"] = any(g["control_other_metrics_fails"] for g in gs)
+    out["control_diffs"] = [g["control_diff"] for g in gs]
+    return out
+
+
+def two_seed_summary() -> dict | None:
+    """The committed two-seed read's verdicts (§20), reported beside the three-seed ones (§22.3)."""
+    if not READ2.is_file():
+        return None
+    v = json.loads(READ2.read_text())["verdict"]
+    return {"question": v["question"]["verdict"], "delta": v["question"]["delta"], "gap_A": v["question"]["gap_A"],
+            "comparisons": {X: {m: v["comparisons"][X][m]["state"] for m in ("E1", "map3")} for X in v["comparisons"]},
+            "router_variant": {k: v["router_variant"][k] for k in ("C1_verdict", "C2_verdict", "works")}}
+
+
+def read3(a) -> int:
+    from eo.train import code_table as CT
+    runs = {k: Path(v) for k, v in json.loads(a.runs).items()}
+    wdirs = {k: Path(v) for k, v in json.loads(a.weights).items()}
+    E = Path(a.e1)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    tags = sorted([f"CT{k}" for k in SEEDS3] + ["A44"])
+    if sorted(runs) != tags or sorted(wdirs) != tags:
+        raise SystemExit(f"--runs and --weights must name exactly {tags}")
+    man_lines = [ln.split() for ln in MANIFEST_CT44.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+    t44 = [h for h, p, _ in man_lines if p == S44["table44"]]
+    if len(t44) != 1 or sha256_file(REPO / S44["table44"]) != t44[0]:
+        raise SystemExit(f"{S44['table44']} is missing from the fork or differs from MANIFEST_ct44.txt's line")
+    TABLE[44] = (S44["table44"], t44[0])
+    man44 = sha256_file(MANIFEST_CT44)
+    res = {"rule": "mor-codetable.md §22 (2026-12-22 11:47 CET) and §22.6 (12:13 CET), before any seed-44 E1 number; "
+                   "§5, §6, §12-§15 for what they leave as before",
+           "read_at": time.strftime("%F %T %Z"), "runs": {k: str(v) for k, v in runs.items()},
+           "weights": {k: str(v) for k, v in wdirs.items()}, "table44": TABLE[44], "manifest_ct44": man44,
+           "gates": {}, "counts": {}, "verdict": {}, "descriptive": {}}
+    tc = E / "treecheck.json"
+    res["gates"]["GR4"] = json.loads(tc.read_text()) if tc.exists() else {"ok": False, "why": f"no {tc}"}
+    e1 = {X: e1_load(d) for X, d in E1_STORE.items()}
+    for X, d in E1_BESIDE.items():
+        if (d / "checkpoint-3300" / "metrics.json").exists():
+            e1[X] = e1_load(d)
+    e1["A44"] = e1_load(E / "e1_A44")
+    tabs, T = {}, {}
+    for k in SEEDS3:
+        tag = f"CT{k}"
+        ctl = e1["R43" if k == 44 else f"R{k}"]
+        tabs[k] = CT.read(REPO / TABLE[k][0], sha256=TABLE[k][1], n=3)
+        e1[tag] = e1_load(E / f"e1_{tag}")
+        res["gates"][f"GR0_{tag}"] = gr0(runs[tag], wdirs[tag], k, man44 if k == 44 else MANIFEST_SHA)
+        res["gates"][f"GR1_{tag}"] = gr1(e1[tag], e1["A42"])
+        res["gates"][f"GR2_{tag}"] = gr2_either(e1[tag], [e1["R42"], e1["R43"]] if k == 44 else [ctl])
+        res["gates"][f"GR3_{tag}"] = gr3(e1[tag], tabs[k]["id_depth"].numpy(), control=ctl)
+        res["gates"][f"E1_precision_{tag}"] = {"ok": e1[tag]["precision"] == "fp32" and "TITAN X" in str(e1[tag]["gpu"]),
+                                               "precision": e1[tag]["precision"], "gpu": e1[tag]["gpu"]}
+        T[k] = table(runs[tag])
+        res["counts"][tag] = counts_ok(runs[tag], k, T[k], table_train_shares(k))
+    res["gates"]["GA44"] = ga44(runs["A44"], wdirs["A44"])
+    res["gates"]["GR1_A44"] = gr1(e1["A44"], e1["A42"])
+    res["gates"]["GR2_A44"] = gr2_either(e1["A44"], [e1["A42"], e1["A43"]])
+    res["gates"]["E1_precision_A44"] = {"ok": e1["A44"]["precision"] == "fp32" and "TITAN X" in str(e1["A44"]["gpu"]),
+                                        "precision": e1["A44"]["precision"], "gpu": e1["A44"]["gpu"]}
+    sc = selfcheck_stored()
+    res["gates"]["GR5_GR6_and_stored"] = sc
+    gate_ok = all(v.get("ok", False) and all(v.get(c, True) for c in ("control_rolled_differs",
+                                                                       "control_other_metrics_fails",
+                                                                       "control_below_half"))
+                  for k, v in res["gates"].items() if k != "GR5_GR6_and_stored") and sc["ok"]
+    res["gates_pass"] = bool(gate_ok)
+    if not gate_ok:
+        (out / "read3.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
+        print("a gate of the three-seed read FAILED: nothing read past it;", out / "read3.json")
+        return 1
+    meas = {}
+    for X, rd in COMP_RUNS.items():
+        lg = logged(rd, 3300)
+        meas[X] = {"E1": e1[X]["e1"], "map3": map3(lg) if lg else float("nan")}
+    lg = logged(runs["A44"], 3300)
+    meas["A44"] = {"E1": e1["A44"]["e1"], "map3": map3(lg) if lg else float("nan")}
+    ct = {}
+    for k in SEEDS3:
+        lg = logged(runs[f"CT{k}"], 3300)
+        ct[k] = {"E1": e1[f"CT{k}"]["e1"], "map3": map3(lg) if lg else float("nan")}
+    gp = gaps3(meas)
+    res["measures"] = {"comparators": meas, "CT": {f"CT{k}": ct[k] for k in SEEDS3}, "gaps": gp}
+    cmp = {X: {m: compare3(ct, meas, gp, X, m) for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8")}
+    pair = {k: e1_paired(e1[f"CT{k}"], e1[f"A{k}"]) for k in SEEDS3}
+    delta = {k: pair[k]["diff"] for k in SEEDS3}
+    q = question3(delta, gp["E1"]["A"], cmp["A"]["E1"]["state"])
+    q["paired_ci95"] = {k: pair[k]["ci95"] for k in SEEDS3}
+    q["two_seed_gap_A"] = gp["E1"]["A_two_seed"]
+    res["verdict"]["question"] = q
+    res["verdict"]["comparisons"] = cmp
+    c1v = {f"{x}-{y}": c1(T[x], T[y]) for x, y in ((42, 43), (42, 44), (43, 44))}
+    c2v = {k: c2_run(T[k]) for k in SEEDS3}
+    res["verdict"]["C1"] = c1v
+    res["verdict"]["C2"] = c2v
+    res["verdict"]["router_variant"] = router_variant3(c1v, c2v, cmp)
+    res["verdict"]["all_runs_count"] = all(res["counts"][f"CT{k}"]["counts"] for k in SEEDS3)
+    res["verdict"]["two_seed_beside"] = two_seed_summary()
+    D = res["descriptive"]
+    D["paired_e1"] = {f"CT{k} - A{k}": e1_paired(e1[f"CT{k}"], e1[f"A{k}"]) for k in SEEDS3}
+    D["paired_e1"].update({f"CT{k} - {X}{k}": e1_paired(e1[f"CT{k}"], e1[f"{X}{k}"]) for k in (42, 43) for X in ("R", "V8")})
+    D["paired_e1"].update({f"CT{k} - V5": e1_paired(e1[f"CT{k}"], e1["V5"]) for k in SEEDS3})
+    D["paired_e1"]["A44 - A42"] = e1_paired(e1["A44"], e1["A42"])
+    D["paired_e1"]["A44 - A43"] = e1_paired(e1["A44"], e1["A43"])
+    phi = {}
+    for k in (42, 43):
+        rc = e1_paired(e1[f"R{k}"], e1[f"CT{k}"])["diff"]
+        ra = e1_paired(e1[f"R{k}"], e1[f"A{k}"])["diff"]
+        phi[k] = {"R_minus_CT": rc, "R_minus_A": ra, "phi": rc / ra if ra else float("nan"), "paired": True}
+    rbar = float(np.mean([e1["R42"]["e1"], e1["R43"]["e1"]]))
+    rc, ra = rbar - e1["CT44"]["e1"], rbar - e1["A44"]["e1"]
+    phi[44] = {"R_minus_CT": rc, "R_minus_A": ra, "phi": rc / ra if ra else float("nan"), "paired": False,
+               "R": "the mean of R42's and R43's pooled E1 (unpaired, §22.4)"}
+    D["phi"] = phi
+    D["per_modality_e1"] = {X: per_mod(e1[X]) for X in [f"CT{k}" for k in SEEDS3] + ["A42", "A43", "A44", "R42", "R43"]}
+    eqc = {}
+    for k in SEEDS3:
+        oc, oa = own_shares(e1[f"CT{k}"]), own_shares(e1[f"A{k}"])
+        diff = {m: oc[m]["mean"] - oa[m]["mean"] for m in oc if m in oa}
+        eqc[f"CT{k}"] = {"CT": oc, "A": oa, "mean_depth_diff": diff,
+                         "flag": any(abs(v) > EQ_COMPUTE for v in diff.values()),
+                         "body_mean_depth": {"CT": e1[f"CT{k}"]["metrics"]["modes"]["router"].get("mean_depth_body"),
+                                             "A": e1[f"A{k}"]["metrics"]["modes"]["router"].get("mean_depth_body")}}
+    D["equal_compute"] = eqc
+    D["training_load"] = {f"CT{k}": {w: win_shares(T[k], *windows()[w]) for w in ("plateau", "late", "anneal")}
+                          for k in SEEDS3}
+    D["training_table"] = {f"CT{k}": {w: win_table(T[k], *windows()[w]) for w in ("plateau", "late", "anneal")}
+                           for k in SEEDS3}
+    D["beside"] = {X: {"E1": e1[X]["e1"]} for X in ("U242", "U243", "HX990_42", "HX990_43") if X in e1}
+    for X in ("U242", "U243"):
+        lg = logged(COMP_RUNS[X], 3300)
+        if lg:
+            D["beside"][X]["map3"] = map3(lg)
+    (out / "read3.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
+    (out / "read3.md").write_text(report3(res) + "\n")
+    print(report3(res))
+    return 0
+
+
+def report3(res: dict) -> str:
+    q = res["verdict"]["question"]
+    cmp = res["verdict"]["comparisons"]
+    rv = res["verdict"]["router_variant"]
+    gp = res["measures"]["gaps"]
+    L = [f"# mor-codetable's three-seed read ({res['read_at']})", "",
+         f"Rule: {res['rule']}.", "",
+         f"## The question: {q['verdict']}", "",
+         f"gap_A (three seeds, the mean of the pairwise |A_i - A_j| on E1) = {q['gap_A']:.6f} (two-seed {q['two_seed_gap_A']:.6f}); "
+         f"mean delta = {q['mean_delta']:+.6f} ({'within' if q['mean_within'] else 'beyond'}); "
+         f"{q['n_within']} of 3 seeds within.", "",
+         "| seed | CT - A on E1 | paired 95% interval | within gap_A |", "|---|---|---|---|"]
+    for k in SEEDS3:
+        lo, hi = q["paired_ci95"][k]
+        L.append(f"| {k} | {q['delta'][k]:+.6f} | [{lo:+.6f}, {hi:+.6f}] | {'yes' if q['within'][k] else 'no'} |")
+    L += ["", "## The comparators (§22.3: mean and two of three; seed 44 against R's and V8's two-seed mean, unpaired)", "",
+          "| X | measure | d_42 | d_43 | d_44 | mean d | gap | state |", "|---|---|---|---|---|---|---|---|"]
+    for X in ("A", "R", "V5", "V8"):
+        for m in ("E1", "map3"):
+            c = cmp[X][m]
+            u = lambda k: " (unpaired)" if k in c["unpaired"] else ""
+            L.append(f"| {X} | {m} | {c['d'][42]:+.4f} | {c['d'][43]:+.4f} | {c['d'][44]:+.4f}{u(44)} | {c['mean_d']:+.4f} | "
+                     f"{c['gap']:.4f} | {c['state']} |")
+    L += ["", f"gaps: E1 {json.dumps({k: round(v, 6) for k, v in gp['E1'].items()})}; map3 "
+              f"{json.dumps({k: round(v, 6) for k, v in gp['map3'].items()})}", "",
+          "## §6.0 with three seeds (§22.4)", "",
+          f"C1 by pair: {rv['C1_pairs']} -> {rv['C1_verdict']} (strict, every pair: {rv['C1_strict_every_pair']}); "
+          f"C2: {rv['C2_verdict']}; over A: {rv['over_A']}; works: {rv['works']} (strict: {rv['works_strict']}); "
+          f"carries a claim: {rv['carries_claim']}.", ""]
+    tb = res["verdict"].get("two_seed_beside")
+    if tb:
+        L += [f"Beside, the two-seed read (§20): {tb['question']} (delta {tb['delta']}, gap {tb['gap_A']:.6f}); "
+              f"comparisons {tb['comparisons']}.", ""]
+    phi = res["descriptive"]["phi"]
+    L += ["## Descriptive", "",
+          "phi (CT's share of A's edge over R): " + "; ".join(
+              f"{k}: {phi[k]['phi']:.3f}{'' if phi[k]['paired'] else ' (R: two-seed mean, unpaired)'}" for k in SEEDS3), ""]
+    return "\n".join(L)
+
+
+def selftest3(out_dir: Path | None) -> int:
+    """The three-seed rule on planted values (§22.2's worked thresholds, the comparators' unpaired rows, the router
+    variant), each family with a control that a wrong rule (both or every seed instead of two of three) fails."""
+    res = []
+
+    def ck(name, ok, detail=None):
+        res.append({"check": name, "ok": bool(ok), "detail": detail})
+        print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail is not None else ""))
+
+    # gaps3 on planted A's: pairwise 0.010, 0.004, 0.006 -> 0.006667
+    meas = {"A42": {"E1": 5.650, "map3": 1.0}, "A43": {"E1": 5.660, "map3": 1.0}, "A44": {"E1": 5.654, "map3": 1.0},
+            "R42": {"E1": 5.70, "map3": 1.10}, "R43": {"E1": 5.72, "map3": 1.11}, "V842": {"E1": 5.60, "map3": 0.98},
+            "V843": {"E1": 5.61, "map3": 0.99}, "V5": {"E1": 5.69, "map3": 1.02}}
+    gp = gaps3(meas)
+    ck("gaps3: gap_A is the mean of the three pairwise distances (0.010, 0.004, 0.006 -> 0.006667)",
+       abs(gp["E1"]["A"] - 0.02 / 3) < 1e-12, gp["E1"]["A"])
+    ck("gaps3: V5's gap is the largest of A's, R's and V8's; the two-seed gap_A beside",
+       gp["E1"]["V5"] == max(gp["E1"]["A"], gp["E1"]["R"], gp["E1"]["V8"]) and abs(gp["E1"]["A_two_seed"] - 0.01) < 1e-12,
+       {k: round(v, 6) for k, v in gp["E1"].items()})
+    # question3 at §22.2's worked thresholds: delta_42 = +0.009228, delta_43 = -0.000008, g = 0.005020
+    d42, d43, g = 0.009228, -0.000008, 0.005020
+    thr = 3 * g - (d42 + d43)                                   # 0.005840: falls short above, not settled at or below
+    # at 4 decimals (§22.6) the mean is beyond only from g + 0.00005: falls short from delta_44 ~ 0.00599, not 0.00584
+    cases = [(0.0040, "CT reaches A"), (0.005020, "CT reaches A"), (0.0055, "not settled"), (round(thr, 6), "not settled"),
+             (0.0059, "not settled"), (0.0061, "CT falls short of A"), (0.0300, "CT falls short of A"),
+             (-0.0300, "CT reaches A")]
+    for d44, want in cases:
+        got = question3({42: d42, 43: d43, 44: d44}, g)["verdict"]
+        ck(f"question3 at g = {g}: delta_44 = {d44:+.6f} -> {want}", got == want, got)
+    ck("question3: 'CT gains over A' needs §22.3's E1 gain over A as well",
+       question3({42: -0.02, 43: -0.02, 44: -0.02}, g, "gain")["verdict"] == "CT gains over A"
+       and question3({42: -0.02, 43: -0.02, 44: -0.02}, g, "level")["verdict"] == "CT reaches A")
+    # the g >= delta_42 branch: seed 42 within; reaches iff delta_44 <= 3g - 0.009220, else not settled
+    g2 = 0.0100
+    t2 = 3 * g2 - (d42 + d43)
+    ck("question3, g >= delta_42: delta_44 = 0.0150 beyond, mean within -> reaches (two of three within)",
+       question3({42: d42, 43: d43, 44: 0.0150}, g2)["verdict"] == "CT reaches A", round(t2, 6))
+    ck("question3, g >= delta_42: delta_44 above 3g - 0.009220 -> not settled",
+       question3({42: d42, 43: d43, 44: round(t2 + 0.0002, 6)}, g2)["verdict"] == "not settled")
+    ck("question3: two beyond and the mean within -> not settled",
+       question3({42: 0.0060, 43: 0.0060, 44: -0.0100}, g)["verdict"] == "not settled")
+    ck("question3: rounding at 4 decimals (delta 0.00504 at g 0.00500 is within)",
+       question3({42: 0.00504, 43: 0.00504, 44: 0.00504}, 0.00500)["n_within"] == 3)
+
+    def both_rule(delta, gap):                                  # control: §6's two-seed "all" rule applied to three
+        w = [r4(delta[k] - gap) <= 0 for k in SEEDS3]
+        return "CT reaches A" if all(w) else "CT falls short of A" if not any(w) else "not settled"
+    wrong = [d44 for d44, want in cases if both_rule({42: d42, 43: d43, 44: d44}, g) != want]
+    ck("question3 control: §6's 'every seed' rule applied to three seeds misses planted cases", len(wrong) > 0, wrong)
+    # compare3: CT gains over A on two of three with the mean beyond the gap; seed 44 unpaired for R and V8
+    ctv = {42: {"E1": 5.640, "map3": 1.0}, 43: {"E1": 5.645, "map3": 1.0}, 44: {"E1": 5.650, "map3": 1.0}}
+    c = compare3(ctv, meas, gp, "A", "E1")
+    ck("compare3 vs A: d = (-0.010, -0.015, -0.004), mean -0.00967 < -g (0.00667): gain, two of three", c["state"] == "gain",
+       (c["d"], round(c["gap"], 6), c["n_gain"]))
+    cr = compare3(ctv, meas, gp, "R", "E1")
+    ck("compare3 vs R: seed 44 against R's two-seed mean, marked unpaired",
+       cr["unpaired"] == [44] and abs(cr["d"][44] - (5.650 - 5.71)) < 1e-12, cr["d"])
+    cv5 = compare3(ctv, meas, gp, "V5", "E1")
+    ck("compare3 vs V5: every seed against V5's one seed, none marked unpaired", cv5["unpaired"] == []
+       and all(abs(cv5["d"][k] - (ctv[k]["E1"] - 5.69)) < 1e-12 for k in SEEDS3))
+    cb = compare3({42: {"E1": 5.658, "map3": 1}, 43: {"E1": 5.668, "map3": 1}, 44: {"E1": 5.634, "map3": 1}}, meas, gp, "A", "E1")
+    ck("compare3: d = (+0.008, +0.008, -0.020), two of three behind but the mean within the gap -> level", cb["state"] == "level",
+       (cb["d"], round(cb["mean_d"], 5), cb["n_behind"]))
+    # router_variant3
+    c1v = {"42-43": {"passes": False}, "42-44": {"passes": True}, "43-44": {"passes": False}}
+    c2v = {k: {"stable": True} for k in SEEDS3}
+    cm = {"A": {"E1": {"state": "gain"}, "map3": {"state": "level"}}, "R": {"E1": {"state": "gain"}, "map3": {"state": "level"}},
+          "V5": {"E1": {"state": "level"}, "map3": {"state": "level"}}, "V8": {"E1": {"state": "level"}, "map3": {"state": "level"}}}
+    rv = router_variant3(c1v, c2v, cm)
+    ck("router_variant3: C1 on one pair, C2 on all, a gain over A without behind -> works; strict reading does not",
+       rv["works"] and not rv["works_strict"] and rv["carries_claim"], rv)
+    cm2 = {**cm, "A": {"E1": {"state": "gain"}, "map3": {"state": "behind"}}}
+    ck("router_variant3 control: a gain over A on E1 while behind on map3 does not work",
+       not router_variant3(c1v, c2v, cm2)["works"])
+    ck("router_variant3 control: C1 failing on every pair does not work",
+       not router_variant3({p: {"passes": False} for p in c1v}, c2v, cm)["works"])
+    ok = all(c["ok"] for c in res)
+    print(f"selftest3: {sum(c['ok'] for c in res)} of {len(res)} pass")
+    if out_dir is not None:
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        (Path(out_dir) / "selftest3.json").write_text(json.dumps({"when": time.strftime("%F %T %Z"), "ok": ok,
+                                                                  "checks": res}, indent=1, default=str) + "\n")
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -751,11 +1179,22 @@ def main() -> int:
     r.add_argument("--weights", required=True)
     r.add_argument("--e1", required=True)
     r.add_argument("--out", required=True)
+    s3 = sub.add_parser("selftest3")
+    s3.add_argument("--out", type=Path, default=None)
+    r3 = sub.add_parser("read3")
+    r3.add_argument("--runs", required=True)
+    r3.add_argument("--weights", required=True)
+    r3.add_argument("--e1", required=True)
+    r3.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.cmd == "selftest":
         return selftest(a.out)
+    if a.cmd == "selftest3":
+        return selftest3(a.out)
     if a.cmd == "treecheck":
         return treecheck(a)
+    if a.cmd == "read3":
+        return read3(a)
     return read(a)
 
 

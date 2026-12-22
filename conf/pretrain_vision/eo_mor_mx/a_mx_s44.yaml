@@ -1,0 +1,13 @@
+# @package _global_
+#
+# ARM A-mx, seed 44 (mor-codetable's third seed, 2026-12-22: A44, then CT44 at A44's E1 load). The diff from a_mx IN
+# FULL: seed 44, and thread1.replay.record null, as a_mx_s43.yaml. The seed moves the init, the replay's draws and every
+# task's order and views, as seed 43 did; the data record depends on the seed alone (A42's = R42's, A43's = R43's).
+defaults:
+  - a_mx
+  - _self_
+
+seed: 44
+thread1:
+  replay:
+    record: null
