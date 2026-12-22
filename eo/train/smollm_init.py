@@ -22,13 +22,18 @@ The checks reuse clevr_init's tensor checks. The function check's reference is
 `transformers.LlamaForCausalLM`, the released class, loaded from the pinned files with
 the dropped layer cut out of its module list. Our model is built by the repo's own
 `model/base_model/modeling_llama.py`, so the check also proves the two classes agree.
+
+A second source since 2026-12-22 (Paper C, C16.3): SmolLM-360M, whose shape is T360's (32 x 960).
+Its arm has all 32 layers, so nothing is dropped and the layer map is the identity. `MODELS` names
+both sources; every function defaults to the 135M, whose conversions are unchanged.
 """
 from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 import torch
 
@@ -50,22 +55,42 @@ ARCH_KEYS = ("hidden_size", "intermediate_size", "num_attention_heads", "num_key
              "hidden_act", "rms_norm_eps", "rope_theta", "rope_scaling", "attention_bias",
              "mlp_bias", "tie_word_embeddings", "head_dim")
 
+
+@dataclass(frozen=True)
+class Source:
+    """One released SmolLM: the pinned files, its depth, and the layer its arm drops (None: none)."""
+    name: str
+    repo: str
+    revision: str
+    weights_sha256: str        # model.safetensors; equals Hugging Face's LFS sha256
+    layers: int
+    dropped: Optional[int]
+
+
+MODELS = {
+    "135m": Source("SmolLM-135M", SMOLLM_REPO, SMOLLM_REVISION, SMOLLM_WEIGHTS_SHA256, SOURCE_LAYERS, DROPPED_LAYER),
+    # Downloaded 2026-12-22; the sha256 equals the Hub's LFS record at this revision.
+    "360m": Source("SmolLM-360M", "HuggingFaceTB/SmolLM-360M", "59f7ef243ee09a72cbc14cb054393a3e3b771d41",
+                   "e91f05d8506ee5efbd8c0fbfc1799c49af2b2f2cce824bc2d801d5af2a716cc2", 32, None),
+}
+
 _LAYER = re.compile(r"^model\.layers\.(\d+)\.(.+)$")
 
 
-def load_smollm(src: Path) -> Dict:
-    """The pinned SmolLM-135M: state (fp32 storage), config. Refuses anything else."""
+def load_smollm(src: Path, model: str = "135m") -> Dict:
+    """The pinned SmolLM (`MODELS[model]`): state (fp32 storage), config. Refuses anything else."""
     from safetensors.torch import load_file
+    S = MODELS[model]
     wf = src / "model.safetensors"
     got = C.sha256(wf)
-    if got != SMOLLM_WEIGHTS_SHA256:
-        raise RuntimeError(f"{wf} hashes to {got}, not the pinned {SMOLLM_REPO}@{SMOLLM_REVISION[:8]}")
+    if got != S.weights_sha256:
+        raise RuntimeError(f"{wf} hashes to {got}, not the pinned {S.repo}@{S.revision[:8]}")
     config = json.loads((src / "config.json").read_text())
-    if int(config["num_hidden_layers"]) != SOURCE_LAYERS:
-        raise RuntimeError(f"{src}: {config['num_hidden_layers']} layers, expected {SOURCE_LAYERS}")
+    if int(config["num_hidden_layers"]) != S.layers:
+        raise RuntimeError(f"{src}: {config['num_hidden_layers']} layers, expected {S.layers}")
     state = load_file(str(wf), device="cpu")
     if C.HEAD_KEY in state:
-        raise RuntimeError("SmolLM-135M ships no lm_head.weight (tied); this file has one")
+        raise RuntimeError(f"{S.name} ships no lm_head.weight (tied); this file has one")
     return {"state": state, "config": config, "weights_sha256": got}
 
 
@@ -84,17 +109,20 @@ def check_architecture(src_config: Dict, model_config) -> Dict:
             "vocab": [src_config["vocab_size"], model_config.vocab_size], "passed": not diff}
 
 
-def layer_map(dropped: int, n_source: int = SOURCE_LAYERS) -> List[int]:
-    """Target layer i <- source layer layer_map[i]: every layer but `dropped`, in order."""
+def layer_map(dropped: Optional[int], n_source: int = SOURCE_LAYERS) -> List[int]:
+    """Target layer i <- source layer layer_map[i]: every layer but `dropped` (None: all), in order."""
+    if dropped is None:
+        return list(range(n_source))
     if not 0 <= dropped < n_source:
         raise ValueError(f"dropped layer {dropped} not in 0..{n_source - 1}")
     return [i for i in range(n_source) if i != dropped]
 
 
-def mapped_state(state: Dict[str, torch.Tensor], dropped: int) -> Dict[str, torch.Tensor]:
+def mapped_state(state: Dict[str, torch.Tensor], dropped: Optional[int],
+                 n_source: int = SOURCE_LAYERS) -> Dict[str, torch.Tensor]:
     """SmolLM's body under B10c's names: layers renumbered past the dropped one, the final norm
     as is, the embedding left out. The tensors are the source's own (no copy, no cast)."""
-    src_of = {t: s for t, s in enumerate(layer_map(dropped))}
+    src_of = {t: s for t, s in enumerate(layer_map(dropped, n_source))}
     by_layer: Dict[int, Dict[str, torch.Tensor]] = {}
     out = {}
     for k, t in state.items():
@@ -103,22 +131,32 @@ def mapped_state(state: Dict[str, torch.Tensor], dropped: int) -> Dict[str, torc
             by_layer.setdefault(int(m[1]), {})[m[2]] = t
         elif k not in C.EMBED_KEYS:
             out[k] = t
-    if sorted(by_layer) != list(range(SOURCE_LAYERS)):
-        raise RuntimeError(f"source layers {sorted(by_layer)[:3]}..: expected 0..{SOURCE_LAYERS - 1}")
+    if sorted(by_layer) != list(range(n_source)):
+        raise RuntimeError(f"source layers {sorted(by_layer)[:3]}..: expected 0..{n_source - 1}")
     for t, s in src_of.items():
         for rest, tensor in by_layer[s].items():
             out[f"model.layers.{t}.{rest}"] = tensor
     return out
 
 
-def reference(src: Path, dropped: int):
-    """SmolLM-135M in transformers' own LlamaForCausalLM, fp32 on CPU, with layer `dropped` cut
+def swapped_layers(body: Dict[str, torch.Tensor], i: int, j: int) -> Dict[str, torch.Tensor]:
+    """A mapped body with layers i and j exchanged: the wrong-order control for a source that drops none."""
+    swap = {i: j, j: i}
+    out = {}
+    for k, t in body.items():
+        m = _LAYER.match(k)
+        out[f"model.layers.{swap.get(int(m[1]), int(m[1]))}.{m[2]}" if m else k] = t
+    return out
+
+
+def reference(src: Path, dropped: Optional[int]):
+    """SmolLM in transformers' own LlamaForCausalLM, fp32 on CPU, with layer `dropped` cut
     out of its module list: the function check's reference. Independent of mapped_state."""
     import transformers
     m = transformers.LlamaForCausalLM.from_pretrained(
         str(src), torch_dtype=torch.float32, attn_implementation="sdpa", local_files_only=True)
     if dropped is not None:
-        keep = layer_map(dropped)
+        keep = layer_map(dropped, len(m.model.layers))
         m.model.layers = torch.nn.ModuleList([m.model.layers[i] for i in keep])
         m.config.num_hidden_layers = len(keep)
     return m.eval()

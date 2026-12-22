@@ -1,0 +1,27 @@
+# @package _global_
+#
+# ARM B360L-tr-x10-NC, STAGE 1 (Paper C, C16.3; written 2026-12-22): B10cL-tr-x10-NC's stage 1 at the SmolLM-360M
+# shape. The embedding warm-up under SmolLM-360M's FROZEN body (all 32 layers), Coords-free, on the train split.
+#
+# ┌── THE DIFF FROM ITS 152M PARENT (arm_b10cltrxnc_stage1), IN FULL ───────────────────────────────────┐
+# │   model_config                  576/29/9/3/1536 -> 960/32/15/5/2560 (SmolLM-360M's, T360's)          │
+# │   pretrain_init.conversion      .../smollm_init/b10c_nc_v1 -> .../smollm_init/b360_nc_v1             │
+# │ Restated, equal to the parent: precision bf16.                                                      │
+# │ Nothing else: 330 steps at batch 256 (16 x 16), warmup 16, constant LR 3e-3, save 165, eval 33.     │
+# └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+#
+#   launch (RCP, one lts4 A100): /data/enric/rcp_n6/c16/c163/ (the C16.3 kit)
+defaults:
+  - arm_b10cltrxnc_stage1
+  - _self_
+
+model_config:
+  hidden_size: 960
+  intermediate_size: 2560
+  num_hidden_layers: 32
+  num_attention_heads: 15
+  num_key_value_heads: 5
+precision: bf16
+
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/weights/smollm_init/b360_nc_v1/smollm_body

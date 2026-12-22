@@ -7,6 +7,12 @@ convert_clevr_init.py (2026-10-28; design: eo/train/smollm_init.py).
         --arm-config eo_terramesh/arm_b10c_vanilla \\
         --out /data/enric/weights/smollm_init/b10c_v1
 
+SmolLM-360M, for the 360M arms (2026-12-22, Paper C C16.3), which keep all 32 layers:
+    ... convert_smollm_init.py --model 360m --source /data/enric/weights/smollm_360m/<revision> \\
+        --arm-config eo_terramesh/arm_b360ltrxnc_vanilla --out /data/enric/weights/smollm_init/b360_nc_v1
+There the "another layer dropped" control becomes two layers swapped, and "the reference with all 30
+layers" becomes the reference with one layer cut.
+
 Writes, under --out:
   smollm_body/           SmolLM's body (29 of 30 layers) + B10c's seeded fresh embedding,
                          model.safetensors + conversion.json
@@ -83,22 +89,29 @@ def main():
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--seed", type=int, default=42, help="B10c's seed: the fresh embedding's build")
     ap.add_argument("--shuffle-seed", type=int, default=0)
-    ap.add_argument("--drop-layer", type=int, default=S.DROPPED_LAYER)
+    ap.add_argument("--model", choices=sorted(S.MODELS), default="135m")
+    ap.add_argument("--drop-layer", type=int, default=None, help="default: the source's own (360m drops none)")
     a = ap.parse_args()
+    M = S.MODELS[a.model]
     if a.drop_layer is None:
-        sys.exit("no layer to drop: pass --drop-layer or set smollm_init.DROPPED_LAYER")
+        a.drop_layer = M.dropped
+    cut = a.drop_layer is not None
     if a.out.exists() and any(a.out.iterdir()):
         sys.exit(f"{a.out} exists and is not empty")
-    other = 29 if a.drop_layer != 29 else 28        # the control's wrong layer
+    # the wrong-layers control: another layer dropped, or two layers swapped when none is
+    last = M.layers - 1
+    other = (last if a.drop_layer != last else last - 1) if cut else None
+    wrong_name = f"layer_{other}_dropped" if cut else "layers_10_11_swapped"
+    kept = f"layer_{a.drop_layer}_dropped" if cut else "no_layer_dropped"
 
     print(f"loading {a.source}")
-    src = S.load_smollm(a.source)
+    src = S.load_smollm(a.source, a.model)
     state = src["state"]
-    body = S.mapped_state(state, a.drop_layer)
+    body = S.mapped_state(state, a.drop_layer, M.layers)
 
     target, cfg = build(a.arm_config, a.seed)
     if cfg.recursive.get("enable") or cfg.get("mor", {}).get("enable"):
-        sys.exit(f"{a.arm_config} is not a vanilla arm: the body only fits 29 unshared layers")
+        sys.exit(f"{a.arm_config} is not a vanilla arm: the body only fits unshared layers")
     X.assert_tied(target)
     vocab = int(target.config.vocab_size)
     # The arm's own registry: eo_vocab, or eo_vocab_nc for a Coords-free arm (multimodal.vocab: nc, 2026-11-14).
@@ -132,7 +145,7 @@ def main():
         X.assert_tied(m)
         models[v] = m.eval()
     wrong = copy.deepcopy(target)
-    C.install_body(wrong, S.mapped_state(state, other))
+    C.install_body(wrong, S.mapped_state(state, other, M.layers) if cut else S.swapped_layers(body, 10, 11))
     wrong.eval()
     del target
 
@@ -145,21 +158,28 @@ def main():
     checks = {v: {"architecture": arch} for v in VARIANTS}
     controls = {v: {} for v in VARIANTS}
 
-    print(f"body identity / function ({PRETRAINED}), layer {a.drop_layer} dropped")
+    print(f"body identity / function ({PRETRAINED}), {kept}")
     checks[PRETRAINED]["body_identity"] = C.check_body_identity(models[PRETRAINED], body)
     controls[PRETRAINED]["body_identity:shuffled_body"] = fired(C.check_body_identity(models[SHUFFLED], body))
     controls[PRETRAINED]["body_identity:untrained_body"] = fired(C.check_body_identity(scratch, body))
-    controls[PRETRAINED][f"body_identity:layer_{other}_dropped"] = fired(C.check_body_identity(wrong, body))
+    controls[PRETRAINED][f"body_identity:{wrong_name}"] = fired(C.check_body_identity(wrong, body))
     checks[PRETRAINED]["function"] = C.check_function(ref, models[PRETRAINED], x, pos)
     controls[PRETRAINED]["function:shuffled_body"] = fired(C.check_function(ref, models[SHUFFLED], x, pos))
-    controls[PRETRAINED][f"function:layer_{other}_dropped"] = fired(C.check_function(ref, wrong, x, pos))
+    controls[PRETRAINED][f"function:{wrong_name}"] = fired(C.check_function(ref, wrong, x, pos))
     rope = rope_control(models[PRETRAINED])
     rc = fired(C.check_function(ref, rope, x, pos))
     rc["tensor_check_passed_anyway"] = C.check_body_identity(rope, body)["passed"]
     controls[PRETRAINED]["function:rope_theta_x10"] = rc
     del rope, wrong
     full = S.reference(a.source, None)
-    controls[PRETRAINED]["function:reference_all_30_layers"] = fired(C.check_function(full, models[PRETRAINED], x, pos))
+    if cut:
+        controls[PRETRAINED][f"function:reference_all_{M.layers}_layers"] = fired(
+            C.check_function(full, models[PRETRAINED], x, pos))
+    else:
+        short = S.reference(a.source, 10)
+        controls[PRETRAINED]["function:reference_layer_10_cut"] = fired(
+            C.check_function(short, models[PRETRAINED], x, pos))
+        del short
 
     print("source is an LM (text loss)")
     lm_ids = S.text_ids(a.source, [REPO / p for p in TEXT], seq_len=1024, n_seq=4)
@@ -168,14 +188,14 @@ def main():
     C.install_body(shuf_lm, C.body_state(body, SHUFFLED, a.shuffle_seed))
     loss_shuf = S.text_loss(shuf_lm, lm_ids)
     del shuf_lm, full
-    lm = {"text": list(TEXT), "tokens": int(lm_ids.numel()), "loss_all_30_layers": loss_full,
-          f"loss_layer_{a.drop_layer}_dropped": loss_cut, "uniform": float(torch.log(torch.tensor(float(n_text)))),
+    lm = {"text": list(TEXT), "tokens": int(lm_ids.numel()), f"loss_all_{M.layers}_layers": loss_full,
+          f"loss_{kept}": loss_cut, "uniform": float(torch.log(torch.tensor(float(n_text)))),
           "passed": loss_full < LM_LOSS_MAX and loss_cut < loss_full + CUT_LOSS_MAX_RISE}
     lm_ctl = {"loss_shuffled_body": loss_shuf, "fired": not (loss_shuf < LM_LOSS_MAX)}
     for v in VARIANTS:
         checks[v]["source_is_an_lm"] = lm
         controls[v]["source_is_an_lm:shuffled_body"] = lm_ctl
-    print(f"  text loss: all 30 layers {loss_full:.3f}, layer {a.drop_layer} cut {loss_cut:.3f}, "
+    print(f"  text loss: all {M.layers} layers {loss_full:.3f}, {kept} {loss_cut:.3f}, "
           f"shuffled body {loss_shuf:.3f} (uniform {lm['uniform']:.2f})")
 
     print(f"body permutation ({SHUFFLED})")
@@ -251,7 +271,7 @@ def main():
         wf = d / "model.safetensors"
         doc = {
             "variant": v,
-            "source": {"repo": S.SMOLLM_REPO, "revision": S.SMOLLM_REVISION, "path": str(a.source),
+            "source": {"repo": M.repo, "revision": M.revision, "path": str(a.source),
                        "weights_sha256": src["weights_sha256"], "global_step": None,
                        "name_or_path": src["config"].get("_name_or_path")},
             "arm_config": a.arm_config,
@@ -259,8 +279,9 @@ def main():
             "vocab_size": vocab,
             "vocab_layout": layout,
             "dropped_layer": a.drop_layer,
-            "layer_map": S.layer_map(a.drop_layer),
-            "carried_over": f"body (29 of 30 layers, layer {a.drop_layer} dropped, + final norm), " + (
+            "layer_map": S.layer_map(a.drop_layer, M.layers),
+            "carried_over": (f"body ({M.layers - 1} of {M.layers} layers, layer {a.drop_layer} dropped, + final norm), " if cut
+                             else f"body (all {M.layers} layers, + final norm), ") + (
                 "as trained" if v == PRETRAINED else f"each tensor permuted, shuffle seed {a.shuffle_seed}"),
             "embedding": {"how": "B10c's own build (load_model_from_config), seeded; nothing from SmolLM",
                           "seed": a.seed, "init_std": init_std,
