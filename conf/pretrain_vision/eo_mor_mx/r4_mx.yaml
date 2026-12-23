@@ -1,0 +1,16 @@
+# @package _global_
+#
+# ARM R4-mx: the random router on the mixture with FOUR recursions, seed 42 (2026-12-23). Every position's depth is drawn
+# evenly from 1..4 at every forward. The diff from r_mx IN FULL:
+#   * recursive.num_recursion 3 -> 4
+#   * model_config.num_hidden_layers 11 -> 14 (1 + 3 x 4 + 1: base_depth stays 3, so the unique layers 1 + 3 + 1 and the
+#     parameters are r_mx's)
+# Gate: eo/scripts/verify_four_depths.py.
+defaults:
+  - r_mx
+  - _self_
+
+model_config:
+  num_hidden_layers: 14
+recursive:
+  num_recursion: 4

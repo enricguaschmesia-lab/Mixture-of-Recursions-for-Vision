@@ -1,0 +1,14 @@
+# @package _global_
+#
+# ARM HXNP4-mx: hxnp_mx (a fresh dense router warm-started from a random-router checkpoint-990, the compute price held at
+# exactly 0) with FOUR recursions, seed 42 (2026-12-23). Its source is r4_mx's checkpoint-990. The diff from hxnp_mx IN
+# FULL: recursive.num_recursion 4, model_config.num_hidden_layers 14 (as r4_mx). The compute target (2.0) is inert: both
+# gains are 0. Gate: eo/scripts/verify_four_depths.py.
+defaults:
+  - hxnp_mx
+  - _self_
+
+model_config:
+  num_hidden_layers: 14
+recursive:
+  num_recursion: 4

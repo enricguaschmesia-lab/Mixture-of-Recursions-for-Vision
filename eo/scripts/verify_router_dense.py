@@ -284,7 +284,7 @@ def rd2():
         d = float((lg - plain).abs().max())
         ok &= d <= 1e-5 and torch.equal(top, top0) and ctx["rows"].numel() == int(ex.sum())
         det[s] = {"max_abs_logit_diff": d, "same_depths": bool(torch.equal(top, top0)), "explored": int(ex.sum()),
-                  "routed_shares": torch.bincount(top.flatten(), minlength=3).tolist()}
+                  "routed_shares": torch.bincount(top.flatten(), minlength=mor_layer(m).num_recursion).tolist()}
         lg2, _, _ = train_forward(m, mb, ex, hide=False)
         ctl = max(ctl, float((lg2 - plain).abs().max()))
     record("RD2_realised_is_plain", ok, det)
@@ -305,15 +305,16 @@ def rd3():
         _, _, ctx_v = train_forward(m, mb, ex, hide=False)
         lp_vis = scored(m, ctx_v, mb)
         rt = ctx["top"]
+        Nr = int(lay.num_recursion)      # 3 for every arm to 2026-12-22; the four-depth arms have 4
         pick = []
-        for d in range(3):
+        for d in range(Nr):
             at = torch.nonzero(rt == d).flatten().tolist()
             pick += at[:2]
         rows = []
         for i in pick:
             b, t = int(ctx["rows"][i]), int(ctx["cols"][i])
             real = ce_at(lg, mb["labels"], b, t)
-            for d in range(3):
+            for d in range(Nr):
                 inner = lay.mor_router
                 lay.mor_router = Force(inner, b, t, d)
                 try:
@@ -330,7 +331,7 @@ def rd3():
                 rows.append({"b": b, "t": t, "routed": int(rt[i]) + 1, "exit": d + 1, "forced_ce": round(ref, 6),
                              "exit_ce": round(-float(lp[i, d]), 6), "realised_ce": round(real, 6) if d == int(rt[i]) else None})
         det[s] = rows
-    ok = worst <= 2e-5 and n_chk >= 18
+    ok = worst <= 2e-5 and n_chk >= 6 * int(lay.num_recursion)
     record("RD3_exits_are_forced_depths", ok, {"max_abs": worst, "n": n_chk, **det})
     record("RD3_exits_are_forced_depths", ctl_self <= 2e-5, {"own_key_realised_max_abs": ctl_self}, control=True)
     record("RD3_exits_are_forced_depths", ctl_vis <= 2e-5, {"explored_visible_max_abs": ctl_vis}, control=True)

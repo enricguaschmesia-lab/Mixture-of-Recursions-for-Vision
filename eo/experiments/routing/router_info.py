@@ -143,7 +143,10 @@ def cmd_capture(a):
     from eo.eval import teacher_forced as TF
     from eo.generate import conditional as G
 
-    run_dir, conf, kind = MODELS[a.model]
+    if a.run_dir:                 # a random router of another number of depths (mor-warmup, four depths, 2026-12-23)
+        run_dir, conf, kind = a.run_dir, a.config, "rand"
+    else:
+        run_dir, conf, kind = MODELS[a.model]
     ck = int(a.ckpt)              # mor-warmup (plan 6.1.4.10, DC): another save of the same run; rows stay Read-1's
     d_out = OUT / (f"{a.model}_{a.set}" + (f"_ck{ck}" if ck != CKPT else "") + (f"_smoke{a.smoke}" if a.smoke else ""))
     if (d_out / "capture.json").exists():
@@ -159,6 +162,9 @@ def cmd_capture(a):
     layer = TF.find_mor_layers(model)[0]
     assert (kind == "learned") == hasattr(layer, "mor_router")
     assert (kind == "table") == (getattr(layer, "eo_table", None) is not None)
+    depths = range(1, a.depths + 1)
+    if len(layer.block_list) != a.depths:
+        raise SystemExit(f"{conf}: the shared block has {len(layer.block_list)} passes, --depths says {a.depths}")
     b0, b1 = layer.block_list[0], layer.block_list[1]
     assert b0[-1] is not b1[-1]
     att0_mod, att1_mod = model.model.layers[0].self_attn, b0[-1].self_attn
@@ -261,7 +267,7 @@ def cmd_capture(a):
                att0_mod.register_forward_hook(attn_hook("a0"), with_kwargs=True),
                att1_mod.register_forward_hook(attn_hook("a1"), with_kwargs=True)]
 
-    passes = [(1, 0), (2, 0), (3, 0)] + ([(1, 1), (2, 1), (3, 1)] if kind == "rand" else [])
+    passes = [(d, 0) for d in depths] + ([(d, 1) for d in depths] if kind == "rand" else [])
     if kind == "learned" and a.set == "e1":
         passes.append((None, 0))                              # C3: the router's own routing
     D = model.config.hidden_size
@@ -1187,7 +1193,10 @@ def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
     c = sp.add_parser("capture")
-    c.add_argument("--model", choices=sorted(MODELS), required=True)
+    c.add_argument("--model", required=True, help=f"one of {sorted(MODELS)}, or any tag with --run-dir and --config")
+    c.add_argument("--run-dir", type=Path, default=None, help="a random router's run (with --config, --depths)")
+    c.add_argument("--config", default=None)
+    c.add_argument("--depths", type=int, default=3, help="force depth 1..this; must be the model's number of passes")
     c.add_argument("--set", choices=("e1", "pastis"), required=True)
     c.add_argument("--smoke", type=int, default=0)
     c.add_argument("--cpu", action="store_true")
@@ -1205,6 +1214,8 @@ def main():
     sp.add_parser("blockshare")
     a = ap.parse_args()
     if a.cmd == "capture":
+        if (a.run_dir is None) != (a.config is None) or (a.run_dir is None) != (a.model in MODELS):
+            ap.error(f"--model: one of {sorted(MODELS)}, or another tag with both --run-dir and --config")
         return cmd_capture(a)
     if a.cmd == "fit":
         return cmd_fit(a)

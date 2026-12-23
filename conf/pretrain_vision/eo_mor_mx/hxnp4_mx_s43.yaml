@@ -1,0 +1,11 @@
+# @package _global_
+#
+# ARM HXNP4-mx, seed 43. The diff from hxnp4_mx IN FULL: seed 43, thread1.replay.record null (as hxnp_mx_s43 from hxnp_mx).
+defaults:
+  - hxnp4_mx
+  - _self_
+
+seed: 43
+thread1:
+  replay:
+    record: null

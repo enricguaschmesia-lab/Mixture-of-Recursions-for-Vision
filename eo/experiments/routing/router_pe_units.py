@@ -126,8 +126,8 @@ def cmd_run(a):
             arrays[f"{s}_mapids"] = np.stack(mapids)
             meta["sets"][s] = {"rows": int(len(ce)), "microbatches": len(ds), "seconds": round(time.time() - ts),
                                "mean_ce": float(ce.mean()),
-                               "query_depth_share": [float((np.stack(dq) == k).mean()) for k in (1, 2, 3)],
-                               "source_depth_share": [float((np.stack(dsrc) == k).mean()) for k in (1, 2, 3)]}
+                               "query_depth_share": [float((np.stack(dq) == k).mean()) for k in range(1, int(layer.num_recursion) + 1)],
+                               "source_depth_share": [float((np.stack(dsrc) == k).mean()) for k in range(1, int(layer.num_recursion) + 1)]}
             print(tag, s, len(ce), "rows", meta["sets"][s]["seconds"], "s", f"{ce.mean():.6f}", flush=True)
     rc = 0
     if a.check:
@@ -166,7 +166,7 @@ def main():
     r.add_argument("--ckpt", type=int, required=True)
     r.add_argument("--out", required=True)
     r.add_argument("--sets", default=None)
-    r.add_argument("--force-depth", type=int, default=None, choices=(1, 2, 3))
+    r.add_argument("--force-depth", type=int, default=None, choices=(1, 2, 3, 4))
     r.add_argument("--check", action="store_true")
     r.add_argument("--override", action="append", help="a hydra override for the eval sets' config (a site's data roots)")
     d = sub.add_parser("read")
