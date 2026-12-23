@@ -4,16 +4,16 @@ which depth is best when every token is forced to one. CPU. The rule was written
 
     python eo/experiments/routing/mor_four_read.py selftest
     python eo/experiments/routing/mor_four_read.py source --run-dir <r4_mx run> [--depths 4] [--out <json>]      R4's shares, 1-990
-    python eo/experiments/routing/mor_four_read.py read --run-42 DIR --run-43 DIR [--forced DIR] --out <json>
+    python eo/experiments/routing/mor_four_read.py read --run-42 DIR --run-43 DIR [--forced DIR] [--depths 5 --four <json>] --out <json>
         --forced: captures <tag>_<e1|pastis>_ck<990|3300> of the random routers, tags R4_42 and R4_43 (router_info's format)
     python eo/experiments/routing/mor_four_read.py cells --cell NAME=DIR ... --out <json>      early tables, 1291-1390 only
 
 6a  one run's class from the body positions' shares (two decimals, equality passes nothing): one depth (d); two and three (each
     at least 0.10); past two; the split seen with three depths (S1GRD at one, the rest pooled at two); elsewhere. Its label:
-    as before, up, other
+    as before (one depth 2, the split), then up (S1GRD left out: at least 0.10 past two, at most 0.10 at one), else other
 6b  the two runs' labels           6c  the forced depths against two passes, margin 0.001 nats with 95% intervals over rows
 6d  the answer from both, 6c read at checkpoint 990           beside: each exit's loss in the router's first 100 updates
-`source` reads any number of depths; the classes and the answer are written for four and refuse another number.
+`source` reads any number of depths; the classes and the answers are written for four and for five (its own rule, --depths 5) and refuse others.
 """
 from __future__ import annotations
 
@@ -51,8 +51,11 @@ def need(shares, what, d=D4):
 # ================================================================================================ 6a, 6b
 def run_class(mods: dict) -> dict:
     """mods {modality: {n, shares}} -> the class, the pooled shares, the modalities' shares."""
+    D = len(next(iter(mods.values()))["shares"])
+    if D not in (4, 5):
+        raise ValueError(f"{D} depths: the classes are written for four and for five")
     for m, v in mods.items():
-        need(v["shares"], m)
+        need(v["shares"], m, D)
 
     def pooled(ms):
         c = sum(np.asarray(mods[m]["shares"], dtype=np.float64) * mods[m]["n"] for m in ms)
@@ -64,32 +67,47 @@ def run_class(mods: dict) -> dict:
         k = f"one depth ({d})"
     elif over(al[1] + al[2]) and min(round(float(x), 2) for x in al[1:3]) >= 0.10:
         k = "two and three"
-    elif over(al[2] + al[3]):
+    elif over(al[2:].sum()):
         k = "past two"
     elif SPLIT in mods and rest and over(mods[SPLIT]["shares"][0]) and over(pooled(rest)[1]):
         k = "slide-61 split"
+    elif D == 5 and over(al[1:].sum()) and round(float(al[1]), 2) >= 0.10 and round(float(al[2:].sum()), 2) >= 0.10:
+        k = "two and beyond"
     else:
         k = "elsewhere"
     each = all(over(max(v["shares"])) for v in mods.values())
     three = sorted(m for m, v in mods.items() if (over(v["shares"][2]) if each else round(float(v["shares"][2]), 2) >= 0.10))
-    label = ("as before" if k in ("one depth (2)", "slide-61 split") else
-             "up" if k in ("two and three", "past two", "one depth (3)", "one depth (4)") else "other")
-    return {"class": k, "label": label, "to_three": three, "how": ("by modality" if each else "within modalities") if k == "two and three" else None,
-            "shares": [round(float(x), 4) for x in al], "mean_passes": round(float((al * np.arange(1, D4 + 1)).sum()), 4),
+    no_s1 = pooled(rest) if rest else al                                        # the label leaves S1GRD out
+    deep, at1 = round(float(no_s1[2:].sum()), 2), round(float(no_s1[0]), 2)
+    label = "as before" if k in ("one depth (2)", "slide-61 split") else "up" if deep >= 0.10 and at1 <= 0.10 else "other"
+    used = {m: [d + 1 for d, x in enumerate(v["shares"]) if round(float(x), 2) >= 0.10] for m, v in mods.items()}
+    return {"class": k, "label": label, "at_the_middle": bool(D == 5 and over(no_s1[2])), "to_three": three, "used": used, "without_s1grd": {"past_two": deep, "one": at1}, "how": ("by modality" if each else "within modalities") if k in ("two and three", "two and beyond") or D == 5 else None,
+            "shares": [round(float(x), 4) for x in al], "mean_passes": round(float((al * np.arange(1, D + 1)).sum()), 4),
             "modalities": {m: [round(float(x), 4) for x in v["shares"]] for m, v in mods.items()}}
 
 
 def two_runs(a: dict, b: dict) -> dict:
     """6b from two run_class results. The runs are not paired by seed with the three-depth runs: the pair of outcomes is read."""
     ks, ls = sorted((a["class"], b["class"])), {a["label"], b["label"]}
+    D = len(a["shares"])
+    if len(b["shares"]) != D:
+        raise ValueError("the two runs have different numbers of depths")
+    nth = {4: "fourth", 5: "fourth and a fifth"}[D]
     if ls == {"as before"}:
-        t = {("one depth (2)",) * 2: "Offered a fourth depth, the router still gives nearly every token two passes.",
+        t = {("one depth (2)",) * 2: f"Offered a {nth} depth, the router still gives nearly every token two passes.",
              ("one depth (2)", "slide-61 split"): "One run splits off the radar, the other stays at two, as with three depths.",
              ("slide-61 split",) * 2: "Both runs split off the radar, as one of the two did with three depths."}[tuple(ks)]
         return {"reading": "as before", "text": t, "common_table": ks[0] == ks[1]}
     if ls == {"up"}:
-        same = a["class"] == b["class"] and (a["class"] != "two and three" or (a["how"], a["to_three"]) == (b["how"], b["to_three"]))
-        return {"reading": "up", "text": f"Two is not special: with a fourth depth, tokens go past two ({a['class']}; {b['class']})."
+        def name(x):
+            return x["class"] if x["class"] != "elsewhere" else "mixed depths: " + ", ".join(f"{m} at {'/'.join(map(str, v))}" for m, v in x["used"].items())
+        same = a["class"] == b["class"] and (a["class"] != "two and three" or (a["how"], a["to_three"]) == (b["how"], b["to_three"])) and (
+            (a["class"] != "elsewhere" and D == 4) or a["used"] == b["used"])
+        if a["at_the_middle"] and b["at_the_middle"]:
+            off = {q: x["used"][SPLIT] for q, x in (("first", a), ("second", b)) if SPLIT in x["used"] and x["used"][SPLIT] != [3]}
+            return {"reading": "at the middle", "text": "With five depths both routers give nearly every token three passes, the middle"
+                    + (f"; {SPLIT} is apart: {off}." if off else "."), "common_table": same}
+        return {"reading": "up", "text": f"Two is not special: with a {nth} depth, tokens go past two ({name(a)}; {name(b)})."
                 + ("" if same else " There is no common table."), "common_table": same}
     return {"reading": "differs, or other", "text": "Each run is described by modality" + (
         "; both at one speaks against the middle idea." if ks == ["one depth (1)"] * 2 else "."), "common_table": False}
@@ -114,9 +132,12 @@ def forced_unit(d: Path, depths: int = D4) -> dict:
 
 def forced_seed(g: dict, seed: int) -> dict:
     """One seed: the losses, each depth minus two with its interval, and what that is by the margin."""
-    n = g["n"].sum()
-    df = {d: N.boot_diff(g, d, 2, seed + d) for d in (1, 3, 4)}
-    return {"ce": {d: float(g[d].sum() / n) for d in (1, 2, 3, 4)}, "minus_two": df, "four_minus_three": N.boot_diff(g, 4, 3, seed + 7),
+    n, ds = g["n"].sum(), sorted(k for k in g if k != "n")
+    df = {d: N.boot_diff(g, d, 2, seed + d) for d in ds if d != 2}
+    ce = {d: float(g[d].sum() / n) for d in ds}
+    low = min(ce, key=ce.get)
+    lv = {d: N.boot_diff(g, d, low, seed + 10 + d) for d in ds if d != low}
+    return {"ce": ce, "minus_two": df, "lowest": low, "level_with_lowest": [d for d, v in lv.items() if -MARGIN < v["lo"] and v["hi"] < MARGIN], "four_minus_three": N.boot_diff(g, 4, 3, seed + 7),
             "better_than_two": [d for d, v in df.items() if v["mean"] <= -MARGIN and v["hi"] < 0],
             "level_with_two": [d for d, v in df.items() if -MARGIN < v["lo"] and v["hi"] < MARGIN],
             "no_gain": [d for d, v in df.items() if v["lo"] > -MARGIN]}
@@ -124,16 +145,19 @@ def forced_seed(g: dict, seed: int) -> dict:
 
 def forced_read(a: dict, b: dict) -> dict:
     A, B = set(a["better_than_two"]), set(b["better_than_two"])
-    if A & {3, 4} and B & {3, 4}:
+    ds = set(a["ce"])
+    if ds != set(b["ce"]):
+        raise ValueError("the two seeds have different depths")
+    if A - {1} and B - {1}:
         k = "moves up"
-    elif all(set(x["no_gain"]) == {1, 3, 4} for x in (a, b)):
+    elif all(set(x["no_gain"]) == ds - {2} for x in (a, b)):
         k = "does not move"
     elif A == B == {1}:
         k = "moves down"
     else:
         k = "not settled"
     return {"reading": k, "better": {"42": sorted(A), "43": sorted(B)},
-            "flattens_after_two": all({3, 4} <= set(x["level_with_two"]) for x in (a, b))}
+            "three_better_on_both": bool(3 in A and 3 in B), "flattens_after_two": all(ds - {1, 2} <= set(x["level_with_two"]) for x in (a, b))}
 
 
 def shift(u4: dict, u3: dict, seed: int) -> dict:
@@ -182,6 +206,35 @@ def answer(router: str, forced: str | None) -> str:
         (router, forced), "Not answered by four depths; both parts are described.")
 
 
+def answer_five(router: str, forced: str | None, three: bool = False) -> str:
+    """6d of the five-depth rule; `three`: depth three is among the better ones on both seeds."""
+    if forced is None:
+        return "waiting for the forced depths at 990"
+    if router == "at the middle":
+        if forced == "moves up" and three:
+            return ("With five depths the router goes to three, as it went to two with three depths. It follows the middle of the range, or the average "
+                    "depth it started from; these runs cannot separate them.")
+        if forced == "not settled":
+            return "The router goes to the middle, and the forced depths do not settle whether that is the better depth."
+        return "The router goes to the middle, and the forced depths do not ask for it at 990."
+    return {("up", "moves up"): "The router goes past two, but not to one common middle. The classes are described.",
+            ("up", "does not move"): "No support for either idea.",
+            ("as before", "does not move"): "Two stays two when three is the middle. The middle idea is not supported, in either of its meanings.",
+            ("as before", "moves up"): "The router stays at two although a deeper pass is better when forced. The middle idea is not supported for the "
+                                       "router. Why is not tested."}.get((router, forced), "Not answered by five depths; both parts are described.")
+
+
+def joint(r4: str, a4: str, r5: str, a5: str) -> str | None:
+    """The one sentence over four and five depths, or None. r: 6b's reading, a: 6d's answer."""
+    if any(a.startswith(("Not answered", "waiting", "no reading")) for a in (a4, a5)):
+        return None
+    return {("as before", "as before"): "The router keeps two passes whether three, four or five depths are possible.",
+            ("up", "at the middle"): "The depth moved with the range, twice.",
+            ("as before", "up"): "It moved only once two was no longer a middle depth.",
+            ("as before", "at the middle"): "It moved only once two was no longer a middle depth.",
+            ("up", "as before"): "The two do not agree."}.get((r4, r5))
+
+
 # ================================================================================================ the files
 def shares_file(run_dir: Path):
     """(header, steps, counts [T, streams x classes, D]) of any arm's depth_shares.jsonl (R4 has no router lines)."""
@@ -210,9 +263,9 @@ def source_read(run_dir: Path, depths: int = D4, last: int = SWITCH) -> dict:
             "counts": bool(full and np.abs(s - 1 / depths).max() <= 0.01)}
 
 
-def run_read(run_dir: Path) -> dict:
+def run_read(run_dir: Path, depths: int = D4) -> dict:
     L = H.load(run_dir)
-    need(L["counts"][0, 0, 0], str(run_dir))
+    need(L["counts"][0, 0, 0], str(run_dir), depths)
     pz, dc = N.price_zero(L), H.dense_check(L)
     st = [int(x) for x in L["steps"]]
     out = {"run": Path(run_dir).name, "price": pz, "dense_check": dc, "lines_complete": st == list(range(SWITCH + 1, LAST + 1)),
@@ -224,7 +277,7 @@ def run_read(run_dir: Path) -> dict:
 
 
 def cmd_read(a) -> int:
-    r = {s: run_read(d) for s, d in (("42", a.run_42), ("43", a.run_43))}
+    r = {s: run_read(d, a.depths) for s, d in (("42", a.run_42), ("43", a.run_43))}
     if not all(x["checks_pass"] for x in r.values()):
         print("a run does not pass its checks: no reading;", {s: x["checks_pass"] for s, x in r.items()})
     rt = two_runs(*(r[s]["classes"]["anneal"] for s in ("42", "43")))
@@ -232,10 +285,10 @@ def cmd_read(a) -> int:
     if a.forced:
         for st in ("e1", "pastis"):
             for ck in (SWITCH, LAST):
-                ds = [a.forced / f"R4_{s}_{st}_ck{ck}" for s in ("42", "43")]
+                ds = [a.forced / f"R{a.depths}_{s}_{st}{'' if ck == LAST else f'_ck{ck}'}" for s in ("42", "43")]
                 if not all((d / "capture.json").exists() for d in ds):
                     continue
-                us = [forced_unit(d) for d in ds]
+                us = [forced_unit(d, a.depths) for d in ds]
                 if any(u["checkpoint"] != ck for u in us):
                     raise SystemExit(f"{ds}: another checkpoint than {ck}")
                 x = [forced_seed(u["g"], 20261223 + 1000 * i + ck) for i, u in enumerate(us)]
@@ -245,7 +298,13 @@ def cmd_read(a) -> int:
                     sh[s] = shift(us[i], forced_unit(p, 3), 20261323 + 1000 * i + ck) if (p / "capture.json").exists() else None
                 res["forced"][f"{st}_{ck}"] = {"42": x[0], "43": x[1], **forced_read(*x), "shift_against_three_depths": sh}
     f = res["forced"].get(f"e1_{SWITCH}")
-    res["answer"] = answer(rt["reading"], f and f["reading"])
+    res["answer"] = (answer(rt["reading"], f and f["reading"]) if a.depths == 4 else
+                     answer_five(rt["reading"], f and f["reading"], bool(f and f["three_better_on_both"])))
+    if not all(x["checks_pass"] for x in r.values()):
+        res["answer"] = "no reading: a run does not pass its checks"
+    elif a.four:
+        q = json.loads(a.four.read_text())
+        res["four_and_five"] = joint(q["router"]["reading"], q["answer"], rt["reading"], res["answer"])
     res["went_to_the_leading_exit"] = {s: bool(r[s]["classes"]["anneal"]["class"] == f"one depth ({r[s]['first_100_updates']['leads']})")
                                        for s in r}
     a.out.parent.mkdir(parents=True, exist_ok=True)
@@ -306,13 +365,19 @@ def selftest() -> int:
     c = {"1": run_class(mods(rest=one)), "2": run_class(mods(rest=two)), "3": run_class(mods(rest=three)), "4": run_class(mods(rest=four)),
          "split": run_class(mods(rest=two, S1GRD=one)), "23a": run_class(mods(rest=two, NDVI=three, LULC=three)),
          "23b": run_class(mods(rest=three, NDVI=two)), "23w": run_class(mods(rest=[.02, .5, .46, .02])), "past": run_class(mods(rest=[.02, .02, .5, .46])),
-         "else": run_class(mods(rest=[.3, .3, .3, .1]))}
+         "else": run_class(mods(rest=[.3, .3, .3, .1])), "spread": run_class(mods(rest=[.02, .35, .33, .30])),
+         "s1off": run_class(mods(rest=three, S1GRD=one)), "s1only3": run_class(mods(rest=two, S1GRD=three))}
+    ck("6a the spread, and S1GRD at one with the rest at three, have no class name", (c["spread"]["class"], c["s1off"]["class"]), ("elsewhere", "elsewhere"))
+    ck("6a the edges: 0.10 past two is up, 0.09 is not; 0.11 at one is not", [run_class(mods(rest=x, S1GRD=one))["label"] for x in
+       ([.02, .88, .10, .0], [.03, .88, .09, .0], [.11, .59, .30, .0])], ["up", "other", "other"])
     ck("6b labels", {k: v["label"] for k, v in c.items()}, {"1": "other", "2": "as before", "3": "up", "4": "up", "split": "as before", "23a": "up",
-                                                            "23b": "up", "23w": "up", "past": "up", "else": "other"})
+                                                            "23b": "up", "23w": "up", "past": "up", "else": "other",
+                                                            "spread": "up", "s1off": "up", "s1only3": "other"})
     for (x, y), want in {("2", "2"): ("as before", True), ("split", "2"): ("as before", False), ("2", "split"): ("as before", False),
                          ("split", "split"): ("as before", True), ("3", "3"): ("up", True), ("3", "23a"): ("up", False), ("past", "past"): ("up", True),
                          ("23a", "23a"): ("up", True), ("23a", "23b"): ("up", False), ("23w", "23a"): ("up", False), ("2", "3"): ("differs, or other", False),
-                         ("1", "1"): ("differs, or other", False), ("else", "else"): ("differs, or other", False)}.items():
+                         ("1", "1"): ("differs, or other", False), ("else", "else"): ("differs, or other", False), ("spread", "spread"): ("up", True), ("s1off", "s1off"): ("up", True),
+                         ("spread", "s1off"): ("up", False), ("s1off", "3"): ("up", False), ("split", "s1off"): ("differs, or other", False)}.items():
         t = two_runs(c[x], c[y])
         ck(f"6b {x} and {y}", (t["reading"], t["common_table"]), want)
     ck("6b the split and two reads as with three depths", "as with three depths" in two_runs(c["split"], c["2"])["text"], True)
@@ -344,6 +409,41 @@ def selftest() -> int:
     ck("6d every row", all(answer(*k).startswith(v) for k, v in A.items()), True)
     ck("6d names no untested cause", any("cause" in answer(*k) for k in A), False)
     ck("6d waits for 990", answer("as before", None), "waiting for the forced depths at 990")
+
+    # five depths (the plan's section 12)
+    m5 = lambda k, S=None: run_class(mods(rest=[.96 if i == k else .01 for i in range(1, 6)], **({"S1GRD": [.96 if i == S else .01 for i in range(1, 6)]} if S else {})))  # noqa: E731
+    v = {"2": m5(2), "3": m5(3), "3s": m5(3, 1), "4": m5(4), "split": m5(2, 1), "wide": run_class(mods(rest=[.02, .3, .3, .2, .18])),
+         "past": run_class(mods(rest=[.02, .03, .35, .3, .3])), "23": run_class(mods(rest=[.02, .5, .45, .02, .01])), "1": m5(1)}
+    ck("five: labels", {k: x["label"] for k, x in v.items()}, {"2": "as before", "3": "up", "3s": "up", "4": "up", "split": "as before", "wide": "up", "past": "up",
+                                                               "23": "up", "1": "other"})
+    ck("five: classes", (v["wide"]["class"], v["past"]["class"], v["23"]["class"]), ("two and beyond", "past two", "two and three"))
+    ck("five: at the middle leaves S1GRD out", [k for k, x in v.items() if x["at_the_middle"]], ["3", "3s"])
+    for (x, y), want in {("3", "3"): "at the middle", ("3", "3s"): "at the middle", ("3", "4"): "up", ("wide", "wide"): "up", ("2", "split"): "as before",
+                         ("2", "3"): "differs, or other", ("1", "1"): "differs, or other"}.items():
+        ck(f"five: {x} and {y}", two_runs(v[x], v[y])["reading"], want)
+    ck("five: S1GRD apart is said", "S1GRD is apart" in two_runs(v["3"], v["3s"])["text"], True)
+    ck("five: four and five depths do not mix", refused(lambda: two_runs(v["3"], c["3"])), True)
+
+    def unit5(gs, own=2e-3, seed=0):
+        q = np.random.default_rng(seed)
+        e = q.normal(0, own, (5, 256))
+        e -= e.mean(1, keepdims=True)
+        b, n = 5 + q.normal(0, .3, 256), np.full(256, 1000.0)
+        return forced_seed({"n": n, **{d: n * (b + gs[d - 1] + e[d - 1]) for d in range(1, 6)}}, 40 + seed)
+    mid, flat5, five = unit5([.01, 0, -.003, -.0028, -.001]), unit5([.01, 0, .0004, .0005, .0006], seed=1), unit5([.01, 0, 0, 0, -.004], seed=2)
+    ck("five: 6c", [forced_read(x, y)["reading"] for x, y in ((mid, mid), (flat5, flat5), (mid, five), (mid, flat5))],
+       ["moves up", "does not move", "moves up", "not settled"])
+    ck("five: 6c three on both, the lowest, what is level with it", (forced_read(mid, mid)["three_better_on_both"], forced_read(mid, five)["three_better_on_both"],
+                                                                     mid["lowest"], mid["level_with_lowest"]), (True, False, 3, [4]))
+    ck("five: a gain at five alone stops 'does not move'", forced_read(flat5, unit5([.01, 0, .0004, .0005, -.0015], seed=3))["reading"], "not settled")
+    A5 = {("at the middle", "moves up", True): "With five depths the router goes to three", ("at the middle", "moves up", False): "The router goes to the middle, and the forced depths do not ask",
+          ("at the middle", "not settled", False): "The router goes to the middle, and the forced depths do not settle", ("at the middle", "does not move", False): "The router goes to the middle, and the forced depths do not ask",
+          ("up", "moves up", True): "The router goes past two", ("up", "does not move", False): "No support", ("as before", "does not move", False): "Two stays two",
+          ("as before", "moves up", True): "The router stays at two", ("as before", "not settled", False): "Not answered", ("differs, or other", "moves up", True): "Not answered"}
+    ck("five: 6d every row", [k for k, w in A5.items() if not answer_five(*k).startswith(w)], [])
+    ck("five: the joint sentence", [joint(*q) and joint(*q)[:12] for q in (("as before", "A", "as before", "T"), ("up", "T", "at the middle", "W"), ("as before", "A", "up", "T"),
+        ("up", "T", "as before", "T"), ("up", "T", "up", "T"), ("up", "Not answered", "at the middle", "W"), ("up", "T", "at the middle", "Not answered"))],
+       ["The router k", "The depth mo", "It moved onl", "The two do n", None, None, None])
 
     # the files: planted runs and captures through the same loaders, and three-depth files refused
     from eo.routing import mx_classes as MX
@@ -395,6 +495,7 @@ def selftest() -> int:
         ck("shift: equal gaps give zero", round(shift(u, u3, 1)["mean"], 9), 0.0)
         ck("shift: other rows refused", refused(lambda: shift(u, forced_unit(cap(t / "l", (1, 2, 3), off=1), 3), 1)), True)
         ck("source: five depths, asked for", source_read(write(t / "m", range(1, 991), [.2] * 5, router=False), 5)["counts"], True)
+        ck("capture: five depths, asked for", sorted(k for k in forced_unit(cap(t / "n", (1, 2, 3, 4, 5)), 5)["g"] if k != "n"), [1, 2, 3, 4, 5])
         ck("capture: three depths refused", refused(lambda: forced_unit(cap(t / "i", (1, 2, 3)))), True)
     print(f"selftest {sum(R)}/{len(R)}")
     return 0 if all(R) else 1
@@ -415,6 +516,8 @@ def main() -> int:
     r.add_argument("--run-42", type=Path, required=True)
     r.add_argument("--run-43", type=Path, required=True)
     r.add_argument("--forced", type=Path, default=None)
+    r.add_argument("--depths", type=int, default=D4, choices=(4, 5))
+    r.add_argument("--four", type=Path, default=None, help="with --depths 5: the four-depth reading's json, for the joint sentence")
     r.add_argument("--out", type=Path, required=True)
     a = ap.parse_args()
     if a.cmd == "selftest":
