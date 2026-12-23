@@ -130,23 +130,22 @@ def seed(steps, K, cap) -> dict:
         x = {"depth": int(np.bincount(top).argmax()), "share_min": r4(sh.max(1).min()), "within_updates": within,
              "window_move": r4((sh.max(0) - sh.min(0)).max()), "mean_depth": r4((W.sum(0) * [1, 2, 3]).sum() / W.sum()), "positions": int(m.sum())}
         stays = len(set(top.tolist())) == 1 and x["share_min"] > KEEP
-        if m.any():
-            x["gap"] = r4(np.median(cap["gap"][:, m].mean(0)))
-            A, B = mode(cap["depth"][:five, m]), mode(cap["depth"][five:, m])
-            x["top_saves"] = [int(np.bincount(A).argmax()), int(np.bincount(B).argmax())]
-        else:
-            x["gap"], x["top_saves"] = None, None
-        if stays and x["gap"] is not None and x["gap"] > GAP and x["top_saves"] == [x["depth"]] * 2:
+        if not m.any():      # 23 Dec: a kind that is not measured must stop the reading, not count as a kind that fails
+            raise SystemExit(f"{name} is not in the capture; BEN comes from mor_hx15_units.py's set `ben`")
+        x["gap"] = r4(np.median(cap["gap"][:, m].mean(0)))
+        A, B = mode(cap["depth"][:five, m]), mode(cap["depth"][five:, m])
+        x["top_saves"] = [int(np.bincount(A).argmax()), int(np.bincount(B).argmax())]
+        if stays and x["gap"] > GAP and x["top_saves"] == [x["depth"]] * 2:
             x["state"] = "keeps"
         elif stays:
-            x["state"] = "not captured" if x["gap"] is None else "near tie"
+            x["state"] = "near tie"
         elif within > KEEP or r4((sh.max(0) - sh.min(0)).max()) > MOVE:
             x["state"] = "moves over time"
         else:
-            ag = agreement(A, B, cap["row"][m]) if m.any() else {"kappa": None, "lo": None}
+            ag = agreement(A, B, cap["row"][m])
             x.update(ag)
-            ok = ag["kappa"] is not None and ag["kappa"] > KAPPA and ag["lo"] > KAPPA_LO
-            x["state"] = "near tie" if x["gap"] is not None and x["gap"] <= GAP else "splits, a choice" if ok else "splits without agreement"
+            ok = ag["kappa"] > KAPPA and ag["lo"] > KAPPA_LO
+            x["state"] = "near tie" if x["gap"] <= GAP else "splits, a choice" if ok else "splits without agreement"
         if x["state"] != "keeps":
             fails[name] = x["state"]
         out[name] = x
@@ -349,6 +348,44 @@ def selftest() -> int:
     r = S(half, same=.1)[1]
     ck("a split without agreement is a failure", r["outcome"] == "splits without agreement", r["fails"])
     ck("a split at a near tie is a near tie", S(half, gap=.05)[1]["outcome"] == "near tie")
+    # BEN at the size its capture has (mor-orch, 23 Dec: it had no capture at all, and three outcomes could not be reached)
+    def as_ben(c, codes=19, n=11988):
+        k = KINDS.index("BEN")
+        z = np.concatenate([np.flatnonzero(c["kind"] != k), np.flatnonzero(c["kind"] == k)[:n]])
+        c = {f: v[..., z] for f, v in c.items()}
+        return {**c, "code": np.where(c["kind"] == k, c["code"] % codes, c["code"])}
+
+    def cap_seed(table, **kw):
+        st_, K_ = plant(table, g, move=kw.pop("move", None))
+        c = as_ben(plant_cap(table, g, n=12000, **kw))
+        return seed(st_, K_, c), c
+
+    def refuses(f):
+        try:
+            f()
+            return False
+        except SystemExit as e:
+            return "BEN is not in the capture" in str(e)
+    b1, bc = cap_seed(dict.fromkeys(KINDS, 1.))
+    ck("BEN measured, all at one depth: one depth", b1["outcome"] == "one depth" and not b1["fails"], b1["fails"])
+    st_, K_ = plant(dict.fromkeys(KINDS, 1.), g)
+    ck("control: a capture without BEN is refused", refuses(lambda: seed(st_, K_, {f: v[..., bc["kind"] != KINDS.index("BEN")] for f, v in bc.items()})))
+    duo = {**kind, "S2L2A": .5, "S1GRD": .5}
+    b2, bc2 = cap_seed(duo, code_table=ct)
+    ck("two kinds split with agreement, BEN steady: within kinds", b2["outcome"] == "chooses within kinds" and set(b2["fails"]) == {"S2L2A", "S1GRD"}, b2["fails"])
+    ck("... and so on both seeds", two(b2, b2, bc2, bc2, ties)["sentence"].startswith("it chooses token by token"))
+    b3 = cap_seed(duo, code_table=ct, move={"BEN": 330})[0]
+    ck("two kinds split, BEN moves: a failure", b3["outcome"] == "mixed" and b3["fails"]["BEN"] == "moves over time", b3["fails"])
+    b4 = cap_seed({**kind, "S1RTC": .5}, code_table=ct, move={"BEN": 330})[0]
+    ck("one kind splits, BEN moves: not by kind", not b4["outcome"].startswith("chooses") and len(b4["fails"]) == 2, b4["fails"])
+    b5 = cap_seed(kind, move={"BEN": 330})[0]
+    ck("only BEN moves: by kind, and the sentence names it", b5["outcome"] == "chooses by kind" and any("partly by moving BEN" in x for x in b5["notes"]), b5["notes"])
+    b6, bc6 = cap_seed({**duo, "BEN": .5}, code_table=ct)
+    t = two(b6, b6, bc6, bc6, ties)
+    ck("BEN splits too: a choice, its 19 codes too few to compare", b6["fails"].get("BEN") == "splits, a choice" and t["codes"]["BEN"]["state"] == "not measured" and t["sentence"].endswith("the seeds agree"), (b6["fails"], t.get("codes")))
+    b7, bc7 = cap_seed({**kind, "BEN": 1.})
+    t = two(cap_seed(kind)[0], b7, bc7, bc7, ties)
+    ck("two(): BEN at another depth on the second seed is named", t["different"] == ["BEN"] and "depends on the seed" in t["sentence"], t)
     ck("neither chooses", two(r, r, d1, d1, ties)["sentence"].startswith("not even"))
     ck("one chooses", two(s1, r, c1, c1, ties)["sentence"].startswith("one seed"))
     ck("different levels", "same level" in two(s1, h1, c1, d1, ties)["sentence"])
