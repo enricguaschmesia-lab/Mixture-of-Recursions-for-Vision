@@ -546,6 +546,41 @@ def nc_quality(k42: str, k43: str, cmp: dict) -> dict:
     return {"contradicts": False, "states": st, "text": f"without a budget the model is {w} the same model with it"}
 
 
+def nc_bar(k: dict, late: dict, c1: dict, c2: dict, cmp: dict) -> dict:
+    """Addition 3 of 6.1.4.13 (23 Dec 03:14, before NC43's restart; seed 42 known): the pair against section 6.0's bar. C1 and
+    C2 as 6.1.1 writes them (WR.verdict_s); the class beside them. It changes no outcome of nc_sentence or nc_quality."""
+    v = WR.verdict_s(c1, c2, cmp)
+    same, c1p, kept = k[42] == k[43], v["C1_verdict"] != "fail", all(late[s] == k[s] for s in k)
+    settled = v["C2_verdict"] == "pass" and kept
+    met = bool(same and c1p and settled and v["carries_claim"])
+    if not same:
+        text = "the bar is not met: the table depends on the seed"
+    elif not c1p:
+        text = "the bar is not met: the same table by class, not by C1; whether the class is enough goes to Enric"
+    elif not settled:
+        text = "the bar is not met: the table is not settled within each run"
+    elif not met:
+        text = "the bar is not met: no gain over A with one over R, V5 or V8"
+    else:
+        text = "the bar is met: the router converges, and beats the baselines through its training"
+        if k[42] == "split":
+            text += "; without a budget it settles on one table on two seeds: S1GRD at one pass, the rest at two"
+    hx = [cmp["HX0"][m]["state"] for m in ("E1", "map3")]
+    pays = "gain" in hx and "behind" not in hx
+    return {"met": met, "text": text, "same_class": same, "C1": c1, "class_kept_from_late_window": kept, "gain_belongs_to_routing": pays, **v}
+
+
+def nc_compute(state: dict, ci: dict, passes: dict) -> str:
+    """state: HX0's per measure; ci: the paired E1 interval against HX0 per seed; passes: (arm, HX0) mean passes per seed."""
+    if not all(a < h for a, h in passes.values()):
+        return "not fewer passes than HX0 on both seeds"
+    if any(x == "behind" for x in state.values()):
+        return "fewer passes, behind HX0"
+    if all(lo > 0 for lo, _ in ci.values()):
+        return "fewer passes for a small loss"
+    return "fewer passes at equal quality"
+
+
 def repeat_check(cont: Path, done: Path, step: int = CONT_STEP, stop: int = STOP) -> dict:
     """Updates step+1..stop ran twice from the same save: the positions whose depth differs, per window."""
     a, b = H.load(cont), H.load(done)
@@ -593,6 +628,9 @@ def cmd_read_nc(a) -> int:
                               "map3": round(r["map3"] - R[h]["map3"], 5) if r["map3"] is not None else None,
                               "logged_3300": {k: round(v - R[h]["logged_3300"][k], 5) for k, v in (r["logged_3300"] or {}).items()}}
             u = WR.m2_units(a.units, t)
+            z = WR.e1_load(Path(a.e1) / f"e1_{t}") if r["minus_HX0"]["E1"] else None
+            r["E1_paired_bars"] = {X: WR.e1_paired(z, comps["e1_arrays"][X]) for X in (f"A{s}", f"R{s}", "V5", f"V8{s}")
+                                   if z is not None and X in comps["e1_arrays"]}
             r["M2"] = {}
             for X in (h, f"A{s}", f"R{s}", f"V8{s}", "V5") if u else ():
                 v = WR.m2_units(a.units, X)
@@ -616,6 +654,18 @@ def cmd_read_nc(a) -> int:
             me = {s: {m: R[f"HX0NC_{s}"][m] for m in ("E1", "map3")} for s in (42, 43)}
             res["compare"] = {X: {m: WR.compare(me, meas, gp, X, m) for m in ("E1", "map3")} for X in ("A", "R", "V5", "V8", "HX0")}
             res["quality"] = nc_quality(*k, res["compare"])
+            res["bar"] = nc_bar(dict(zip((42, 43), k)), {s: R[f"HX0NC_{s}"]["class_late"]["class"] for s in (42, 43)},
+                                {w: WR.c1_pair(R["HX0NC_42"]["table"][w], R["HX0NC_43"]["table"][w]) for w in ("plateau", "late")},
+                                {s: R[f"HX0NC_{s}"]["C2"] for s in (42, 43)}, res["compare"])
+            b = res["bar"]
+            L.append(f"**The bar (6.0):** {b['text']}. Same class {b['same_class']}; C1 {b['C1_verdict']} (rho, max |d|: "
+                     + ", ".join(f"{w} {c.get('rho', float('nan')):.2f}, {c.get('max_abs', float('nan')):.3f}" for w, c in b["C1"].items())
+                     + f"); C2 {b['C2_verdict']}; over A {b['over_A']}; the gain belongs to the routing: {b['gain_belongs_to_routing']}")
+            res["passes"] = {s: [sum((i + 1) * x for i, x in enumerate(R[t]["class"]["shares"])) for t in (f"HX0NC_{s}", f"HX0990_{s}")]
+                             for s in (42, 43)}
+            res["compute"] = nc_compute({m: res["compare"]["HX0"][m]["state"] for m in ("E1", "map3")},
+                                        {s: R[f"HX0NC_{s}"]["minus_HX0"]["E1"]["ci95"] for s in (42, 43)}, res["passes"])
+            L.append(f"**Compute (anneal, mean passes: arm, HX0):** {res['passes']}: {res['compute']}")
             L.append(f"**Quality:** {res['quality']['text']}; contradicts \"routing doesn't pay\": {res['quality']['contradicts']}")
             L += ["", "| against | E1 d42 / d43 (gap) | E1 | map3 d42 / d43 (gap) | map3 |", "|---|---|---|---|---|"]
             for X, c in res["compare"].items():
@@ -635,7 +685,8 @@ def cmd_read_nc(a) -> int:
               f"- S1GRD exit CE d1 - d2 per 330 updates: {r['S1GRD_d1_minus_d2']}"]
         if t in runs:
             L += [f"- the class at 1390 ({AT_1390[r['seed']]}) holds: {r['holds_from_1390']}; price nonzero lines {r['price']['n_bad']} of {r['price']['lines']}",
-                  f"- minus HX0 of the same seed: {r['minus_HX0']}", f"- updates 1321-1390 run twice: {r['repeat']}",
+                  f"- minus HX0 of the same seed: {r['minus_HX0']}", f"- E1 minus A, R, V5, V8, paired: {r['E1_paired_bars']}",
+                  f"- updates 1321-1390 run twice: {r['repeat']}",
                   f"- M2, routed map CE per row: {r['M2']}"]
         L.append("- shares at depth 1 / 2 / 3 per 330 updates, S1GRD: " + str({w: v.get(SPLIT_MOD) for w, v in r["windows_330"].items()}))
     out = Path(a.out)
@@ -809,6 +860,30 @@ def selftest() -> int:
     rec("NC quality: classes that differ carry nothing", not nc_quality(sp_, o2, cq("gain", "gain"))["contradicts"]
         and "carries nothing" in nc_quality(sp_, o2, cq("gain", "gain"))["text"])
     rec("NC quality: behind HX0 says worse", "worse than" in nc_quality(sp_, sp_, cq("behind", "level"))["text"])
+    good, bad = {"passes": True, "rho": 1.0, "max_abs": 0.0}, {"passes": False, "rho": 0.2, "max_abs": 0.01}
+    st_, un = {42: {"stable": True}, 43: {"stable": True}}, {42: {"stable": True}, 43: {"stable": False}}
+
+    def cb(a="gain", o="gain", h="level", a_map="level"):
+        return {X: {"E1": {"state": q}, "map3": {"state": a_map if X == "A" else q}} for X, q in
+                (("A", a), ("R", o), ("V5", o), ("V8", o), ("HX0", h))}
+    two, mix = {42: sp_, 43: sp_}, {42: sp_, 43: o2}
+    g2, b2 = {"plateau": good, "late": good}, {"plateau": good, "late": bad}
+    x = nc_bar(two, two, g2, st_, cb())
+    rec("NC bar: split on both, every part holds: met, and not because of the routing", x["met"] and not x["gain_belongs_to_routing"])
+    rec("NC bar: a gain over HX0 is the routing's", nc_bar(two, two, g2, st_, cb(h="gain"))["gain_belongs_to_routing"])
+    x = nc_bar(two, two, b2, st_, cb())
+    rec("NC bar: same class, C1 fails: not met, to Enric", not x["met"] and "goes to Enric" in x["text"])
+    rec("NC bar: classes differ: not met whatever the rest", not nc_bar(mix, mix, g2, st_, cb(h="gain"))["met"])
+    rec("NC bar: C2 fails on one run: not met", not nc_bar(two, two, g2, un, cb())["met"])
+    rec("NC bar: the class moved in the anneal: not met", not nc_bar(two, mix, g2, st_, cb())["met"])
+    rec("NC bar: level with A: not met", not nc_bar(two, two, g2, st_, cb(a="level"))["met"])
+    rec("NC bar: gain over A on E1 but behind on map3: not met", not nc_bar(two, two, g2, st_, cb(a_map="behind"))["met"])
+    rec("NC bar: gain over A only: not met", not nc_bar(two, two, g2, st_, cb(o="level"))["met"])
+    lv, up, ze, ps = {"E1": "level", "map3": "level"}, (.004, .006), (-.001, .002), {42: (1.77, 2.02), 43: (1.77, 2.0)}
+    rec("NC compute: both intervals above 0: a small loss", nc_compute(lv, {42: up, 43: up}, ps) == "fewer passes for a small loss")
+    rec("NC compute: one interval reaches 0: equal quality", nc_compute(lv, {42: up, 43: ze}, ps) == "fewer passes at equal quality")
+    rec("NC compute: behind on a measure", nc_compute({"E1": "level", "map3": "behind"}, {42: up, 43: ze}, ps) == "fewer passes, behind HX0")
+    rec("NC compute: one seed uses as many passes", nc_compute(lv, {42: up, 43: ze}, {**ps, 43: (2.0, 2.0)}).startswith("not fewer"))
     n_ok = sum(ok for _, ok in res)
     print(f"selftest: {n_ok}/{len(res)}")
     return 0 if n_ok == len(res) else 1

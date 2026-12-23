@@ -1,0 +1,9 @@
+# @package _global_
+#
+# ARM HXNP-mx, seed 44 (Paper C MoR analyses plan 6.1.4.13, "A third seed, NC44", rule written 23 Dec 03:14): hxnp_mx_s43
+# with seed 44, from R44's checkpoint-990 straight to 3300 (no stop_steps). Not cleared to run; no job script.
+defaults:
+  - hxnp_mx_s43
+  - _self_
+
+seed: 44
