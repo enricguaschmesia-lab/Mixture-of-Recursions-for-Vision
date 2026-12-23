@@ -193,7 +193,13 @@ def heads(m, f):
 
 def run_name(a) -> str:
     lv = "" if a.levels == [1, 2, 3] else "_L" + "".join(map(str, a.levels))
-    return f"mm5b_{a.input}{lv}_{a.way}_{a.decoder}_lr{a.lr:g}_{a.schedule}_s{a.seed}" + ("_smoke" if a.smoke else "")
+    return f"mm5b_{a.input}{lv}_{a.way}_{a.decoder}_lr{a.lr:g}_{a.schedule}_s{a.seed}" + ("_repeat" if a.repeat else "") + ("_smoke" if a.smoke else "")
+
+
+def top_epoch(miou: dict, hist: dict) -> int:
+    """The save TerraMind is read at: the epoch with the highest selection mIoU averaged over the levels trained; a tie goes to the
+    lower loss."""
+    return int(max(miou, key=lambda e: (round(float(np.mean(list(miou[e].values()))), 9), -hist[e])))
 
 
 def score(cm: np.ndarray) -> float:
@@ -226,8 +232,8 @@ def cmd_train(a) -> int:
     scaler = torch.amp.GradScaler("cuda", enabled=dev == "cuda")
     amp = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda")
     S = {"epoch": 0, "hist": {}, "level_loss": {}, "miou": {}, "train_loss": {}, "fired": None, "best": None, "skipped": 0,
-         "views": {}, "factor": 1.0, "stall_from": 0, "seconds": 0.0}
-    ck, bestf = rd / "last.pt", lambda e: rd / f"best_e{e}.pt"
+         "views": {}, "top": None, "factor": 1.0, "stall_from": 0, "seconds": 0.0}
+    ck, bestf = rd / "last.pt", lambda e: rd / f"best_e{e}.pt"                      # both saves: lowest loss, highest mIoU
     cfg = {k: v for k, v in vars(a).items() if k not in ("cmd", "expect_gpu", "die_after")}
     if ck.exists():
         z = torch.load(ck, map_location=dev, weights_only=False)
@@ -319,6 +325,8 @@ def cmd_train(a) -> int:
             break
         if S["best"] is None or ce < S["best"]["ce"]:
             S["best"] = {"epoch": ep, "ce": ce, "level_loss": lev, "miou": S["miou"][ep], "mean_miou": float(np.mean(list(S["miou"][ep].values())))}
+        S["top"] = top_epoch(S["miou"], S["hist"])
+        if ep in (S["best"]["epoch"], S["top"]):
             torch.save(m.state_dict(), bestf(ep))
         if a.schedule == "halve":                                             # ReduceLROnPlateau's rule: > patience epochs without a new low
             if S["best"]["epoch"] == ep:
@@ -331,14 +339,14 @@ def cmd_train(a) -> int:
             S["fired"] = {"epoch": ep, "step": ep * E, "decay_steps": stop - ep * E, "stop_step": stop}
         S["seconds"] += time.time() - t0
         print(f"epoch {ep}: train {S['train_loss'][ep]:.4f} selection {ce:.4f} L3 {lev.get('L3', math.nan):.4f} mIoU "
-              + " ".join(f"{k} {v:.1f}" for k, v in S["miou"][ep].items()) + f" best e{S['best']['epoch']} lr x{f:.3f} skipped {S['skipped']} "
+              + " ".join(f"{k} {v:.1f}" for k, v in S["miou"][ep].items()) + f" lowest loss e{S['best']['epoch']} best score e{S['top']} lr x{f:.3f} skipped {S['skipped']} "
               f"{time.time() - t0:.0f} s, main memory {own()} GB" + (f" | plateau: stop at {S['fired']['stop_step'] // E}" if S["fired"] else ""), flush=True)
         if a.smoke or ep % SAVE_EVERY == 0:
             torch.save({"model": m.state_dict(), "opt": opt.state_dict(), "scaler": scaler.state_dict(), "S": S, "init": init,
                         "code": CODE, "cfg": cfg}, rd / "last.tmp")
             os.replace(rd / "last.tmp", ck)
             for p in rd.glob("best_e*.pt"):                                   # only the bests this save no longer needs
-                if p != bestf(S["best"]["epoch"]):
+                if p not in (bestf(S["best"]["epoch"]), bestf(S["top"])):
                     p.unlink()
         if a.die_after == ep:
             os._exit(9)
@@ -356,15 +364,22 @@ def cmd_train(a) -> int:
         r |= {"best_file": bf.name, "best_sha256": sha(bf), "reread_ce": ce, "reread_ok": abs(ce - S["best"]["ce"]) < 1e-3,
               "selection_miou": full, "wrong_image_miou": wrong, "wrong_image_ok": wrong[k] < 0.5 * full[k],
               "cm": {q: c.tolist() for q, c in cm.items()}}
+        tf_ = bestf(S["top"])                                                 # the same, at the best-scoring save
+        m.load_state_dict(torch.load(tf_, map_location=dev))
+        ce, _, cm = evaluate()
+        _, _, cw = evaluate(val[R.derangement(len(val), 0)])
+        full, wrong = ({q: score(c) for q, c in x.items()} for x in (cm, cw))
+        r |= {"top_file": tf_.name, "top_sha256": sha(tf_), "top_miou": full, "top_wrong_image_miou": wrong,
+              "top_ok": max(abs(full[q] - S["miou"][S["top"]][q]) for q in full) < 0.1 and wrong[k] < 0.5 * full[k]}
     r |= {"last_weights_sha256": last, "encoder_moved": moved, "main_memory_GB": own(), "main_memory_peak_with_files_GB": rss(),
           "card_memory_GB": None if dev == "cpu" else round(torch.cuda.max_memory_reserved() / 2 ** 30, 2), **S}
     put(rd / "done.json", r)
     for p in rd.glob("best_e*.pt"):                                           # this run's own earlier bests
-        if not diverged and p.name != r["best_file"]:
+        if not diverged and p.name not in (r["best_file"], r["top_file"]):
             p.unlink()
     if ck.exists() and not a.smoke:
         ck.unlink()                                                           # 1.6 GB of our own optimizer state, no longer needed
-    print(json.dumps({q: r.get(q) for q in ("run", "diverged", "selection_miou", "wrong_image_miou", "wrong_image_ok", "reread_ok", "seconds")}), flush=True)
+    print(json.dumps({q: r.get(q) for q in ("run", "diverged", "selection_miou", "wrong_image_miou", "wrong_image_ok", "reread_ok", "top_miou", "top_ok", "seconds")}), flush=True)
     return 0
 
 
@@ -418,18 +433,24 @@ def decide(done: dict, floor: float = 1.0) -> dict:
 
 def cmd_next(a) -> int:
     """Prints the next run's arguments for `train`, or CHOICE; writes stage1.json."""
-    done, rows = {}, []
+    done, low, rows = {}, {}, []
     for p in sorted(RUNS.glob("mm5b_*/done.json")):
         d = json.loads(p.read_text())
         c = d["cfg"]
         if c["smoke"] or c["levels"] != [1, 2, 3] or c["input"] not in ("pixels", "ten"):
             continue
-        if not d["diverged"] and not (d["reread_ok"] and d["wrong_image_ok"]):
+        if not d["diverged"] and not (d["reread_ok"] and d["wrong_image_ok"] and d.get("top_ok", True)):
             print(f"STOP {d['run']}: its saved weights or its wrong-image control failed")
             return 3
-        done[(c["way"], c["decoder"], c["lr"], c["schedule"], c["input"], c["seed"])] = 0.0 if d["diverged"] else d["best"]["mean_miou"]
-        rows.append({"run": d["run"], "mean_miou": 0.0 if d["diverged"] else d["best"]["mean_miou"], "miou": (d["best"] or {}).get("miou"),
-                     "L3_loss": ((d["best"] or {}).get("level_loss") or {}).get("L3"), "epochs": d["epoch"], "diverged": d["diverged"]})
+        if c.get("repeat"):                                                   # a repeat only supplies weights: nothing is picked again
+            continue
+        top = None if d["diverged"] else str(top_epoch(d["miou"], d["hist"]))
+        mean_of = lambda x: 0.0 if d["diverged"] else float(np.mean(list(x.values())))
+        k = (c["way"], c["decoder"], c["lr"], c["schedule"], c["input"], c["seed"])
+        done[k], low[k] = mean_of((d["miou"] or {}).get(top, {})), mean_of((d["best"] or {}).get("miou", {}))
+        rows.append({"run": d["run"], "mean_miou": done[k], "miou": d["miou"].get(top), "epoch": top, "stored": "top_file" in d, "at_lowest_loss": low[k],
+                     "miou_at_lowest_loss": (d["best"] or {}).get("miou"), "L3_loss_at_lowest_loss": ((d["best"] or {}).get("level_loss") or {}).get("L3"),
+                     "epochs": d["epoch"], "diverged": d["diverged"]})
     r = decide(done)
     put(OUT / "stage1.json", {"when": now(), **r, "runs": sorted(rows, key=lambda x: -x["mean_miou"])})
     if "choice" in r:
@@ -610,7 +631,9 @@ def k8() -> dict:
            "edge_once": ("all", "unet", 2.5e-3, "plateau", "pixels", 42) in ob and sum(k[2] == 2.5e-3 and k[0] == "all" for k in ob if k[5] == 42 and k[3] == "plateau" and k[4] == "pixels") == 1,
            "close_call": c["choice"]["decoder"] == "upernet" and abs(c["margin"] - 3) < 1e-9 and 2 <= len(c["close"]) <= 3,
            "checks_kept": d["choice"]["schedule"] == "halve" and d["choice"]["input"] == "ten",
-           "ctrl_wrong_margin_changes_it": ctl["choice"]["schedule"] == "plateau"}
+           "ctrl_wrong_margin_changes_it": ctl["choice"]["schedule"] == "plateau",
+           "save_rule": top_epoch({"1": {"L1": 5, "L3": 1}, "2": {"L1": 4, "L3": 4}, "3": {"L1": 4, "L3": 4}}, {"1": .1, "2": .3, "3": .2}) == 3,
+           "save_rule_is_not_lowest_loss": top_epoch({"1": {"L3": 1}, "2": {"L3": 2}}, {"1": .1, "2": .3}) == 2}
     return {"K8": {"ok": all(res.values()), **res, "runs": [len(x) for x in (oa, ob, oc, od)]}}
 
 
@@ -689,6 +712,7 @@ def main() -> int:
     p.add_argument("--levels", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--smoke", choices=("cpu", "gpu"), help="2 epochs of 2 steps of 2 crops")
+    p.add_argument("--repeat", action="store_true", help="a chosen run trained again for the weights it did not store")
     p.add_argument("--die-after", type=int, default=0)
     p.add_argument("--expect-gpu", default="TITAN V")
     a = ap.parse_args()
