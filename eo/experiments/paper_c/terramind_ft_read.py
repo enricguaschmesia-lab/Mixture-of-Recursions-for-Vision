@@ -4,7 +4,7 @@
     predict --run NAME --save score|loss --split val|test (mor env)   TerraMind's maps; test needs OUT/GO_TEST
     count   --who ours_42|ours_43|NAME@score|NAME@loss    (CPU)       per-scene counts of one model's maps on the test crops
     lead                                                  (CPU)       does the condition for retuning our own recipe fire? (selection crops)
-    check                                                 (CPU)       our counts give our stored numbers (control: one crop over)
+    check                                                 (CPU)       our counts give our stored numbers (control: another crop's maps)
     selftest                                              (CPU)       the counts and the verdicts on made-up input
     read                                                  (CPU)       the pairs A-E and the verdicts; test is opened here, once
 A TerraMind run is read at two saves: `score`, its best selection mIoU, gives the verdict; `loss`, its lowest selection loss, is beside.
@@ -37,6 +37,7 @@ LV = (1, 2, 3)
 COMMON3 = (1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 14, 18)                             # the L3 classes with at least 1% of the training labels
 SIZE, SCENES, COUNTS, SELECTION, PREFIX = 224, 29, OUT / "counts", OUT / "ours_selection" / "score.json", ""
 STORED, RELEASED, TITLE = R.OUT / "read_all.json", "mm5b_pixels_all_unet_lr2e-05_fixed_s42", "MM-5B's test crops"
+X_FLOOR = {"score": 3.0, "loss": 3.0}                                         # the retuning condition's X is never below this, by save
 SAVES = {"score": ("top_file", "top_sha256"), "loss": ("best_file", "best_sha256")}
 
 
@@ -125,13 +126,13 @@ def cmd_predict(a) -> int:
 
 
 # ------------------------------------------------------------------------------------------------- the counting
-def tally(maps, truth3, scene, S: int, sig, par=(None, R.P1, R.P2), ncls=R.NCLS) -> dict:
+def tally(maps, truth3, scene, S: int, sig) -> dict:
     """maps(i) -> (L1, L2, L3) of crop i, each (H, W), classes from 1. Per scene: labelled pixels, confusions, agreement and its
     chance (L1 of crop i, L2 of sig(i), L3 of sig(sig(i))), all right, agreeing on a wrong path; and all right per true L3 class."""
+    ncls, p1, p2 = R.NCLS, R.P1, R.P2
     n3 = ncls[3]
     z = {"lab": np.zeros(S), "v": np.zeros(S), "c": np.zeros(S), "right": np.zeros(S), "wrong_agree": np.zeros(S),
          "right_by": np.zeros((S, n3)), "lab_by": np.zeros((S, n3))} | {f"cm{k}": np.zeros((S, ncls[k], ncls[k])) for k in LV}
-    p1, p2 = par[1], par[2]
     for i in range(len(scene)):
         s, t3 = scene[i], np.asarray(truth3[i])
         L = t3 > 0
@@ -167,7 +168,7 @@ def ways(who: str):
             return R.valid_path_rule(*(np.asarray(x["dir", k][i]) for k in LV))
 
         def tree(i):
-            c = R.vote(np.asarray(x["dir", 3][i]), 18)
+            c = R.vote(np.asarray(x["dir", 3][i]), R.NCLS[3])
             return R.P1[c], R.P2[c], c
         return {"alone": alone, "sequence": lambda i: R.joint_vote(*(np.asarray(x["chain", k][i]) for k in LV)), "tree": tree, "path": path} \
             | {f"one_{w}_{j}": (lambda i, w=w, j=j: tuple(np.asarray(x[w, k][i][j]) for k in LV)) for w in ("dir", "chain") for j in range(8)}
@@ -211,7 +212,7 @@ def cmd_count(a) -> int:
         if f.exists() and str(np.load(f)["code"]) == COUNTING:
             continue
         t = time.time()
-        z = tally(cached(W[name]), truth, scene, len(names), sig, (None, R.P1, R.P2), R.NCLS)             # 3,389 x 3 maps of 50 KB: 0.5 GB
+        z = tally(cached(W[name]), truth, scene, len(names), sig)             # 3,389 x 3 maps of 50 KB: 0.5 GB
         np.savez(f, code=COUNTING, scenes=np.array(names), **z)
         print(f"{a.who} {name}: {time.time() - t:.0f} s", flush=True)
     return 0
@@ -292,6 +293,12 @@ def explains(c: dict) -> str:
     return "named" if c["difference"] >= 3 and c["ci"][0] > 0 else "not named"
 
 
+def gap_share(pixels: list, tokens: list, ours: list, word: str) -> list:
+    """Seed by seed, the part of TerraMind's lead over our mean that is lost with our tokens. Quoted only where that part may be named."""
+    o = float(np.mean(ours))
+    return [(x - y) / (x - o) if word == "named" and x > o else None for x, y in zip(pixels, tokens)]
+
+
 def opposite(a: dict, d: dict) -> bool:
     """Pairs A and D point opposite ways: one says one model is ahead, the other says the other."""
     side = lambda c: 0 if c["ci"][0] <= 0 <= c["ci"][1] else (1 if c["difference"] > 0 else -1)
@@ -301,21 +308,21 @@ def opposite(a: dict, d: dict) -> bool:
 # --------------------------------------------------------------------------------------------------- the checks
 def cmd_selftest(a) -> int:
     rng = np.random.default_rng(0)
-    n, S, ok = 40, 5, {}
+    n, S, ok, (n1, n2, n3) = 40, 5, {}, (R.NCLS[k] for k in LV)
     scene, sig = np.arange(n) % S, R.derangement(n, 0)
-    t3 = rng.integers(0, 19, (n, 16, 16)).astype(np.uint8)
+    t3 = rng.integers(0, n3 + 1, (n, 16, 16)).astype(np.uint8)
     f3 = np.maximum(t3, 1)
     W = R.boot_weights(S, 200)
     true = tally(lambda i: (R.P1[f3[i]], R.P2[f3[i]], f3[i]), t3, scene, S, sig)
     s = stats(true, W)
     ok["true_maps_read_100"] = all(abs(s[k][0] - 100) < 1e-9 for k in ("miou1", "miou2", "miou3", "right", "agree_share")) and abs(s["agree"][0] - 1) < 1e-9
-    other = np.array([0] + [next(c for c in range(1, 10) if R.P12[c] != R.P12[k]) for k in range(1, 10)], np.uint8)
+    other = np.array([0] + [next(c for c in range(1, n2 + 1) if R.P12[c] != R.P12[k]) for k in range(1, n2 + 1)], np.uint8)
     half = np.arange(256).reshape(16, 16) % 2 == 0
     b = lambda i: np.where(half, other[R.P2[f3[i]]], R.P2[f3[i]])
     z = tally(lambda i: (R.P1[f3[i]], b(i), f3[i]), np.where(t3 > 0, t3, 1).astype(np.uint8), scene, S, sig)
     ok["half_wrong_parent_reads_half"] = z["v"].sum() / z["lab"].sum() == 0.5
-    r3 = rng.integers(1, 19, t3.shape).astype(np.uint8)
-    r1, r2 = rng.integers(1, 5, t3.shape).astype(np.uint8), rng.integers(1, 10, t3.shape).astype(np.uint8)
+    r3 = rng.integers(1, n3 + 1, t3.shape).astype(np.uint8)
+    r1, r2 = rng.integers(1, n1 + 1, t3.shape).astype(np.uint8), rng.integers(1, n2 + 1, t3.shape).astype(np.uint8)
     u = stats(tally(lambda i: (r1[i], r2[i], r3[i]), t3, scene, S, sig), W)
     ok["unrelated_maps_agree_by_chance"] = abs(u["agree"][0]) < 0.02
     # against the step's own slower formulas, on random draws
@@ -329,16 +336,19 @@ def cmd_selftest(a) -> int:
     ok["agreement_words"] = [agreement(c(.1, .05, .15)), agreement(c(.1, .05, .15, False)), agreement(c(-.1, -.15, -.05)), agreement(c(0, -.01, .01)), agreement(c(0, -.05, .05))] == \
         ["TerraMind more consistent", "as consistent", "TerraMind less consistent", "as consistent", "not settled"]
     ok["retuning_condition"] = [fires(x, g) for x, g in ((2, 0), (3.5, 0), (3.5, 5), (-1, 5), (6, 5))] == [True, False, True, False, False]
+    ok["clearly_ahead"] = [clearly_ahead(*x) for x in (([30, 31], [30, 31], [25, 25.5]), ([26, 25.4], [26, 25.4], [25, 25.5]), ([24], [30, 24], [25, 25]), ([30], [40, 30], [25, 25]))] == \
+        [True, False, False, False]
     ok["seed_gap"] = np.allclose([seed_gap(x) for x in ([40, 48], [40, 44, 48], [40, 48, 40, 48, 44])], [8, 16 / 3, 4.8]) and seed_gap([1, 2, 6]) != 5
     ok["input_words"] = [explains({"difference": d, "ci": [lo, 9]}) for d, lo in ((5, 1), (2.9, 1), (5, -1), (-5, -9))] == ["named"] + ["not named"] * 3
+    ok["gap_share"] = gap_share([40, 41, 42], [30, 33], [20, 20], "named") == [.5, 8 / 21] and gap_share([40], [30], [20], "not named") == [None] == gap_share([19], [18], [20], "named")
     ok["best_against_best"] = [opposite(c(*x), c(*y)) for x, y in (((3, 1, 5), (-3, -5, -1)), ((3, 1, 5), (3, 1, 5)), ((3, 1, 5), (-1, -3, 1)))] == [True, False, False]
     cm, w1 = true["cm3"].copy(), np.ones((1, S))
-    rare = [k for k in range(1, 19) if k not in COMMON3]
+    rare = [k for k in range(1, n3 + 1) if k not in COMMON3]
     keep = common_miou(cm, w1)[0]
     cm[:, rare[0] - 1, rare[1] - 1] += 1000                                   # rare classes taken for one another: only the full mean falls
     down = 100 * float(R.miou(cm.sum(0)))
     cm[:, COMMON3[0] - 1, rare[0] - 1] += 1000                                # a common class missed: both fall
-    ok["rare_classes_left_out"] = keep == 100 > down and common_miou(true["cm3"], w1)[1][0] == 100 and common_miou(cm, w1)[0] < 100 and len(COMMON3) + len(rare) == 18
+    ok["rare_classes_left_out"] = keep == 100 > down and common_miou(true["cm3"], w1)[1][0] == 100 and common_miou(cm, w1)[0] < 100 and len(COMMON3) + len(rare) == n3
     ok["both_saves"] = [final(*x) for x in (("level", "level"), ("level", "TerraMind more accurate"), ("TerraMind more accurate", "level"), ("level", "ours more accurate"),
                                             ("TerraMind less consistent", "as consistent"), ("ours more accurate", "level"))] == \
         ["level", "depends on which save is read", "TerraMind more accurate", "level"] + ["depends on which save is read"] * 2
@@ -349,7 +359,7 @@ def cmd_selftest(a) -> int:
 
 
 def cmd_check(a) -> int:
-    """Our stored numbers from this script's counts, for both seeds; the control shifts the maps by one crop."""
+    """Our stored numbers from this script's counts, for both seeds; the control reads each crop against another crop's map."""
     ref = json.loads(STORED.read_text())
     W = R.boot_weights(SCENES)
     bad, rows = [], []
@@ -370,17 +380,17 @@ def cmd_check(a) -> int:
     scene, _ = R.scene_index(v, np.arange(len(v)))
     truth = np.load(R.OUT / "labels" / "truth_L3.npy", mmap_mode="r")
     d3, n3 = np.load(MAPS5 / next(iter(OURS.values())) / "dir3_L3.npy", mmap_mode="r"), R.NCLS[3]
-    cm = np.zeros((n3, n3))
+    cm, other = np.zeros((n3, n3)), R.derangement(len(v), 0)
     for i in range(400):
         t = np.asarray(truth[i])
         L = t > 0
-        cm += np.bincount((t[L].astype(np.int64) - 1) * n3 + R.vote(np.asarray(d3[i + 1]), n3)[L] - 1, minlength=n3 * n3).reshape(n3, n3)
+        cm += np.bincount((t[L].astype(np.int64) - 1) * n3 + R.vote(np.asarray(d3[other[i]]), n3)[L] - 1, minlength=n3 * n3).reshape(n3, n3)
     ctl = 100 * float(R.miou(cm))
     ok = not bad and ctl < 0.8 * rows[2][2]
     for r in rows:
         print(*r)
-    print("control, 400 crops against the next crop's map, L3:", round(ctl, 2), "PASS" if ok else f"FAIL {bad}")
-    TF.put(OUT / f"{PREFIX}read_check.json", {"when": TF.now(), "ok": bool(ok), "code_sha256": CODE, "rows": rows, "ctrl_next_crop_L3": ctl})
+    print("control, 400 crops against another crop's map, L3:", round(ctl, 2), "PASS" if ok else f"FAIL {bad}")
+    TF.put(OUT / f"{PREFIX}read_check.json", {"when": TF.now(), "ok": bool(ok), "code_sha256": CODE, "rows": rows, "ctrl_other_crop_L3": ctl})
     return 0 if ok else 1
 
 
@@ -390,8 +400,13 @@ def fires(lead: float, tuned: float) -> bool:
     return 0 < lead <= max(3.0, tuned)
 
 
+def clearly_ahead(x: list, t: list, o: list) -> bool:
+    """TerraMind's lead is larger than both models' seed gaps. x: the seeds read here; t: all TerraMind's final seeds; o: ours."""
+    return float(np.mean(x) - np.mean(o)) > max(seed_gap(t), seed_gap(o))
+
+
 def cmd_lead(a) -> int:
-    """Mean L3 mIoU on the selection crops, TerraMind minus ours, against X: the larger of 3 points and what tuning gained TerraMind at L3
+    """Mean L3 mIoU on the selection crops, TerraMind minus ours, against X: the larger of X_FLOOR and what tuning gained TerraMind at L3
     (the chosen setting minus RELEASED, seed 42, the same length). Read at both saves, on all final seeds and, if it ran, on seed 44
     alone, which chose nothing. Fires if any reading does."""
     ours = json.loads(SELECTION.read_text())
@@ -399,15 +414,18 @@ def cmd_lead(a) -> int:
         raise SystemExit("our selection score's control failed")
     o = [m["L3"]["full"] for m in ours["models"].values()]
     arms, out = json.loads((OUT / f"{PREFIX}arms.json").read_text()), {}
+    released = arms.get("reference", RELEASED)
     run = lambda n: json.loads((TF.RUNS / n / "done.json").read_text())
     for save in SAVES:
         l3 = lambda d: d["miou"][str(TF.top_epoch(d["miou"], d["hist"]))]["L3"] if save == "score" else d["best"]["miou"]["L3"]
         t = {n[-3:]: l3(run(n)) for n in arms["pixels"]}
-        gain = t["s42"] - l3(run(RELEASED))
+        gain = t["s42"] - l3(run(released))
         for who, x in [("all seeds", list(t.values()))] + ([("seed 44, unpicked", [t["s44"]])] if "s44" in t else []):
             lead = float(np.mean(x) - np.mean(o))
-            out[f"{save}, {who}"] = {"terramind_L3": t, "ours_L3": o, "lead": lead, "X": max(3.0, gain), "fires": fires(lead, gain)}
-    out["fires"] = any(x["fires"] for x in list(out.values()))
+            out[f"{save}, {who}"] = {"terramind_L3": t, "ours_L3": o, "lead": lead, "X": max(X_FLOOR[save], gain), "fires": fires(lead, max(X_FLOOR[save], gain)),
+                                    "seed_gaps": [seed_gap(list(t.values())), seed_gap(o)], "clearly_ahead": clearly_ahead(x, list(t.values()), o)}
+    rows = list(out.values())
+    out["fires"], out["terramind_clearly_ahead_everywhere"] = any(x["fires"] for x in rows), all(x["clearly_ahead"] for x in rows)
     TF.put(OUT / f"{PREFIX}lead.json", {"when": TF.now(), "code_sha256": CODE, **out})
     print(json.dumps(out, indent=1))
     return 0
@@ -447,9 +465,10 @@ def one_read(arms: dict, save: str, W: np.ndarray) -> dict:
              "class_iou_L3": {w: np.round(100 * class_iou(load(w, "alone")["cm3"].sum(0)), 2).tolist() for w in [*tm, *ours]}}
     if arms.get("tokens"):                                                    # what the input explains at L3, a line of its own, seed by seed
         p, q = res["TerraMind, pixels minus tokens"]["miou3"], res["A, TerraMind from our tokens"]["miou3"]
+        word = explains if arms.get("tokens_tuned", True) else lambda c: "no claim: our tokens' rate was not tuned"
         extra["what_the_input_explains_L3"] = {"pixels": p["seeds"][0], "our_tokens": p["seeds"][1], "ours": q["seeds"][1],
-                                               "pixels_minus_tokens": [p["difference"], p["ci"], explains(p)], "tokens_minus_ours": [q["difference"], q["ci"], explains(q)],
-                                               "share_of_the_gap_lost_with_our_tokens_by_seed": [(x - y) / (x - q["ours"]) if x > q["ours"] else None for x, y in zip(*p["seeds"])]}
+                                               "pixels_minus_tokens": [p["difference"], p["ci"], word(p)], "tokens_minus_ours": [q["difference"], q["ci"], word(q)],
+                                               "share_of_the_gap_lost_with_our_tokens_by_seed": gap_share(*p["seeds"], q["seeds"][1], word(p))}
     return {"verdict": v, "pairs": res, "one_sample": ones, **extra}
 
 
