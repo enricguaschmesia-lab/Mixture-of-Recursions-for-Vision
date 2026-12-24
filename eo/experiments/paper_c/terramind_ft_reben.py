@@ -171,6 +171,7 @@ def install(full: int = 1, decay: int = 1, recompute: bool = False) -> None:
     TF.heads = lambda m, f: {k: h(f, (NATIVE, NATIVE)) for k, h in m.levels.items()}
     TF.E, TF.WARM, TF.NCLS, TF.RECORDED, TF.CODE = E, E, {1: 5, 2: 15, 3: 31}, {}, CODE
     TF.EPOCHS = {"fixed": full + decay}
+    TF.SAVE_EVERY = 1                                                         # an epoch is about 5 minutes here: a hang costs one at most
     TF.fixed_factor = lambda step: factor(step, full, decay)
     TF.__file__ = str(Path(__file__).resolve())                               # tiny() starts this file
     PX.e6_dataset = lambda split, seed=42, **k: Draws(split, seed)
