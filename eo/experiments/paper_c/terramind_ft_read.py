@@ -240,10 +240,15 @@ def mean(xs: list) -> dict:
     return {k: {"point": float(np.mean([x[k][0] for x in xs])), "reps": np.mean([x[k][1] for x in xs], 0), "seeds": [float(x[k][0]) for x in xs]} for k in xs[0]}
 
 
+def seed_gap(x: list) -> float:
+    """The mean absolute difference over all pairs of seeds: the plain gap for two, and it does not grow with their number."""
+    return float(np.mean([abs(a - b) for i, a in enumerate(x) for b in x[i + 1:]])) if len(x) > 1 else 0.0
+
+
 def compare(t: dict, o: dict, k: str) -> dict:
     """TerraMind minus ours on one measure: the difference, its interval, and whether it exceeds both seed gaps."""
     d, ci = t[k]["point"] - o[k]["point"], R.interval(t[k]["reps"] - o[k]["reps"])
-    gap = max(max(q[k]["seeds"]) - min(q[k]["seeds"]) for q in (t, o))
+    gap = max(seed_gap(q[k]["seeds"]) for q in (t, o))
     return {"terramind": t[k]["point"], "ours": o[k]["point"], "seeds": [t[k]["seeds"], o[k]["seeds"]], "difference": d, "ci": ci,
             "largest_seed_gap": gap, "over_gaps": abs(d) > gap}
 
@@ -295,6 +300,7 @@ def cmd_selftest(a) -> int:
     ok["agreement_words"] = [agreement(c(.1, .05, .15)), agreement(c(.1, .05, .15, False)), agreement(c(-.1, -.15, -.05)), agreement(c(0, -.01, .01)), agreement(c(0, -.05, .05))] == \
         ["TerraMind more consistent", "as consistent", "TerraMind less consistent", "as consistent", "not settled"]
     ok["retuning_condition"] = [fires(x, g) for x, g in ((2, 0), (3.5, 0), (3.5, 5), (-1, 5), (6, 5))] == [True, False, True, False, False]
+    ok["seed_gap"] = np.allclose([seed_gap(x) for x in ([40, 48], [40, 44, 48], [40, 48, 40, 48, 44])], [8, 16 / 3, 4.8]) and seed_gap([1, 2, 6]) != 5
     ok["both_saves"] = [final(*x) for x in (("level", "level"), ("level", "TerraMind more accurate"), ("TerraMind more accurate", "level"), ("level", "ours more accurate"),
                                             ("TerraMind less consistent", "as consistent"), ("ours more accurate", "level"))] == \
         ["level", "depends on which save is read", "TerraMind more accurate", "level"] + ["depends on which save is read"] * 2
@@ -347,8 +353,9 @@ def fires(lead: float, tuned: float) -> bool:
 
 
 def cmd_lead(a) -> int:
-    """Both seeds' mean L3 mIoU on the selection crops, TerraMind minus ours, at both saves, against X: the larger of 3 points and what
-    tuning gained TerraMind at L3 (the chosen setting minus the released one, seed 42). Fires if either save does."""
+    """Mean L3 mIoU on the selection crops, TerraMind minus ours, against X: the larger of 3 points and what tuning gained TerraMind at L3
+    (the chosen setting minus the released one, seed 42, the same length). Read at both saves, on all final seeds and on seed 44 alone,
+    which chose nothing. Fires if any reading does."""
     ours = json.loads((OUT / "ours_selection" / "score.json").read_text())
     if not ours["ok"]:
         raise SystemExit("our selection score's control failed")
@@ -357,11 +364,12 @@ def cmd_lead(a) -> int:
     run = lambda n: json.loads((TF.RUNS / n / "done.json").read_text())
     for save in SAVES:
         l3 = lambda d: d["miou"][str(TF.top_epoch(d["miou"], d["hist"]))]["L3"] if save == "score" else d["best"]["miou"]["L3"]
-        t = [l3(run(n)) for n in arms["pixels"]]
-        gain = l3(run(arms["pixels"][0])) - l3(run("mm5b_pixels_all_unet_lr2e-05_plateau_s42"))
-        lead = float(np.mean(t) - np.mean(o))
-        out[save] = {"terramind_L3": t, "ours_L3": o, "lead": lead, "X": max(3.0, gain), "fires": fires(lead, gain)}
-    out["fires"] = any(out[k]["fires"] for k in SAVES)
+        t = {n[-3:]: l3(run(n)) for n in arms["pixels"]}
+        gain = t["s42"] - l3(run("mm5b_pixels_all_unet_lr2e-05_fixed_s42"))
+        for who, x in (("all seeds", list(t.values())), ("seed 44, unpicked", [t["s44"]])):
+            lead = float(np.mean(x) - np.mean(o))
+            out[f"{save}, {who}"] = {"terramind_L3": t, "ours_L3": o, "lead": lead, "X": max(3.0, gain), "fires": fires(lead, gain)}
+    out["fires"] = any(x["fires"] for x in list(out.values()))
     TF.put(OUT / "lead.json", {"when": TF.now(), "code_sha256": CODE, **out})
     print(json.dumps(out, indent=1))
     return 0
@@ -427,6 +435,10 @@ def cmd_read(a) -> int:
         for n, q in both[save]["pairs"].items():
             md += ["", f"## {n} ({name})", "", "| | first | second | difference | 95% interval | largest seed gap |", "|---|---|---|---|---|---|"]
             md += [f"| {k} | {c['terramind']:.3f} | {c['ours']:.3f} | {c['difference']:+.3f} | {c['ci'][0]:+.3f} to {c['ci'][1]:+.3f} | {c['largest_seed_gap']:.3f} |" for k, c in q.items()]
+        md += ["", f"## Seed by seed, each level alone ({name}; seed 44 chose nothing, 42 and 43 also chose the setting)", "", "| run | L1 | L2 | L3 | agreement |", "|---|---|---|---|---|"]
+        for w in [*OURS, *(f"{n}@{save}" for k in ("pixels", "tokens") for n in arms.get(k, []))]:
+            q = stats(load(w, "alone"), W[:2])
+            md += [f"| {w} | " + " | ".join(f"{q[f'miou{k}'][0]:.2f}" for k in LV) + f" | {q['agree'][0]:.3f} |"]
         md += ["", f"## One sample ({name})", "", json.dumps(both[save]["one_sample"], indent=1)]
     (OUT / "read.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
