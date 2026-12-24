@@ -4,8 +4,9 @@
 `mor` env. The training loop, both saves and the checks inside a run are terramind_ft.py's cmd_train, unchanged. This file gives it
 reBEN's images, labels, classes, patch draws and length, and holds reBEN's own checks. Test labels are never opened here.
     train --way .. --decoder .. --lr .. --full F --decay D [--input tokens] [--levels 3] [--seed S]      GPU, resumable
+          --checkpoint recomputes the encoder's blocks in the backward pass: less card memory, slower, the same training
           one epoch of warm-up, the full rate to the end of epoch F, then linearly to 0 over D epochs (D = 0: no decay)
-    gate [--only B1,..]        B1, B2, B8 and B10 need a card; records in OUT/reben_gate.json
+    gate [--only B1,..]        B1, B2, B8 and B10 need a card, and B11 also runs there; records in OUT/reben_gate.json
 
 The images are the packed native rasters our tokens came from (12 S2 bands in DN, S1 in dB as VH, VV; 120 px): turned at 120 px, then
 one bilinear step to 224 and the tokenizers' standardization, as our tokenizers got them. The loss and the scores are at 120 px.
@@ -21,8 +22,11 @@ B6  labels equal the root's own turned maps (control: one turn further), and L1 
     L1 and L2 on every training and selection pixel (control: a tree with two leaves swapped)
 B7  the scorer is the one our reBEN read uses (control: another matrix); true maps read 100
 B8  TerraMind reads our stored codes of each sensor: terramind_ft.py's token check and limits, on S2 and on S1
-B9  a run stopped after an epoch and resumed ends where an uninterrupted one does (CPU, tiny; control: another seed)
+B9  a run stopped after an epoch and resumed ends where an uninterrupted one does, and so does one with --checkpoint (CPU, tiny;
+    control: another seed)
 B10 frozen, tokens and L3-only runs work; a frozen encoder does not move (control: a trained one does); the length rule's factors
+B11 --checkpoint gives the same loss and the same gradient of every parameter as without it, and does run the blocks twice (CPU in
+    fp32, and on a card under fp16; controls: a recompute that loses one block's gradient, which the loss alone cannot see; another seed)
 """
 from __future__ import annotations
 
@@ -118,6 +122,9 @@ def split_input(x) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------- the network
+RECOMPUTE = False                                                              # --checkpoint
+
+
 def build(source: str, decoder: str, levels=(1, 2, 3), seed: int = 42, pretrained: bool = True):
     import functools
     import torch
@@ -134,6 +141,10 @@ def build(source: str, decoder: str, levels=(1, 2, 3), seed: int = 42, pretraine
     finally:
         torch.load = load
     torch.set_float32_matmul_precision("highest")
+    if RECOMPUTE:
+        from torch.utils.checkpoint import checkpoint
+        for b in m.encoder.encoder:
+            b.forward = (lambda f: lambda *a, **k: checkpoint(f, *a, use_reentrant=False, **k))(b.forward)
     return m
 
 
@@ -152,8 +163,10 @@ def factor(step: int, full: int, decay: int) -> float:
     return 1.0 if step < full * E else max(0.0, ((full + decay) * E - step) / (decay * E))
 
 
-def install(full: int = 1, decay: int = 1) -> None:
+def install(full: int = 1, decay: int = 1, recompute: bool = False) -> None:
     """Gives terramind_ft.py's loop reBEN's parts; the loop itself is not touched."""
+    global RECOMPUTE
+    RECOMPUTE = recompute
     TF.Data, TF.parents, TF.build, TF.forward, TF.run_name = Data, parents, build, forward, run_name
     TF.heads = lambda m, f: {k: h(f, (NATIVE, NATIVE)) for k, h in m.levels.items()}
     TF.E, TF.WARM, TF.NCLS, TF.RECORDED, TF.CODE = E, E, {1: 5, 2: 15, 3: 31}, {}, CODE
@@ -275,6 +288,70 @@ def b8() -> dict:
     return {"B8": {"ok": all(q["ok"] for q in out.values()), **out}}
 
 
+def b9() -> dict:
+    base = ("--way", "all", "--decoder", "upernet", "--lr", "1e-4", "--seed")
+    out = {"whole": TF.tiny("whole", *base, "42"), "resumed": TF.tiny("resumed", *base, "42", resume=True),
+           "checkpoint": TF.tiny("checkpoint", *base, "42", "--checkpoint"), "ctrl": TF.tiny("ctrl", *base, "43")}
+    gap = {k: max(abs(out["whole"]["hist"][e] - out[k]["hist"][e]) for e in out["whole"]["hist"]) for k in out}
+    return {"B9": {"ok": max(gap["resumed"], gap["checkpoint"]) < 1e-5 < gap["ctrl"], "loss_difference": gap,
+                   "same_weights": {k: out["whole"]["last_weights_sha256"] == q["last_weights_sha256"] for k, q in out.items()}}}
+
+
+def b11() -> dict:
+    """Loss and gradients with and without --checkpoint, both inputs, from the same weights, patches and random state."""
+    global RECOMPUTE
+    import torch
+    import torch.nn.functional as F
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    D, res = {s: Data(s) for s in ("pixels", "tokens")}, {}
+    w = picks(2, 0, 7)
+    y = torch.from_numpy(np.stack([D["pixels"].label(q) for q in w])).long().to(dev)
+    par = {k: torch.from_numpy(np.asarray(p)).long().to(dev) for k, p in parents().items()}
+
+    def run(source, recompute, seed=42, lose=False):
+        global RECOMPUTE
+        RECOMPUTE = recompute
+        m = build(source, "upernet", seed=seed, pretrained=False).to(dev).train()
+        calls, blocks = [0], m.encoder.encoder
+        blocks[5].attn.register_forward_hook(lambda *_: calls.__setitem__(0, calls[0] + 1))
+        if lose:
+            def cut(f):
+                def g(x, *a, **k):
+                    with torch.no_grad():
+                        d = f(x, *a, **k) - x                                 # the block's own part, without its gradient
+                    return x + d
+                return g
+            blocks[5].forward = cut(blocks[5].forward)
+        torch.manual_seed(0)
+        x = torch.from_numpy(np.stack([D[source].image(q) for q in w])).to(dev)
+        with torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"):
+            o = TF.heads(m, forward(m, x, source))
+        loss = sum(F.cross_entropy(q.float(), par[int(k[1])][y], ignore_index=0) for k, q in o.items()) / len(o)
+        (loss * (1024 if dev == "cuda" else 1)).backward()
+        return float(loss), {n: None if p.grad is None else p.grad.float().cpu() for n, p in m.named_parameters()}, calls[0]
+
+    def apart(a, b):
+        """The largest relative difference of one parameter's gradient."""
+        if any((a[n] is None) != (b[n] is None) for n in a):
+            return float("inf")
+        return max(float((a[n] - b[n]).norm() / a[n].norm().clamp_min(1e-12)) for n in a if a[n] is not None)
+
+    limit = {"cpu": 1e-5, "cuda": 1e-2}[dev]
+    for s in D:
+        l0, g0, c0 = run(s, False)
+        q, twice = {}, 0
+        for k, a in {"on": {}, "ctrl_lost_gradient": {"lose": True}, "ctrl_other_seed": {"seed": 43}}.items():
+            l, g, c = run(s, True, **a)
+            q[k] = {"loss": abs(l - l0), "gradient": apart(g0, g)}
+            twice = c if k == "on" else twice
+            print(s, k, q[k], TF.rss(), "GB", flush=True)
+        res[s] = {"loss": l0, "with_gradient": sum(g is not None for g in g0.values()), **q, "block_calls": [c0, twice],
+                  "ok": q["on"]["loss"] < limit and q["on"]["gradient"] < limit and [c0, twice] == [1, 2] and q["ctrl_lost_gradient"]["loss"] < limit
+                  and q["ctrl_lost_gradient"]["gradient"] > 0.1 and q["ctrl_other_seed"]["loss"] > limit}
+    RECOMPUTE = False
+    return {f"B11 {dev}": {"ok": all(q["ok"] for q in res.values()), "limit": limit, **res}}
+
+
 def b10() -> dict:
     runs = {"frozen": ("--way", "frozen", "--decoder", "upernet"), "tokens": ("--way", "all", "--decoder", "upernet", "--input", "tokens"),
             "L3 only": ("--way", "all", "--decoder", "upernet", "--levels", "3")}
@@ -290,8 +367,8 @@ def cmd_gate(a) -> int:
     import torch
     torch.set_num_threads(4)
     install()
-    names = [f"B{i}" for i in range(1, 11)]
-    fn = {"B1": b1_b2, "B3": lambda: {"B3": TF.k3()["K3"]}, "B4": b4_b5_b6, "B7": b7, "B8": b8, "B9": lambda: {"B9": TF.k9()["K9"]}, "B10": b10}
+    names = [f"B{i}" for i in range(1, 11)] + ["B11 cpu", "B11 cuda"]
+    fn = {"B1": b1_b2, "B3": lambda: {"B3": TF.k3()["K3"]}, "B4": b4_b5_b6, "B7": b7, "B8": b8, "B9": b9, "B10": b10, "B11": b11}
     f = TF.OUT / "reben_gate.json"
     for k in a.only.split(",") if a.only else list(fn):
         t = time.time()
@@ -308,7 +385,7 @@ def cmd_gate(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("gate").add_argument("--only", help="B1 (with B2), B3, B4 (with B5, B6), B7, B8, B9, B10")
+    sub.add_parser("gate").add_argument("--only", help="B1 (with B2), B3, B4 (with B5, B6), B7, B8, B9, B10, B11")
     p = sub.add_parser("train")
     p.add_argument("--way", choices=("all", "frozen"), required=True)
     p.add_argument("--decoder", choices=("unet", "upernet"), required=True)
@@ -318,6 +395,7 @@ def main() -> int:
     p.add_argument("--input", choices=("pixels", "tokens"), default="pixels")
     p.add_argument("--levels", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--checkpoint", action="store_true")
     p.add_argument("--smoke", choices=("cpu", "gpu"))
     p.add_argument("--die-after", type=int, default=0)
     p.add_argument("--expect-gpu", default="TITAN V")
@@ -329,7 +407,7 @@ def main() -> int:
     if a.full is None or a.decay is None or a.full < 1 or a.decay < 0:
         raise SystemExit("--full and --decay give the length, in epochs")
     a.schedule, a.repeat = "fixed", False
-    install(a.full, a.decay)
+    install(a.full, a.decay, a.checkpoint)
     return TF.cmd_train(a)
 
 
