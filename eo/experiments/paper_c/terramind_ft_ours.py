@@ -7,7 +7,8 @@ crops and the output folder by OURS. Nothing is written to that step's folders.
     gen   --model s5_42|s5_43 --path dir1|dir2|dir3 [--max-minutes M]   on lts4, from the checkout the test maps came from
     site  the same card regenerates chunk 0 of a stored TEST unit bit for bit (control: the other seed's differs)
     decode --model ..          on the workstation (a2seg env)
-    score                      CPU: the vote of 8 against the labels (control: the maps one crop over)
+    score                      CPU: the vote of 8 against the labels (control: another crop's map, terramind_ft.py's own; the crop next door is
+                               the same scene, and scores up to 0.67 of the right one at L1)
 Environment: OURS (output), and for gen and site OURS_CODE (the checkout), STEP6_READ_OUT, STEP6_SITE_DATA, STEP6_SITE_RUNS.
 """
 from __future__ import annotations
@@ -111,20 +112,19 @@ def cmd_score(a) -> int:
     at = {int(s): i for i, s in enumerate(np.load(lab / "samples.npy"))}
     y = np.load(lab / "labels.npy", mmap_mode="r")
     par = {1: R.P1, 2: R.P2, 3: np.arange(19, dtype=np.uint8)}
-    out = {}
+    out, other = {}, R.derangement(N, 0)
     for m in MODELS:
         for lv in (1, 2, 3):
             n, x = R.NCLS[lv], np.load(OURS / "maps" / m / f"dir{lv}_L{lv}.npy", mmap_mode="r")
             cm = {k: np.zeros((n, n), np.int64) for k in ("full", "ctrl")}
-            prev = R.vote(np.asarray(x[N - 1]), n + 1)
+            votes = np.stack([R.vote(np.asarray(x[i]), n + 1) for i in range(N)])
             for i, s in enumerate(v.sample_idx):
                 t = par[lv][np.asarray(y[at[int(s)]])]
-                p, L = R.vote(np.asarray(x[i]), n + 1), t > 0
-                for k, q in (("full", p), ("ctrl", prev)):
+                L = t > 0
+                for k, q in (("full", votes[i]), ("ctrl", votes[other[i]])):
                     cm[k] += np.bincount((t[L].astype(np.int64) - 1) * n + q[L] - 1, minlength=n * n).reshape(n, n)
-                prev = p
             out.setdefault(m, {})[f"L{lv}"] = {k: 100 * float(R.miou(c)) for k, c in cm.items()} | {"cm": cm["full"].tolist()}
-    ok = all(z["ctrl"] < 0.6 * z["full"] for q in out.values() for z in q.values())
+    ok = all(z["ctrl"] < 0.5 * z["full"] for q in out.values() for z in q.values())
     (OURS / "score.json").write_text(json.dumps({"when": time.strftime("%F %T"), "ok": ok, "code_sha256": CODE, "models": out}, indent=1))
     print(ok, {m: {k: (round(z["full"], 2), round(z["ctrl"], 2)) for k, z in q.items()} for m, q in out.items()})
     return 0 if ok else 1
