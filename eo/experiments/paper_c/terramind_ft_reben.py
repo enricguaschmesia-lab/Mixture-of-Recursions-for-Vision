@@ -4,7 +4,8 @@
 `mor` env. The training loop, both saves and the checks inside a run are terramind_ft.py's cmd_train, unchanged. This file gives it
 reBEN's images, labels, classes, patch draws and length, and holds reBEN's own checks. Test labels are never opened here.
     train --way .. --decoder .. --lr .. --full F --decay D [--input tokens] [--levels 3] [--seed S]      GPU, resumable
-          --checkpoint recomputes the encoder's blocks in the backward pass: less card memory, slower, the same training
+          --checkpoint recomputes the encoder's blocks in the backward pass: less card memory, slower; refused on a card unless B11
+          passed there on this code
           one epoch of warm-up, the full rate to the end of epoch F, then linearly to 0 over D epochs (D = 0: no decay)
     gate [--only B1,..]        B1, B2, B8 and B10 need a card, and B11 also runs there; records in OUT/reben_gate.json
 
@@ -26,7 +27,8 @@ B9  a run stopped after an epoch and resumed ends where an uninterrupted one doe
     control: another seed)
 B10 frozen, tokens and L3-only runs work; a frozen encoder does not move (control: a trained one does); the length rule's factors
 B11 --checkpoint gives the same loss and the same gradient of every parameter as without it, and does run the blocks twice (CPU in
-    fp32, and on a card under fp16; controls: a recompute that loses one block's gradient, which the loss alone cannot see; another seed)
+    fp32, and on a card under fp16; controls: a recompute that loses one block's gradient, which the loss alone cannot see; another seed).
+    On a card it is needed only for --checkpoint; `off_again`, the same step twice without it, says how far a card repeats itself
 """
 from __future__ import annotations
 
@@ -337,13 +339,22 @@ def b11() -> dict:
             return float("inf")
         return max(float((a[n] - b[n]).norm() / a[n].norm().clamp_min(1e-12)) for n in a if a[n] is not None)
 
+    def worst(a, b):
+        """The three parameters furthest apart: relative difference, the gradient's norm, name; and the difference over all of them."""
+        both = [n for n in a if a[n] is not None and b[n] is not None]
+        d = sorted(((float((a[n] - b[n]).norm() / a[n].norm().clamp_min(1e-12)), float(a[n].norm()), n) for n in both), reverse=True)
+        return d[:3] + [math.sqrt(sum(float((a[n] - b[n]).norm()) ** 2 for n in both) / sum(float(a[n].norm()) ** 2 for n in both))]
+
     limit = {"cpu": 1e-5, "cuda": 1e-2}[dev]
     for s in D:
         l0, g0, c0 = run(s, False)
         q, twice = {}, 0
+        l, g, _ = run(s, False)
+        q["off_again"] = {"loss": abs(l - l0), "gradient": apart(g0, g), "worst": worst(g0, g)}
+        print(s, "off_again", q["off_again"], flush=True)
         for k, a in {"on": {}, "ctrl_lost_gradient": {"lose": True}, "ctrl_other_seed": {"seed": 43}}.items():
             l, g, c = run(s, True, **a)
-            q[k] = {"loss": abs(l - l0), "gradient": apart(g0, g)}
+            q[k] = {"loss": abs(l - l0), "gradient": apart(g0, g), "worst": worst(g0, g)}
             twice = c if k == "on" else twice
             print(s, k, q[k], TF.rss(), "GB", flush=True)
         res[s] = {"loss": l0, "with_gradient": sum(g is not None for g in g0.values()), **q, "block_calls": [c0, twice],
@@ -360,7 +371,7 @@ def b10() -> dict:
     moved = {k: q["encoder_moved"] for k, q in out.items()}
     f = [round(factor(int(x * E), 10, 4), 6) for x in (0, .5, 1, 9.9, 10, 12, 14)]
     flat = factor(39 * E + 5, 40, 0)
-    return {"B10": {"ok": list(moved.values()) == [False, True, True] and all(math.isfinite(q["best"]["ce"]) for q in out.values()) and f == [0, .5, 1, 1, 1, .5, 0] and flat == 1.0,
+    return {"B10": {"ok": list(moved.values()) == [False, True, True] and all(math.isfinite(q["best"]["ce"]) for q in out.values()) and f == [0, round(int(.5 * E) / E, 6), 1, 1, 1, .5, 0] and flat == 1.0,
                     "encoder_moved": moved, "factors": f, "levels_of_L3_only": list(out["L3 only"]["best"]["miou"]), "main_memory_GB": max(q["main_memory_GB"] for q in out.values())}}
 
 
@@ -368,19 +379,23 @@ def cmd_gate(a) -> int:
     import torch
     torch.set_num_threads(4)
     install()
-    names = [f"B{i}" for i in range(1, 11)] + ["B11 cpu", "B11 cuda"]
+    names = [f"B{i}" for i in range(1, 11)] + ["B11 cpu"]                       # "B11 cuda" is asked of --checkpoint alone
     fn = {"B1": b1_b2, "B3": lambda: {"B3": TF.k3()["K3"]}, "B4": b4_b5_b6, "B7": b7, "B8": b8, "B9": b9, "B10": b10, "B11": b11}
     f = TF.OUT / "reben_gate.json"
+    bad = []
     for k in a.only.split(",") if a.only else list(fn):
         t = time.time()
         r = fn[k]()
+        bad += [q for q, z in r.items() if not z["ok"]]
         res = json.loads(f.read_text()) if f.exists() else {}
         res = (res if res.get("code_sha256") == CODE else {}) | r                 # read again: another part may have written meanwhile
         res |= {"when": TF.now(), "code_sha256": CODE, "ok": all(res.get(q, {}).get("ok") for q in names)}
         TF.put(f, json.loads(json.dumps(res, default=str)))
         print(json.dumps(r, default=str), f"{time.time() - t:.0f} s, main memory {TF.rss()} GB", flush=True)
     print("gate", "PASS" if res["ok"] else "not passed: " + ", ".join(k for k in names if not res.get(k, {}).get("ok")))
-    return 0
+    if bad:
+        print("FAILED here:", ", ".join(bad))
+    return 1 if bad else 0
 
 
 def main() -> int:
@@ -407,6 +422,11 @@ def main() -> int:
         a.full, a.decay = 1, 1
     if a.full is None or a.decay is None or a.full < 1 or a.decay < 0:
         raise SystemExit("--full and --decay give the length, in epochs")
+    if a.checkpoint and a.smoke != "cpu":
+        f = TF.OUT / "reben_gate.json"
+        g = json.loads(f.read_text()) if f.exists() else {}
+        if g.get("code_sha256") != CODE or not g.get("B11 cuda", {}).get("ok"):
+            raise SystemExit("--checkpoint has not passed B11 on a card on this code")
     a.schedule, a.repeat = "fixed", False
     install(a.full, a.decay, a.checkpoint)
     return TF.cmd_train(a)
