@@ -58,7 +58,8 @@ CKPT = Path("/data/enric/hf/hub/models--ibm-esa-geospatial--TerraMind-1.0-base/s
 TEN_TT = ["BLUE", "GREEN", "RED", "RED_EDGE_1", "RED_EDGE_2", "RED_EDGE_3", "NIR_BROAD", "NIR_NARROW", "SWIR_1", "SWIR_2"]
 E, BATCH, WARM = PX.E, PX.BATCH, PX.WARM
 WD, CLIP = 0.05, 1.0
-EPOCHS = {"plateau": 50, "halve": 100}
+EPOCHS = {"plateau": 50, "halve": 100, "fixed": 25}
+FULL_TO = 18                                              # "fixed": the full rate to the end of this epoch, then linearly to 0
 HALVE_PATIENCE, SAVE_EVERY = 5, 3
 NCLS = {1: 4, 2: 9, 3: 18}
 RECORDED = {42: PX.OUT / "run_P" / "done.json", 43: PX.OUT / "s43" / "run_P" / "done.json"}       # the views our own runs saw
@@ -207,6 +208,13 @@ def score(cm: np.ndarray) -> float:
     return 100 * float(R.miou(cm))
 
 
+def fixed_factor(step: int) -> float:
+    """25 epochs whatever the losses do: one of warm-up, the full rate to the end of epoch 18, a linear decay to 0 over the last 7."""
+    if step < WARM:
+        return step / WARM
+    return min(1.0, max(0.0, (EPOCHS["fixed"] * E - step) / ((EPOCHS["fixed"] - FULL_TO) * E)))
+
+
 def cmd_train(a) -> int:
     import torch
     import torch.nn.functional as F
@@ -275,6 +283,8 @@ def cmd_train(a) -> int:
             return step / warm
         if a.schedule == "halve":
             return S["factor"]
+        if a.schedule == "fixed":
+            return fixed_factor(step)
         t0, d = (S["fired"]["step"], S["fired"]["decay_steps"]) if S["fired"] else (PX.EPOCHS * E - PX.DECAY, PX.DECAY)
         return 1.0 if step < t0 else max(0.0, (t0 + d - step) / d)
 
@@ -333,7 +343,7 @@ def cmd_train(a) -> int:
                 S["stall_from"] = ep
             elif ep - S["stall_from"] > HALVE_PATIENCE:
                 S["factor"], S["stall_from"] = S["factor"] * 0.5, ep
-        elif S["fired"] is None and ep * E < PX.EPOCHS * E - PX.DECAY and fires(S["hist"], ep, PX.PATIENCE, PX.REL):
+        elif a.schedule == "plateau" and S["fired"] is None and ep * E < PX.EPOCHS * E - PX.DECAY and fires(S["hist"], ep, PX.PATIENCE, PX.REL):
             d = E * decay_epochs(ep, PX.DECAY_FRAC, PX.MIN_DECAY)
             stop = min(ep * E + d, PX.EPOCHS * E)
             S["fired"] = {"epoch": ep, "step": ep * E, "decay_steps": stop - ep * E, "stop_step": stop}
@@ -633,6 +643,8 @@ def k8() -> dict:
            "checks_kept": d["choice"]["schedule"] == "halve" and d["choice"]["input"] == "ten",
            "ctrl_wrong_margin_changes_it": ctl["choice"]["schedule"] == "plateau",
            "save_rule": top_epoch({"1": {"L1": 5, "L3": 1}, "2": {"L1": 4, "L3": 4}, "3": {"L1": 4, "L3": 4}}, {"1": .1, "2": .3, "3": .2}) == 3,
+           "fixed_length": [round(fixed_factor(int(x * E)), 6) for x in (0, .5, 1, 10, 18, 21.5, 25)] == [0, .5, 1, 1, 1, .5, 0] and WARM == E,
+           "fixed_never_early": 0 < fixed_factor(25 * E - 1) < 1e-3 and fixed_factor(18 * E + 1) < 1 == fixed_factor(18 * E - 1),
            "save_rule_is_not_lowest_loss": top_epoch({"1": {"L3": 1}, "2": {"L3": 2}}, {"1": .1, "2": .3}) == 2}
     return {"K8": {"ok": all(res.values()), **res, "runs": [len(x) for x in (oa, ob, oc, od)]}}
 
@@ -668,7 +680,7 @@ def k9() -> dict:
 
 
 def k10() -> dict:
-    runs = {"frozen, UPerNet": ("--way", "frozen", "--decoder", "upernet"),
+    runs = {"frozen, UPerNet": ("--way", "frozen", "--decoder", "upernet", "--schedule", "fixed"),
             "trained, UPerNet, released schedule, ten bands": ("--way", "all", "--decoder", "upernet", "--schedule", "halve", "--input", "ten"),
             "trained, U-Net, tokens": ("--way", "all", "--decoder", "unet", "--input", "tokens")}
     out = {k: tiny(f"k10_{i}", *v, "--lr", "1e-4", on="gpu") for i, (k, v) in enumerate(runs.items())}
@@ -707,7 +719,7 @@ def main() -> int:
     p.add_argument("--way", choices=("all", "frozen"), required=True)
     p.add_argument("--decoder", choices=("unet", "upernet"), required=True)
     p.add_argument("--lr", type=float, required=True)
-    p.add_argument("--schedule", choices=("plateau", "halve"), default="plateau")
+    p.add_argument("--schedule", choices=("plateau", "halve", "fixed"), default="plateau")
     p.add_argument("--input", choices=("pixels", "ten", "tokens", "rebuilt"), default="pixels")
     p.add_argument("--levels", type=int, nargs="+", default=[1, 2, 3])
     p.add_argument("--seed", type=int, default=42)
