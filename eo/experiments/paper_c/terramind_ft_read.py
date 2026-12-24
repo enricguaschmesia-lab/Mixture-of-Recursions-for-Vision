@@ -3,6 +3,7 @@
 
     predict --run NAME --save score|loss --split val|test (mor env)   TerraMind's maps; test needs OUT/GO_TEST
     count   --who ours_42|ours_43|NAME@score|NAME@loss    (CPU)       per-scene counts of one model's maps on the test crops
+            --who NAME1+NAME2+NAME3@score|loss                        the same for three networks, each trained on one level only
     lead                                                  (CPU)       does the condition for retuning our own recipe fire? (selection crops)
     check                                                 (CPU)       our counts give our stored numbers (control: another crop's maps)
     selftest                                              (CPU)       the counts and the verdicts on made-up input
@@ -197,7 +198,22 @@ def cached(maps):
     return lru_cache(maxsize=None)(lambda i: tuple(np.array(q, np.uint8) for q in maps(int(i))))
 
 
+def separate(who: str):
+    """ways() for three networks that share nothing, each trained on one level: who is "L1 run+L2 run+L3 run@save"."""
+    names, save = who.split("@")
+    runs = names.split("+")
+    if [json.loads((TF.RUNS / n / "done.json").read_text())["cfg"]["levels"] for n in runs] != [[k] for k in LV]:
+        raise SystemExit(f"{who}: not one network for L1, one for L2 and one for L3")
+    m = {s: [np.load(TF.RUNS / n / f"maps_test_{save}" / f"{s}_L{k}.npy", mmap_mode="r") for n, k in zip(runs, LV)] for s in ("argmax", "wrong")}
+    return {"alone": lambda i: tuple(q[i] for q in m["argmax"]), "wrong": lambda i: tuple(q[i] for q in m["wrong"])}
+
+
 COUNTING = hashlib.sha256("".join(inspect.getsource(f) for f in (tally, ways, cached)).encode()).hexdigest()
+COUNTING_SEPARATE = hashlib.sha256((COUNTING + inspect.getsource(separate)).encode()).hexdigest()
+
+
+def counting(who: str) -> str:
+    return COUNTING_SEPARATE if "+" in who else COUNTING
 
 
 def cmd_count(a) -> int:
@@ -205,22 +221,22 @@ def cmd_count(a) -> int:
     scene, names = R.scene_index(v, np.arange(len(v)))
     truth = np.load(R.OUT / "labels" / "truth_L3.npy", mmap_mode="r")
     sig = R.derangement(len(v), 0)
-    W, out = ways(a.who), COUNTS
+    W, out = (separate if "+" in a.who else ways)(a.who), COUNTS
     out.mkdir(parents=True, exist_ok=True)
     for name in (a.ways.split(",") if a.ways else W):
         f = out / f"{a.who}__{name}.npz"
-        if f.exists() and str(np.load(f)["code"]) == COUNTING:
+        if f.exists() and str(np.load(f)["code"]) == counting(a.who):
             continue
         t = time.time()
         z = tally(cached(W[name]), truth, scene, len(names), sig)             # 3,389 x 3 maps of 50 KB: 0.5 GB
-        np.savez(f, code=COUNTING, scenes=np.array(names), **z)
+        np.savez(f, code=counting(a.who), scenes=np.array(names), **z)
         print(f"{a.who} {name}: {time.time() - t:.0f} s", flush=True)
     return 0
 
 
 def load(who: str, way: str) -> dict:
     z = dict(np.load(COUNTS / f"{who}__{way}.npz"))
-    if str(z.pop("code")) != COUNTING:
+    if str(z.pop("code")) != counting(who):
         raise SystemExit(f"{who} {way}: counted by another version")
     return z
 
@@ -288,6 +304,12 @@ def agreement(c: dict, bar: float = 0.02) -> str:
     return "as consistent" if lo > -bar else "not settled"
 
 
+def triples(arms: dict) -> list:
+    """The networks trained on one level only, put together by seed: every seed that all three levels have."""
+    by = [{n[-3:]: n for n in arms.get(f"L{k}_only", [])} for k in LV]
+    return ["+".join(b[s] for b in by) for s in sorted(set(by[0]) & set(by[1]) & set(by[2]))]
+
+
 def explains(c: dict) -> str:
     """A part of the L3 gap is named only if it is at least 3 points with its interval above 0 (plan, Section 7)."""
     return "named" if c["difference"] >= 3 and c["ci"][0] > 0 else "not named"
@@ -338,6 +360,8 @@ def cmd_selftest(a) -> int:
     ok["retuning_condition"] = [fires(x, g) for x, g in ((2, 0), (3.5, 0), (3.5, 5), (-1, 5), (6, 5))] == [True, False, True, False, False]
     ok["clearly_ahead"] = [clearly_ahead(*x) for x in (([30, 31], [30, 31], [25, 25.5]), ([26, 25.4], [26, 25.4], [25, 25.5]), ([24], [30, 24], [25, 25]), ([30], [40, 30], [25, 25]))] == \
         [True, False, False, False]
+    ok["one_network_a_level"] = triples({"L1_only": ["a_s42", "a_s43"], "L2_only": ["b_s43", "b_s42"], "L3_only": ["c_s42", "c_s43", "c_s44"]}) == \
+        ["a_s42+b_s42+c_s42", "a_s43+b_s43+c_s43"] and triples({"L3_only": ["c_s42"]}) == [] and counting("a+b+c@score") != counting("a@score") == COUNTING
     ok["seed_gap"] = np.allclose([seed_gap(x) for x in ([40, 48], [40, 44, 48], [40, 48, 40, 48, 44])], [8, 16 / 3, 4.8]) and seed_gap([1, 2, 6]) != 5
     ok["input_words"] = [explains({"difference": d, "ci": [lo, 9]}) for d, lo in ((5, 1), (2.9, 1), (5, -1), (-5, -9))] == ["named"] + ["not named"] * 3
     ok["gap_share"] = gap_share([40, 41, 42], [30, 33], [20, 20], "named") == [.5, 8 / 21] and gap_share([40], [30], [20], "not named") == [None] == gap_share([19], [18], [20], "named")
@@ -431,6 +455,9 @@ def cmd_lead(a) -> int:
     return 0
 
 
+#: what every map is shown with: accuracy, agreement, all three right, all three agreeing on a wrong answer
+FRONT = {"miou1": "L1 mIoU", "miou2": "L2 mIoU", "miou3": "L3 mIoU", "agree": "agreement (0 chance, 1 always)", "right": "all three right, %", "wrong_agree": "agree on a wrong answer, %"}
+show = lambda q: " | ".join(f"{q[k]:.{3 if k == 'agree' else 2}f}" for k in FRONT)
 KEYS = ("miou1", "miou2", "miou3", "miou3_common", "agree", "agree_share", "right", "wrong_agree", "right_classes_equal")
 
 
@@ -439,11 +466,12 @@ def one_read(arms: dict, save: str, W: np.ndarray) -> dict:
     at = lambda runs: [f"{n}@{save}" for n in runs]
     get = lambda whos, way: mean([stats(load(w, way), W) for w in whos])
     ours, tm = list(OURS), at(arms["pixels"])
-    for w in [x for k, x in arms.items() if k in ("pixels", "tokens", "rebuilt")]:
-        for n in at(w):
-            wr, al = (stats(load(n, y), W)["miou3"][0] for y in ("wrong", "alone"))
-            if not wr < 0.5 * al:
-                raise SystemExit(f"{n}: on another crop's image it still reads {wr:.1f} of {al:.1f}: the read is invalid")
+    three = at(triples(arms))
+    for n in [*at([n for k in ("pixels", "tokens", "rebuilt") for n in arms.get(k, [])]), *three]:
+        wr, al = (stats(load(n, y), W[:2]) for y in ("wrong", "alone"))
+        for k in LV if "+" in n else (3,):                                    # separate networks: each is checked at its own level
+            if not wr[f"miou{k}"][0] < 0.5 * al[f"miou{k}"][0]:
+                raise SystemExit(f"{n}: on another crop's image L{k} still reads {wr[f'miou{k}'][0]:.1f} of {al[f'miou{k}'][0]:.1f}: the read is invalid")
     alone, ours_alone = get(tm, "alone"), get(ours, "alone")
     pairs = {"A. each level alone": (alone, ours_alone), "B. TerraMind alone, ours in sequence": (alone, get(ours, "sequence")),
              "C. L3 with parents from the tree": (get(tm, "tree"), get(ours, "tree")), "D. best path of the tree": (get(tm, "path"), get(ours, "path"))}
@@ -452,6 +480,11 @@ def one_read(arms: dict, save: str, W: np.ndarray) -> dict:
         pairs |= {"A, TerraMind from our tokens": (k, ours_alone), "TerraMind, pixels minus tokens": (alone, k)}
     if arms.get("L3_only"):
         pairs["TerraMind trained on L3 only, minus trained on three, both by the tree"] = (get(at(arms["L3_only"]), "tree"), get(tm, "tree"))
+    if arms.get("rebuilt"):
+        pairs["A, TerraMind from the image rebuilt from our tokens"] = (get(at(arms["rebuilt"]), "alone"), ours_alone)
+    if three:                                                                 # what sharing one encoder does; decides nothing
+        sep = get(three, "alone")
+        pairs |= {"TerraMind, one shared encoder minus three separate networks": (alone, sep), "A, three separate TerraMind networks": (sep, ours_alone)}
     pairs["TerraMind over 8 turns, ours a vote of 8"] = (get(tm, "turns"), ours_alone)
     ones = {}
     for name, whos, way in (("TerraMind", tm, "dir"), ("ours alone", ours, "dir"), ("ours in sequence", ours, "chain")):
@@ -469,7 +502,12 @@ def one_read(arms: dict, save: str, W: np.ndarray) -> dict:
         extra["what_the_input_explains_L3"] = {"pixels": p["seeds"][0], "our_tokens": p["seeds"][1], "ours": q["seeds"][1],
                                                "pixels_minus_tokens": [p["difference"], p["ci"], word(p)], "tokens_minus_ours": [q["difference"], q["ci"], word(q)],
                                                "share_of_the_gap_lost_with_our_tokens_by_seed": gap_share(*p["seeds"], q["seeds"][1], word(p))}
-    return {"verdict": v, "pairs": res, "one_sample": ones, **extra}
+    maps = {"TerraMind, each level alone": alone, "ours, each level alone": ours_alone, "ours, in sequence": pairs["B. TerraMind alone, ours in sequence"][1],
+            "TerraMind, L3 with parents from the tree": pairs["C. L3 with parents from the tree"][0], "ours, L3 with parents from the tree": pairs["C. L3 with parents from the tree"][1]}
+    if three:
+        maps["TerraMind, three separate networks"] = sep
+    front = {n: {k: q[k]["point"] for k in FRONT} for n, q in maps.items()}
+    return {"verdict": v, "front": front, "pairs": res, "one_sample": ones, **extra}
 
 
 #: how far a verdict leans to TerraMind. One that leans to us, or says "level", must hold at both saves
@@ -497,6 +535,9 @@ def cmd_read(a) -> int:
           "| | verdict | TerraMind at its best-scoring save | at its lowest-loss save |", "|---|---|---|---|"]
     md += [f"| {k} | **{x}** | {first[k]} | {other[k]} |" for k, x in v.items()]
     for save, name in (("score", "best-scoring save"), ("loss", "lowest-loss save")):
+        md += ["", f"## Accuracy and agreement of each map ({name})", "", "| map | " + " | ".join(FRONT.values()) + " |", "|---" * (len(FRONT) + 1) + "|"]
+        md += [f"| {n} | {show(q)} |" for n, q in both[save]["front"].items()]
+    for save, name in (("score", "best-scoring save"), ("loss", "lowest-loss save")):
         x = both[save]
         if "what_the_input_explains_L3" in x:
             q = x["what_the_input_explains_L3"]
@@ -508,10 +549,10 @@ def cmd_read(a) -> int:
         for n, q in both[save]["pairs"].items():
             md += ["", f"## {n} ({name})", "", "| | first | second | difference | 95% interval | largest seed gap |", "|---|---|---|---|---|---|"]
             md += [f"| {k} | {c['terramind']:.3f} | {c['ours']:.3f} | {c['difference']:+.3f} | {c['ci'][0]:+.3f} to {c['ci'][1]:+.3f} | {c['largest_seed_gap']:.3f} |" for k, c in q.items()]
-        md += ["", f"## Seed by seed, each level alone ({name}; seed 44 chose nothing, 42 and 43 also chose the setting)", "", "| run | L1 | L2 | L3 | agreement |", "|---|---|---|---|---|"]
-        for w in [*OURS, *(f"{n}@{save}" for k in ("pixels", "tokens") for n in arms.get(k, []))]:
+        md += ["", f"## Seed by seed, each level alone ({name}; seed 44 chose nothing, 42 and 43 also chose the setting)", "", "| run | " + " | ".join(FRONT.values()) + " |", "|---" * (len(FRONT) + 1) + "|"]
+        for w in [*OURS, *(f"{n}@{save}" for n in [*(n for k in ("pixels", "tokens", "rebuilt") for n in arms.get(k, [])), *triples(arms)])]:
             q = stats(load(w, "alone"), W[:2])
-            md += [f"| {w} | " + " | ".join(f"{q[f'miou{k}'][0]:.2f}" for k in LV) + f" | {q['agree'][0]:.3f} |"]
+            md += [f"| {w} | {show({k: q[k][0] for k in FRONT})} |"]
         md += ["", f"## One sample ({name})", "", json.dumps(both[save]["one_sample"], indent=1)]
     (OUT / f"{PREFIX}read.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
