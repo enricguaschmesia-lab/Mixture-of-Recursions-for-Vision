@@ -319,7 +319,7 @@ def cmd_cells(a) -> int:
     for c in a.cell:
         name, d = c.split("=", 1)
         L = H.load(Path(d))
-        need(L["counts"][0, 0, 0], d)
+        need(L["counts"][0, 0, 0], d, a.depths)
         out[name] = {**run_class(N.by_modality(L, *WINDOWS["early"])), "first_100_updates": early_exits(L), "price": N.price_zero(L)["holds"]}
         print(name, out[name]["class"], out[name]["label"], out[name]["shares"])
     a.out.write_text(json.dumps(out, indent=1, default=float) + "\n")
@@ -511,6 +511,7 @@ def main() -> int:
     s.add_argument("--out", type=Path, default=None)
     c = sp.add_parser("cells")
     c.add_argument("--cell", action="append", required=True)
+    c.add_argument("--depths", type=int, default=D4, choices=(4, 5))
     c.add_argument("--out", type=Path, required=True)
     r = sp.add_parser("read")
     r.add_argument("--run-42", type=Path, required=True)
