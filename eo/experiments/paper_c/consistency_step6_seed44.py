@@ -4,7 +4,8 @@
 Nothing of the read is new: 6.4's gated file (consistency_step6_read.py, pinned by sha256) builds the model, generates,
 decodes and reads; this adds the model s5_44 to its table, gives it a folder of its own, and prints three seeds beside two.
 Said before any number: seed 44 was added after S' was read on test, and is reported so. The two-seed verdicts stand as read.
-The three-seed mean and range are printed beside them, whatever they are.
+The three-seed mean and seed gap (the mean absolute difference over all pairs of seeds; for two seeds, their difference) are
+printed beside them, whatever they are, with the agreement of the three levels beside the accuracy.
 
     on lts4, from the checkout seeds 42 and 43's maps came from (S44_CODE = code_s6read), this file pushed beside the output:
       weights                                      G1: the model holds its selected save's tensors; control: seed 42's differ
@@ -154,10 +155,27 @@ def cmd_score(C, a) -> int:
     return 0 if ok else 1
 
 
+def pair_gap(x) -> float:
+    """The seed gap: the mean absolute difference over all pairs. Unlike the range, a further seed can make it smaller."""
+    return float(np.mean([abs(a - b) for i, a in enumerate(x) for b in x[i + 1:]]))
+
+
 def seeds_line(x: list) -> dict:
-    """x: seeds 42, 43, 44, in points, unrounded."""
-    return {"seeds": x, "mean_two": float(np.mean(x[:2])), "range_two": float(np.ptp(x[:2])), "mean_three": float(np.mean(x)),
-            "range_three": float(np.ptp(x))}
+    """x: seeds 42, 43, 44, unrounded."""
+    return {"seeds": x, "mean_two": float(np.mean(x[:2])), "gap_two": pair_gap(x[:2]), "mean_three": float(np.mean(x)),
+            "gap_three": pair_gap(x), "range_three": float(np.ptp(x))}
+
+
+def agreement(models: dict) -> dict:
+    """models: seeds 42, 43 and 44's own parts of 6.4's reads. By how the three levels were written: the agreement of the three voted
+    maps (6.4's cc), the share of labelled pixels with all three levels right (%), and mIoU at L3."""
+    get = {"cc": lambda m, p: float(m[p]["joint_vote"]["cc"]["point"]), "all_right": lambda m, p: 100 * share(m["full_path_acc_vote"][p]),
+           "miou_L3": lambda m, p: 100 * share(m["miou"][p]["3"])}
+    return {f"{p}_{k}": seeds_line([f(models[t], p) for t in (*OLD, TAG)]) for p in ("dir", "chain", "rev") for k, f in get.items()}
+
+
+def share(x) -> float:
+    return float(x["point"] if isinstance(x, dict) else x)
 
 
 def cmd_table(C, a) -> int:
@@ -169,11 +187,12 @@ def cmd_table(C, a) -> int:
         raise SystemExit("the reads used another resampling of the scenes")
     res, md = {"when": C.now(), "test": {}, "selection": {}}, [
         "Seed 44 was added after S' was read on test. The two-seed verdicts stand as read.", "",
-        "| Crops | Decision | Level | Seed 42 | Seed 43 | Seed 44 | Mean of two | Range | Mean of three [95%] | Range |", "|" + "---|" * 10]
+        "| Crops | Decision | Level | Seed 42 | Seed 43 | Seed 44 | Mean of two | Seed gap | Mean of three [95%] | Seed gap | Range |",
+        "|" + "---|" * 11]
 
     def row(crops, name, lv, r, ci=None):
-        md.append(f"| {crops} | {name} | L{lv} | " + " | ".join(f"{s:.2f}" for s in r["seeds"]) + f" | {r['mean_two']:.2f} | {r['range_two']:.2f}"
-                  f" | {r['mean_three']:.2f}" + (f" [{ci[0]:.2f}, {ci[1]:.2f}]" if ci else "") + f" | {r['range_three']:.2f} |")
+        md.append(f"| {crops} | {name} | L{lv} | " + " | ".join(f"{s:.2f}" for s in r["seeds"]) + f" | {r['mean_two']:.2f} | {r['gap_two']:.2f}"
+                  f" | {r['mean_three']:.2f}" + (f" [{ci[0]:.2f}, {ci[1]:.2f}]" if ci else "") + f" | {r['gap_three']:.2f} | {r['range_three']:.2f} |")
     for name in C.GAP_NAMES:
         for lv in C.LEVELS:
             st = [C.miou_stat(z[t][f"{t}__{name}_{lv}"], W) for t in (*OLD, TAG)]
@@ -185,6 +204,16 @@ def cmd_table(C, a) -> int:
     for lv in C.LEVELS:
         r = res["selection"][f"dir_{lv}"] = seeds_line([old[t][f"L{lv}"]["full"] for t in OLD] + [new[TAG][f"L{lv}"]["full"]])
         row("selection", "dir", lv, r)
+    md += ["", "Test crops only. The interval is over the 29 test scenes, not over seeds. Seed gap: the mean absolute difference over all pairs of seeds.", "",
+           "| Levels written | Measure | Seed 42 | Seed 43 | Seed 44 | Mean of two | Seed gap | Mean of three | Seed gap | Range |", "|" + "---|" * 10]
+    m = json.loads((STEP6 / "read/read_all.json").read_text())["models"]
+    res["agreement"] = agreement({**{t: m[t] for t in OLD}, TAG: json.loads((OUT / f"read_all_{TAG}.json").read_text())["models"][TAG]})
+    say = {"dir": "each alone", "chain": "coarse to fine", "rev": "fine to coarse", "cc": "agreement (0 to 1)", "all_right": "all three right, %", "miou_L3": "mIoU at L3"}
+    for key, r in res["agreement"].items():
+        p, k = key.split("_", 1)
+        n = 3 if k == "cc" else 2
+        md.append(f"| {say[p]} | {say[k]} | " + " | ".join(f"{x:.{n}f}" for x in (*r["seeds"], r["mean_two"], r["gap_two"], r["mean_three"],
+                                                                                  r["gap_three"], r["range_three"])) + " |")
     C.dump(OUT / "table.json", res)
     (OUT / "table.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
@@ -217,6 +246,12 @@ def cmd_check(C, a) -> int:
     r["ctrl_selection_differs_from_seed_43"] = all(s[TAG][k]["cm"] != t["s5_43"][k]["cm"] for k in ("L1", "L2", "L3"))
     tb, g = json.loads((OUT / "table.json").read_text())["test"], json.loads((STEP6 / "read/read_all.json").read_text())["gap"]["means"]["sprime"]
     r["table_two_seeds_equal_6_5"] = all(abs(tb[f"{n_}_{lv}"]["mean_two"] - 100 * g[n_][str(lv)]["point"]) < 1e-9 for n_ in C.GAP_NAMES for lv in C.LEVELS)
+    ag, st = json.loads((OUT / "table.json").read_text())["agreement"], json.loads((STEP6 / "read/read_all.json").read_text())["models"]
+    r["agreement_equal_stored"] = bool(len(ag) == 9 and all(
+        ag[f"{p}_cc"]["seeds"] == [st[q][p]["joint_vote"]["cc"]["point"] for q in ("s5_42", "s5_43", "s5_42")] for p in ("dir", "chain", "rev")))
+    r["ctrl_agreement_seed_43_differs"] = all(q["seeds"][2] == q["seeds"][0] != q["seeds"][1] for q in ag.values())
+    r["gap_two_is_the_difference"] = all(q["gap_two"] == abs(q["seeds"][0] - q["seeds"][1]) for q in (*tb.values(), *ag.values()))
+    r["gap_three_planted"] = abs(pair_gap([0.0, 1.0, 5.0]) - 10 / 3) < 1e-12 and abs(pair_gap([0.0, 3.0, 1.0]) - 2.0) < 1e-12
     r["ok"] = all(r.values())
     C.dump(OUT / "check.json", dict(r, when=C.now(), sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()))
     print(json.dumps(r, indent=1))
