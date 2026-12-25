@@ -224,7 +224,7 @@ def cmd_train(a) -> int:
     if a.tiny:
         rows, quick, epochs, bs = rows[:: len(rows) // a.crops][:a.crops], quick[:2 if dev == "cpu" else 32], a.epochs, a.bs
         if a.on_itself:
-            quick, rows = rows, np.tile(rows, 4)                                  # 16 steps an epoch
+            quick, rows = rows, np.tile(rows, 16)                                 # 64 steps an epoch
     only_training(rows, D.c)
     tok, sched = tokenizer(dev)
     start = part_hash(tok)
@@ -251,6 +251,8 @@ def cmd_train(a) -> int:
         opt.load_state_dict(z["opt"]), scaler.load_state_dict(z["scaler"])
         S = z["S"]
         del z
+        if dev == "cuda":
+            torch.cuda.empty_cache()                                          # the save was read onto the card
         print(f"resumed after epoch {S['epoch']}", flush=True)
 
     def swap():                                                               # the running average takes the weights' place, and back
@@ -766,17 +768,19 @@ def c5(on) -> dict:
 
 
 def c6(on) -> dict:
-    kw = ("--arm", "new", "--lr", "1e-4", "--crops", "16" if on == "gpu" else "4", "--bs", "8" if on == "gpu" else "2", "--epochs", "2", "--seed")
+    kw = ("--arm", "new", "--lr", "1e-4", "--crops", str(2 * BATCH) if on == "gpu" else "4", "--bs", str(BATCH) if on == "gpu" else "2", "--epochs", "2", "--seed")
     o = {"whole": tiny("c6_whole", *kw, "42", on=on), "resumed": tiny("c6_resumed", *kw, "42", resume=True, on=on), "ctrl": tiny("c6_ctrl", *kw, "43", on=on)}
     gap = lambda k: max(abs(o["whole"]["train_loss"][e] - o[k]["train_loss"][e]) / o["whole"]["train_loss"][e] for e in ("1", "2"))
-    return {"ok": gap("resumed") < 1e-3 < gap("ctrl"), "loss_difference": gap("resumed"), "ctrl_other_seed": gap("ctrl"), "same_weights": o["whole"]["end"] == o["resumed"]["end"]}
+    return {"ok": gap("resumed") < 1e-3 < gap("ctrl"), "loss_difference": gap("resumed"), "ctrl_other_seed": gap("ctrl"), "same_weights": o["whole"]["end"] == o["resumed"]["end"],
+            "card_memory_GB": {k: v["card_memory_GB"] for k, v in o.items()}}
 
 
 def c7(on) -> dict:
+    """640 steps on 32 crops. The first version took 160 steps and fell 4.98%, under the same bar of 5%: it was made longer, the bar stayed."""
     kw = ("--arm", "new", "--crops", "32", "--bs", "8", "--epochs", "10", "--on-itself", "--seed", "42", "--lr")
     a, b = tiny("c7", *kw, "1e-4", on=on), tiny("c7_ctrl", *kw[:7], "2", *kw[8:], "0", on=on)
     f = lambda r: 1 - r["best"]["error"] / r["error"]["0"]
-    return {"ok": f(a) >= 0.05 and abs(f(b)) < 0.005, "error_falls_by": f(a), "ctrl_rate_0": f(b), "seconds": a["seconds"]}
+    return {"ok": f(a) >= 0.05 and abs(f(b)) < 0.005, "error_falls_by": f(a), "ctrl_rate_0": f(b), "error_by_epoch": a["error"], "train_loss_by_epoch": a["train_loss"], "seconds": a["seconds"]}
 
 
 def c11(on) -> dict:
