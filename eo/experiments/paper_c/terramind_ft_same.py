@@ -347,6 +347,24 @@ HEAD_TEST = "- *beside, stored (accuracy plan, 6.10):* a U-Net head on our pretr
 KEYS = ("miou1", "miou2", "miou3", "agree", "right", "wrong_agree")
 
 
+def fits_tree(c: dict, RD) -> str:
+    """Section 7's rule for agreement, but its "as consistent" only asks that the first is not worse by 0.02. Where the interval leaves room for a
+    lead of more than 0.02 the words say so: such a lead may not be read as equality."""
+    w = RD.agreement(c).replace("TerraMind ", "")
+    return "at least as consistent" if w == "as consistent" and c["ci"][1] > 0.02 else w
+
+
+def beside(saves: dict, names: tuple, where: str = "") -> list:
+    """Every sentence's own difference and interval, both saves: a word never stands without its size."""
+    out = []
+    for n in names:
+        for q, title, f in (("miou3", "L3", "+.1f"), ("agree", "agreement", "+.3f")):
+            t = ["{}: {:{f}} [{:{f}}, {:{f}}], largest seed gap {:{g}}".format({"score": "best-scoring save", "loss": "lowest-loss save"}[s], c["difference"], *c["ci"], c["largest_seed_gap"], f=f, g=f[1:])
+                 for s, r in saves.items() if q in r["differences"].get(n, {}) for c in [r["differences"][n][q]]]
+            out += [f"- *{title}{where}, {n}:* " + "; ".join(t)] if t else []
+    return out
+
+
 def one_save(m: dict, RD) -> dict:
     """m: arm -> terramind_ft_read.mean's. The differences and their words at one save; the random arms may be missing."""
     pairs = {"TerraMind-B minus ours, one recipe": ("tm", "ours"), "ours in this recipe minus our way": ("ours", "own")}
@@ -356,7 +374,7 @@ def one_save(m: dict, RD) -> dict:
     D = {n: {k: RD.compare(m[x], m[y], k) for k in KEYS} for n, (x, y) in pairs.items()}
     third = lambda n: D[n]["miou3"]
     words = {"the two networks": say(NETS, third("TerraMind-B minus ours, one recipe")), "our way of training and writing": say(WAY, third("ours in this recipe minus our way"))}
-    fit = lambda n: RD.agreement(D[n]["agree"]).replace("TerraMind ", "")
+    fit = lambda n: fits_tree(D[n]["agree"], RD)
     words["levels fit the tree, TerraMind-B against ours"] = fit("TerraMind-B minus ours, one recipe")
     words["levels fit the tree, ours in this recipe against our separate maps"] = fit("ours in this recipe minus our way")
     for k, who in (("tm", "TerraMind-B's"), ("ours", "Our")):
@@ -405,7 +423,7 @@ def cmd_read(a) -> int:
     md = [f"# One recipe, the same tokens ({TF.now()}; MM-5B's 3,389 test crops, a further look at them)", ""] + [f"- **{k}:** {x}" for k, x in words.items()]
     rates = {f"{n}, {s}": decide(finished(n, s), s == "pretrained") for n, s in (ARMS[:1] if a.first_part else ARMS)}
     md += [f"- *rate, {k}:* {q['choice']:g}, seeds {q['seeds']}, tried {sorted(q['tried'])}" + ("; **still the best at the end of the range**" if q["at_an_end"] else "") for k, q in rates.items()]
-    md += [HEAD_TEST]
+    md += beside(res, tuple(res["score"]["differences"])) + [HEAD_TEST]
     title = {"tm": "TerraMind-B, pretrained", "ours": "ours, pretrained, this recipe", "own": "ours, our own way (Section 14)", "tm_random": "TerraMind-B, random start", "ours_random": "ours, random start"}
     for save, r in res.items():
         row = lambda s: " | ".join(" / ".join(f"{z:.{3 if q == 'agree' else 1}f}" for z in s[q]) for q in KEYS)
@@ -552,11 +570,13 @@ def g6() -> dict:
             m |= {"tm_random": arm("tm_random", tr, **kw), "ours_random": arm("ours_random", our, **kw)}
         return one_save(m, RD)["words"]
     W = lambda x, *k: [x[q] for q in k]
+    lead = lambda d, lo, hi, over=True: fits_tree({"difference": d, "ci": (lo, hi), "largest_seed_gap": 0.01, "over_gaps": over}, RD)
     N, Y = "the two networks", "our way of training and writing"
     P = ("TerraMind-B's pretraining", "Our pretraining", "which pretraining is worth more")
     got = {"worst for us": W(words(34.3, 24.0, tr=22, our=24.0), N, Y, *P), "all in our way": W(words(34.3, 34.0), N, Y), "half and half": W(words(34.3, 29), N, Y),
            "ours ahead": W(words(34.3, 39, tr=24, our=22), N, Y, *P), "small": W(words(34.3, 31.6, own=30), N), "in a seed gap": W(words(34.3, 30, gap=5.0), N),
            "wide": W(words(34.3, 34.0, wide=4.0), N), "seeds apart": W(words(34.3, 34.0, gap=4.0), N), "seeds apart, our way": W(words(34.3, 23.8, gap=4.0), Y), "worse than our way": W(words(34.3, 19), Y), "random better": W(words(34.3, 30, tr=20, our=36), *P),
+           "a lead that is not equality": [lead(.05, .015, .09), lead(.05, .03, .09, False), lead(0, -.01, .01), lead(-.01, -.015, -.005), lead(.05, .03, .09), lead(-.05, -.09, -.03), lead(0, -.05, .05)],
            "tree": W(words(34.3, 24.0), "levels fit the tree, TerraMind-B against ours", "levels fit the tree, ours in this recipe against our separate maps")}
     worth = {k: {q: v.format(who) for q, v in WORTH.items()} for k, who in (("tm", "TerraMind-B's"), ("our", "Our"))}
     want = {"worst for us": [NETS["higher"], WAY["within the bar"], worth["tm"]["higher"], worth["our"]["within the bar"], MORE["higher"]],
@@ -564,6 +584,7 @@ def g6() -> dict:
             "ours ahead": [NETS["lower"], WAY["higher"], worth["tm"]["higher"], worth["our"]["higher"], MORE["lower"]],
             "small": [NETS["higher"] + ", but under 3 points: not a finding"], "in a seed gap": [NETS["higher"] + ", but within a seed gap: not a finding"],
             "wide": [NETS["not found"]], "seeds apart": [NETS["not found"]], "seeds apart, our way": [WAY["not found"]], "worse than our way": [WAY["lower"]], "random better": [worth["tm"]["higher"], worth["our"]["lower"], MORE["higher"]],
+            "a lead that is not equality": ["at least as consistent"] * 2 + ["as consistent"] * 2 + ["more consistent", "less consistent", "not settled"],
             "tree": ["more consistent", "more consistent"]}
     return {"ok": got == want, "ctrl": got != want | {"worst for us": want["ours ahead"]}, "got": got, "differ": [k for k in want if got[k] != want[k]]}
 
