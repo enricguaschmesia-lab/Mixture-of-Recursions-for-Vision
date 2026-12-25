@@ -415,8 +415,8 @@ def cmd_measure(a) -> int:
 def early(new: float, same: float, bar: float = EARLY) -> dict:
     g, on = 1 - new / same, bool(new <= (1 - bar) * same)
     text = (f"The new codes cut the error (each crop's RMSE, averaged over crops) by {100 * g:.1f}%: the networks are trained. This does not predict 3 points." if on else
-            f"Stop: trained on MM-5B's 10,116 training crops, new codes change the error on unseen crops (each crop's RMSE, averaged) by {-100 * g:+.1f}% against the same codes; the rule asked for "
-            f"{-100 * bar:+.0f}%. No network was trained. This says nothing about a tokenizer trained on more images.")
+            f"Stop: trained on MM-5B's 10,116 training crops for 10 epochs, new codes change the error on unseen crops (each crop's RMSE, averaged) by {-100 * g:+.1f}% against the same codes; the rule asked for "
+            f"{-100 * bar:+.0f}%. No network was trained. A longer fine-tuning is untested, and this says nothing about a tokenizer trained on more images.")
     return {"gain": g, "go_on": on, "text": text}
 
 
@@ -594,6 +594,14 @@ def passes(d: dict, bar: float) -> bool:
     return d["mean"] >= bar and d["ci"][0] > 0 and all(s["ci"][0] > 0 for s in d["seeds"])
 
 
+def failed(d: dict, bar: float) -> str:
+    """The conditions of passes() that d fails, in words; "" if none."""
+    if d["mean"] < bar:                                                       # enough on its own; the intervals stand beside it
+        return f"the mean is below {bar:g}"
+    w = ["the interval of the mean reaches 0"] if d["ci"][0] <= 0 else []
+    return " and ".join(w + [f"seed {n}'s own interval reaches 0" for n, s in zip(SEEDS, d["seeds"]) if s["ci"][0] <= 0])
+
+
 def verdict(by_save: dict, share: dict, controls: bool, finer: float, bar: float = BAR) -> dict:
     """by_save: {save: {"mean", "ci", "seeds": [{"delta", "ci"}] * 2, "gaps": {arm: seed gap}}}, decided at the saves DECIDE; share:
     {arm: 1 - error on training / on selection crops}; finer: what this network gains from the finer tokens' image. The plan's 1.6."""
@@ -601,20 +609,20 @@ def verdict(by_save: dict, share: dict, controls: bool, finer: float, bar: float
         return {"verdict": "invalid", "text": "Invalid: another crop's image did not score below half."}
     top = by_save["score"]
     ok = [passes(by_save[s], bar) for s in DECIDE]
-    say = f"{top['mean']:+.1f} points [{top['ci'][0]:+.1f}, {top['ci'][1]:+.1f}] at the finest level, new codes against the same codes"
-    if abs(top["mean"]) <= max(top["gaps"].values()):
-        say += ", about a seed gap"
+    one = lambda d: (f"{d['mean']:+.2f} points [{d['ci'][0]:+.2f}, {d['ci'][1]:+.2f}] (" + ", ".join(f"seed {n} {x['delta']:+.2f}" for n, x in zip(SEEDS, d["seeds"])) + ")"
+                     + (", about a seed gap" if abs(d["mean"]) <= max(d["gaps"].values()) else "") + (f"; not enough, because {failed(d, bar)}" if failed(d, bar) else ""))
+    say = f"New codes against the same codes at the finest level: at the best-scoring save {one(top)}. At the last epoch {one(by_save['last'])}."
     if all(ok):
-        return {"verdict": "go on", "text": f"Worth a next step, not a finding: {say}."}
+        return {"verdict": "go on", "text": f"Worth a next step, not a finding. {say}"}
     if any(ok):
-        return {"verdict": "depends on the save", "text": f"Not settled: it depends on which save is read. At the best-scoring save, {say}; at the last epoch {by_save['last']['mean']:+.1f}."}
+        return {"verdict": "depends on the save", "text": f"Not settled: it depends on which save is read. {say}"}
     if share["new"] > share["same"] + VOID or share["new"] > share["released"] + VOID_RELEASED:
-        return {"verdict": "void", "text": f"Not settled: the tokenizer memorised its training crops. {say}."}
+        return {"verdict": "void", "text": f"Not settled: the tokenizer memorised its training crops. {say}"}
     if finer < bar:
-        return {"verdict": "blunt", "text": f"Not settled: this network gains only {finer:+.1f} points even from tokens at twice the resolution, so it can hardly tell. {say}."}
-    if top["ci"][1] < bar:
-        return {"verdict": "stop", "text": f"Stop: new codes from this small set gain less than {bar:g} points: {say}."}
-    return {"verdict": "stop, not shown", "text": f"Stop: a gain of {bar:g} points was not shown: {say}."}
+        return {"verdict": "blunt", "text": f"Not settled: this network gains only {finer:+.2f} points even from tokens at twice the resolution, so it can hardly tell. {say}"}
+    if all(by_save[s]["ci"][1] < bar for s in DECIDE):
+        return {"verdict": "stop", "text": f"Stop: after 10 epochs, new codes from this small set gain less than {bar:g} points. {say} A longer fine-tuning is untested."}
+    return {"verdict": "stop, not shown", "text": f"Stop: after 10 epochs, a gain of {bar:g} points was not shown. {say} A longer fine-tuning is untested."}
 
 
 def cmd_read(a) -> int:
@@ -858,9 +866,15 @@ def c10(on) -> dict:
     got = {"go on": V(good, good), "depends on the save": V(good, low), "depends on the save ": V(low, good), "void": V(low, low, sh(.20)), "void ": V(low, low, sh(.20, .18)),
            "void  ": V(low, low, sh(.0901, .04, .08)), "stop": V(low, low), "stop ": V(low, low, sh(.0899, .04, .08)), "blunt": V(low, low, f=2.9), "stop  ": V(low, low, f=3.0),
            "stop, not shown": V(wide, wide), "invalid": V(good, good, c=False), "stop, not shown ": V(d(4, 1, 7, (2, -1)), d(4, 1, 7, (2, -1))),
+           "stop, not shown  ": V(low, d(3.5, -1, 7)), "stop, not shown   ": V(d(3.5, -1, 7), low), "stop, not shown    ": V(low, d(1, -1, 3.0, (-1, -1))),
            "go on ": V(good, good, sh(.5), f=0), "go on  ": V(d(3.0, 2, 8, gap=4), d(3.0, 2, 8))}
     ok = {k: v["verdict"] == k.strip() for k, v in got.items()}
     ok["a seed gap is said"] = "about a seed gap" in got["go on  "]["text"] and "seed gap" not in got["go on"]["text"]
+    t = got["stop, not shown "]["text"]                                       # the mean is over 3, one seed fails: the text must say so
+    ok["the failed condition is named"] = t.count("not enough, because seed 43's own interval reaches 0;") + t.count("not enough, because seed 43's own interval reaches 0.") == 2
+    ok["no failed condition in a pass"] = "not enough" not in got["go on"]["text"] and got["depends on the save"]["text"].count("not enough") == 1
+    ok["both saves and seeds in every text"] = all(all(q in v["text"] for q in ("best-scoring save", "last epoch")) and v["text"].count("seed 42 ") == 2 for k, v in got.items() if k != "invalid")
+    ok["the length is said"] = all(("A longer fine-tuning is untested" in v["text"]) == v["verdict"].startswith("stop") for v in got.values()) and "longer fine-tuning is untested" in early(.97, 1.)["text"]
     ok["just under the bar"] = V(d(2.9999, 2, 8), d(2.9999, 2, 8))["verdict"] == "stop, not shown"
     ok["early"] = early(.90, 1.)["go_on"] and not early(.9001, 1.)["go_on"] and not early(1.1, 1.)["go_on"] and "+10.0%" in early(1.1, 1.)["text"]
     p = lambda e: pick_rate("x", e)
