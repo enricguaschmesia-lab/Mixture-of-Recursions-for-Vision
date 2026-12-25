@@ -42,6 +42,7 @@ UNET = "mm5b_{image}_L3_all_unet_lr0.001_fixed_s{seed}"
 TMIND = "mm5b_{image}_all_upernet_lr0.0001_fixed_s{seed}"
 BAR, OLD_SHARE = 3.0, {42: (0.45, 0.63), 43: (0.36, 0.55)}                             # each seed's own interval in the accuracy plan, 6.13
 FAIL = "the read is invalid: "
+FIRST = {}                                                                            # seed -> first_weights
 _Data = TF.Data
 
 
@@ -60,6 +61,24 @@ TF.Data = Data                                                                  
 # ------------------------------------------------------------------------------------------------- the ImageNet U-Net
 def recorded(image: str, seed: int) -> dict:
     return json.loads(OLD[image, seed].read_text())
+
+
+def first_weights(seed: int) -> str:
+    """The hash that terramind_ft's loop records for the U-Net's first weights. The loop hashes the network inside Known, where every name
+    starts with "encoder.", so the same weights give another hash than the stored runs'. Both are taken from the one network built here."""
+    m, h = PX.build_net(seed), hashlib.sha256()
+    if any(PX.net_hash(m) != recorded(k, seed)["init_sha256"] for k in FILES):
+        raise SystemExit(FAIL + f"seed {seed}: not the recorded initial weights")
+    for k, v in sorted(m.state_dict().items()):
+        h.update(f"encoder.{k}".encode())
+        h.update(v.cpu().numpy().tobytes())
+    return h.hexdigest()
+
+
+def same_start(d: dict, init: str, views: dict) -> bool:
+    """The run started from these weights and saw these crops, in every epoch that both have."""
+    n = set(d["views"]) & set(views)
+    return d["init_sha256"] == init and bool(n) and all(d["views"][e] == views[e] for e in n)
 
 
 def use_unet() -> None:
@@ -297,10 +316,11 @@ def checked(name: str, seed: int, image: str, family: str) -> dict:
     """A finished run that started from its seed's weights, saw its seed's crops, and needs its image."""
     d = json.loads((TF.RUNS / name / "done.json").read_text())
     ref = recorded(image, seed) if family == "unet" else json.loads((TF.RUNS / TMIND.format(image="rebuilt", seed=seed) / "done.json").read_text())
-    n = set(d["views"]) & set(ref["views"])
     if d["diverged"] or d["epoch"] != 25 or not (d["wrong_image_ok"] and d["top_ok"] and d["reread_ok"]):
         raise SystemExit(FAIL + f"{name} is not a finished, checked run")
-    if d["init_sha256"] != ref["init_sha256"] or not n or any(d["views"][e] != ref["views"][e] for e in n):
+    if family == "unet" and seed not in FIRST:
+        FIRST[seed] = first_weights(seed)
+    if not same_start(d, FIRST[seed] if family == "unet" else ref["init_sha256"], ref["views"]):
         raise SystemExit(FAIL + f"{name}: other first weights or other crops than its seed's")
     return d
 
@@ -422,7 +442,11 @@ def cmd_gate(a) -> int:
     r["F2"] = {"ok": all(q[0] >= 0.95 for q in near.values()) and all(turned) and all(labels) and all(whole) and all(finer.values()),
                "ctrl": all(q[1] < 0.3 for q in near.values()), "nearer_its_own_crop_and_error": near}
     h = {s: PX.net_hash(PX.build_net(s)) for s in SEEDS}
-    r["F3"] = {"ok": all(h[s] == recorded(k, s)["init_sha256"] for k in FILES for s in SEEDS), "ctrl": h[42] != h[43]}
+    # the finished runs themselves, against their own seed and, as the control, against the other one
+    done = {(k, s): json.loads((BASE / "unet_fixed" / "runs" / UNET.format(image=k, seed=s) / "done.json").read_text()) for k in FILES for s in SEEDS}
+    w0, old = {s: first_weights(s) for s in SEEDS}, {(k, s): recorded(k, s)["views"] for k in FILES for s in SEEDS}
+    r["F3"] = {"ok": all(h[s] == recorded(k, s)["init_sha256"] for k in FILES for s in SEEDS) and all(same_start(d, w0[s], old[k, s]) for (k, s), d in done.items()),
+               "ctrl": h[42] != h[43] and not any(same_start(d, w0[85 - s], old[k, s]) or same_start(d, w0[s], old[k, 85 - s]) for (k, s), d in done.items())}
     c = lambda d, lo, hi, gap: {"difference": d, "ci": [lo, hi], "over_gaps": abs(d) > gap}
     w = lambda *x: share_text([{"point": q} for q in x])
     reps = np.linspace(-1, 1, 11)
