@@ -166,12 +166,24 @@ def seeds_line(x: list) -> dict:
             "gap_three": pair_gap(x), "range_three": float(np.ptp(x))}
 
 
+JOINT, OWN = "one vote for all three levels", "each level's own vote"
+
+
 def agreement(models: dict) -> dict:
-    """models: seeds 42, 43 and 44's own parts of 6.4's reads. By how the three levels were written: the agreement of the three voted
-    maps (6.4's cc), the share of labelled pixels with all three levels right (%), and mIoU at L3."""
-    get = {"cc": lambda m, p: float(m[p]["joint_vote"]["cc"]["point"]), "all_right": lambda m, p: 100 * share(m["full_path_acc_vote"][p]),
-           "miou_L3": lambda m, p: 100 * share(m["miou"][p]["3"])}
-    return {f"{p}_{k}": seeds_line([f(models[t], p) for t in (*OLD, TAG)]) for p in ("dir", "chain", "rev") for k, f in get.items()}
+    """models: seeds 42, 43 and 44's own parts of 6.4's reads. By how the three levels were written, each number with the vote its maps
+    come from: the three maps' agreement (6.4's cc, stored for the joint vote); the share of labelled pixels with all three levels
+    right (%), joint where the levels were written in one sequence, by level where each was written alone (the TerraMind plan's Section
+    14 counts them so); mIoU at L3, stored for the level's own vote only."""
+    out = {}
+    for p in ("dir", "chain", "rev"):
+        alone = p == "dir"
+        get = {"cc": (JOINT, lambda m: share(m[p]["joint_vote"]["cc"])),
+               "all_right": (OWN, lambda m: 100 * share(m["full_path_acc_vote"][p])) if alone else
+                            (JOINT, lambda m: 100 * share(m[p]["joint_vote"]["full_path_acc"])),
+               "miou_L3": (OWN, lambda m: 100 * share(m["miou"][p]["3"]))}
+        for k, (vote, f) in get.items():
+            out[f"{p}_{k}"] = dict(seeds_line([f(models[t]) for t in (*OLD, TAG)]), vote=vote)
+    return out
 
 
 def share(x) -> float:
@@ -205,15 +217,18 @@ def cmd_table(C, a) -> int:
         r = res["selection"][f"dir_{lv}"] = seeds_line([old[t][f"L{lv}"]["full"] for t in OLD] + [new[TAG][f"L{lv}"]["full"]])
         row("selection", "dir", lv, r)
     md += ["", "Test crops only. The interval is over the 29 test scenes, not over seeds. Seed gap: the mean absolute difference over all pairs of seeds.", "",
-           "| Levels written | Measure | Seed 42 | Seed 43 | Seed 44 | Mean of two | Seed gap | Mean of three | Seed gap | Range |", "|" + "---|" * 10]
+           "| Levels written | Measure | Maps from | Seed 42 | Seed 43 | Seed 44 | Mean of two | Seed gap | Mean of three | Seed gap | Range |", "|" + "---|" * 11]
     m = json.loads((STEP6 / "read/read_all.json").read_text())["models"]
     res["agreement"] = agreement({**{t: m[t] for t in OLD}, TAG: json.loads((OUT / f"read_all_{TAG}.json").read_text())["models"][TAG]})
     say = {"dir": "each alone", "chain": "coarse to fine", "rev": "fine to coarse", "cc": "agreement (0 to 1)", "all_right": "all three right, %", "miou_L3": "mIoU at L3"}
     for key, r in res["agreement"].items():
         p, k = key.split("_", 1)
         n = 3 if k == "cc" else 2
-        md.append(f"| {say[p]} | {say[k]} | " + " | ".join(f"{x:.{n}f}" for x in (*r["seeds"], r["mean_two"], r["gap_two"], r["mean_three"],
+        md.append(f"| {say[p]} | {say[k]} | {r['vote']} | " + " | ".join(f"{x:.{n}f}" for x in (*r["seeds"], r["mean_two"], r["gap_two"], r["mean_three"],
                                                                                   r["gap_three"], r["range_three"])) + " |")
+    md += ["", "The 8 samples of a crop are voted in one of two ways, named in each row. The TerraMind plan's Section 14 gives the levels written "
+           "alone an agreement of 0.804 (seeds 42 and 43): that is of each level's own vote, where the row above has the joint vote. The two "
+           "do not contradict each other. The numbers to put beside TerraMind are Section 14's, counted there for all models alike."]
     C.dump(OUT / "table.json", res)
     (OUT / "table.md").write_text("\n".join(md) + "\n")
     print("\n".join(md))
@@ -249,6 +264,8 @@ def cmd_check(C, a) -> int:
     ag, st = json.loads((OUT / "table.json").read_text())["agreement"], json.loads((STEP6 / "read/read_all.json").read_text())["models"]
     r["agreement_equal_stored"] = bool(len(ag) == 9 and all(
         ag[f"{p}_cc"]["seeds"] == [st[q][p]["joint_vote"]["cc"]["point"] for q in ("s5_42", "s5_43", "s5_42")] for p in ("dir", "chain", "rev")))
+    r["all_right_as_section_14"] = bool(round(ag["dir_all_right"]["mean_two"], 1) == 61.7 and round(ag["chain_all_right"]["mean_two"], 1) == 66.7)
+    r["ctrl_all_right_by_level_is_not"] = round(50 * sum(st[q]["full_path_acc_vote"]["chain"]["point"] for q in OLD), 1) != 66.7
     r["ctrl_agreement_seed_43_differs"] = all(q["seeds"][2] == q["seeds"][0] != q["seeds"][1] for q in ag.values())
     r["gap_two_is_the_difference"] = all(q["gap_two"] == abs(q["seeds"][0] - q["seeds"][1]) for q in (*tb.values(), *ag.values()))
     r["gap_three_planted"] = abs(pair_gap([0.0, 1.0, 5.0]) - 10 / 3) < 1e-12 and abs(pair_gap([0.0, 3.0, 1.0]) - 2.0) < 1e-12
