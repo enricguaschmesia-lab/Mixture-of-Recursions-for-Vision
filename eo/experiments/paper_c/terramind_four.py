@@ -30,8 +30,9 @@ G2  those inputs, through TerraMind's tokenizers, give the tokens M1' was traine
     the same sample one turn further)
 G3  the encoder equals the released file for all three inputs (control: a fresh one), and a task's decoder starts the same alone and
     shared (control: another seed)
-G4  mixing: with a task's weight at 0 its decoder does not move, the others and the encoder do (control: that task's images sent
-    through another decoder); the shared run with one task's weight alone equals that task's own run, weight for weight
+G4  mixing: with a task's weight at 0 its decoder's trained weights do not move, the others' and the encoder's do (control: that task's
+    images sent through another decoder); the shared run with one task's weight alone equals that task's own run, weight for weight and
+    with the same running averages in the batch norms, so no other task's image passed that decoder (control: another seed)
 G5  scoring: the true maps read 100 through the same path, crops and stitching included, and random maps read what torchmetrics
     reads (control: the crops in another order); averaging 8 turns changes nothing for a network without a direction (control: not
     turned back)
@@ -288,9 +289,12 @@ def loss_of(t: str, o, y, reduction: str = "mean"):
     return F.cross_entropy(o.float(), y.long(), ignore_index=19 if t == "pastis" else -100, reduction=reduction)
 
 
-def net_hash(m) -> str:
-    h = hashlib.sha256()
+def net_hash(m, only: str = "all") -> str:
+    """only: "trained" for the weights an update can change, "averages" for the batch norms' running averages, which move on every forward pass."""
+    h, w = hashlib.sha256(), {k for k, _ in m.named_parameters()}
     for k, v in sorted(m.state_dict().items()):
+        if only != "all" and (k in w) != (only == "trained"):
+            continue
         h.update(k.encode()), h.update(v.detach().cpu().contiguous().numpy().tobytes())
     return h.hexdigest()
 
@@ -421,7 +425,7 @@ def cmd_train(a) -> int:
     n_up, at, few, only = {None: (U, EVAL_AT, None, None), "cost": (60, (60,), None, None)}.get(a.smoke, (4, (2, 4), 2, 2))      # cost: real updates
     X, T, V = Examples(a.seed), Data("train", tasks), Data("val", tasks)
     m = build(tasks, a.seed, form)
-    init, first = net_hash(m), {k: net_hash(v) for k, v in (("encoder", m.encoder), *m.heads.items())}
+    init, first = net_hash(m), {k: net_hash(v, "trained") for k, v in (("encoder", m.encoder), *m.heads.items())}
     m.to(dev)
     ps = [p for p in m.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(ps, lr=a.lr, weight_decay=WD)
@@ -501,7 +505,8 @@ def cmd_train(a) -> int:
             if a.die_after == n:
                 os._exit(9)
     r = {"run": rd.name, "cfg": cfg, "when": now(), "gpu": gpu, "code_sha256": CODE, "init_sha256": init, "diverged": diverged, "updates": n_up,
-         "moved": {k: net_hash(v) != first[k] for k, v in (("encoder", m.encoder), *m.heads.items())}, **S}
+         "moved": {k: net_hash(v, "trained") != first[k] for k, v in (("encoder", m.encoder), *m.heads.items())},
+         "parts": {k: {w: net_hash(v, w) for w in ("trained", "averages")} for k, v in (("encoder", m.encoder), *m.heads.items())}, **S}
     if not diverged:
         torch.save(m.state_dict(), rd / "final.tmp")
         os.replace(rd / "final.tmp", rd / "final.pt")
@@ -754,7 +759,7 @@ def reading(TS, TA, M, S, form: str = "mean", turned: dict | None = None, lost=(
     q2t = {t: welch([(1, turned[t]), (-1, M[t])]) for t in TASKS} if turned else {}
     miss = {t: float(np.mean(TA[t]["lowest_loss"])) - PUBLISHED[t] for t in TASKS}
     off = [t for t in ("ben", "cloudsen12") if miss[t] < -3]
-    text.append("TerraMind-B alone minus its published test score: " + ", ".join(f"{NAME[t]} {miss[t]:+.1f}" for t in TASKS) + ".")
+    text.append("TerraMind-B alone (UPerNet decoder) minus its published test score (U-Net decoder): " + ", ".join(f"{NAME[t]} {miss[t]:+.1f}" for t in TASKS) + ".")
     flips = lambda x, y: f"; with TerraMind-B's 8 turns averaged it {q2_word(y)}, {f(y)}" if q2_word(x) != q2_word(y) else ""
     for t in TASKS:
         x, q = q2[t], "; ".join(filter(None, (VOTES, SAY.get(NAME[t], "").format(form="joined in date order" if form == "concat" else "averaged"))))
@@ -921,8 +926,12 @@ def g4():
     alone, other = tiny("alone", tasks="pastis"), tiny("alone43", tasks="pastis", seed=43)
     want = {"encoder": True, "ben": True, "cloudsen12": True, "pastis": False, "kurosiwo": True}
     L = lambda r: [r["train_loss"][k]["pastis"] for k in ("2", "4")] + [r["val_loss"]["4"]["pastis"]]
-    return {"ok": zero["moved"] == want and one["moved"] == {**dict.fromkeys(want, False), "encoder": True, "pastis": True} and L(one) == L(alone),
-            "ctrl": crossed["moved"] != want and L(other) != L(alone), "moved": zero["moved"], "crossed": crossed["moved"], "shared_with_one_weight": L(one), "alone": L(alone)}
+    only = {**dict.fromkeys(want, False), "encoder": True, "pastis": True}
+    same = lambda a, b: {k: {w: a["parts"][k][w] == b["parts"][k][w] for w in ("trained", "averages")} for k in ("encoder", "pastis")}
+    eq, no = same(one, alone), same(other, alone)
+    return {"ok": zero["moved"] == want and one["moved"] == only and L(one) == L(alone) and all(all(v.values()) for v in eq.values()),
+            "ctrl": crossed["moved"]["pastis"] and not crossed["moved"]["cloudsen12"] and L(other) != L(alone) and not no["encoder"]["trained"] and not any(no["pastis"].values()), "moved": zero["moved"], "crossed": crossed["moved"],
+            "moved_with_one_weight": one["moved"], "one_weight_equals_alone": eq, "another_seed_equals_alone": no, "shared_with_one_weight": L(one), "alone": L(alone)}
 
 
 def g5():
