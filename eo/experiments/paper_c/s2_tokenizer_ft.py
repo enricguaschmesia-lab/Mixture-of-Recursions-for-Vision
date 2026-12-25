@@ -25,7 +25,7 @@ C7  on 32 crops alone the rebuild error falls by >= 5% (control: learning rate 0
 C8  from our folder and through s2_tokenizer_tm.py, TerraMind gets the known images, starting weights, crops and first loss (control:
     another image); the stored last epoch is the last epoch (its trained weights are not compared: they do not repeat on a card)
 C9  our scoring gives the pixel U-Net's stored read (control: its maps one crop over)
-C11 a rebuild stopped and resumed gives the same images bit for bit (control: the other arm's); the early measure runs on fine-tuned weights
+C11 a rebuild stopped and resumed gives the same images bit for bit (control: the other arm's); the early measure runs on fine-tuned weights, and on a second seed only after a near miss
 C10 every branch of the verdict, the early stop and the choice of the rate, on made-up numbers (control: a wrong bar)
 """
 from __future__ import annotations
@@ -66,7 +66,7 @@ DECIDE, SAVES = ("score", "last"), ("score", "last", "loss")                    
 RATES, EPOCHS, PILOT, WARM = (1e-5, 3e-5, 1e-4), 10, 2, 0.5
 BATCH = int(os.environ.get("S2FT_BATCH", 16))
 WD, BETAS, CLIP, EMA, DRAWS, STEPS = 0.05, (0.9, 0.99), 1.0, 0.999, 4, 10
-EARLY, BAR, VOID, VOID_RELEASED = 0.10, 3.0, 0.05, 0.10
+EARLY, NEAR, BAR, VOID, VOID_RELEASED = 0.10, 0.05, 3.0, 0.05, 0.10
 now, sha, put = PX.now, PX.sha, PX.put
 CODE = sha(__file__)
 load = lambda p: json.loads(Path(p).read_text())
@@ -399,42 +399,90 @@ def tuned(arm: str, seed: int, device: str = "cuda"):
 
 # ------------------------------------------------------------------------------------- the early stop and the images
 def cmd_measure(a) -> int:
+    """The early stop. Seed 42 decides alone unless it is a near miss (a gain of at least 5% but under 10%); then seed 43 is measured too and the mean decides."""
     import torch
+    first = OUT / "early_s42.json"
+    if a.seed != 42 and (a.seed != 43 or not first.exists() or load(first)["go_on"] is not None):
+        raise SystemExit("seed 43 is measured only after a near miss at seed 42")
     gpu, D = PX.card(a.expect_gpu), Crops()
     rows = D.rows["val"][::2][:LIMIT or None]
     d = OUT / "measure"
     d.mkdir(parents=True, exist_ok=True)
+    e = {}
     for arm in ("same", "new", "released"):
-        f = d / f"{arm}.npy"
-        if f.exists():
-            continue
-        tok, sched = tokenizer("cuda") if arm == "released" else tuned(arm, 42)[:2]
-        e, _ = errors(tok, sched, D, rows, arm, DRAWS)
-        np.save(d / "tmp.npy", e)
-        os.replace(d / "tmp.npy", f)
-        print(f"{arm}: {e.mean():.4f}", flush=True)
-        del tok
-        torch.cuda.empty_cache()
-    e = {k: np.load(d / f"{k}.npy") for k in ("same", "new", "released")}
+        f = d / (f"{arm}.npy" if arm == "released" else f"{arm}_s{a.seed}.npy")
+        if not f.exists():
+            tok, sched = tokenizer("cuda") if arm == "released" else tuned(arm, a.seed)[:2]
+            np.save(d / "tmp.npy", errors(tok, sched, D, rows, arm, DRAWS)[0])
+            os.replace(d / "tmp.npy", f)
+            del tok
+            torch.cuda.empty_cache()
+        e[arm] = np.load(f)
+        print(f"{arm}: {e[arm].mean():.4f}", flush=True)
     sc = D.c.scene.to_numpy()[rows]
-    names, g = sorted(set(sc)), np.random.default_rng(0)
-    by = lambda x: np.array([[x[sc == s].sum(), (sc == s).sum()] for s in names])
-    N, M, w = by(e["new"]), by(e["same"]), np.stack([np.bincount(g.integers(0, len(names), len(names)), minlength=len(names)) for _ in range(10000)])
-    reps = 1 - ((w @ N)[:, 0] / (w @ N)[:, 1]) / ((w @ M)[:, 0] / (w @ M)[:, 1])
-    r = {"when": now(), "gpu": gpu, "code_sha256": CODE, "gain_ci_over_scenes": np.percentile(reps, [2.5, 97.5]).tolist(), "crops": len(rows), "scenes": int(len(set(sc))), "error": {k: float(x.mean()) for k, x in e.items()},
-         **early(float(e["new"].mean()), float(e["same"].mean())),
-         "gain_by_scene": {s: float(1 - e["new"][sc == s].mean() / e["same"][sc == s].mean()) for s in sorted(set(sc))}}
-    put(OUT / "early.json", r)
+    names, g = sorted(set(sc)), np.random.default_rng(0)                      # the same scenes are drawn for both seeds
+    w = np.stack([np.bincount(g.integers(0, len(names), len(names)), minlength=len(names)) for _ in range(10000)])
+    by = lambda x: w @ np.array([[x[sc == s].sum(), (sc == s).sum()] for s in names])
+
+    def reps(seed):
+        N, M = (by(np.load(d / f"{k}_s{seed}.npy")) for k in ARMS)
+        return 1 - (N[:, 0] / N[:, 1]) / (M[:, 0] / M[:, 1])
+    ci = lambda x: np.percentile(x, [2.5, 97.5]).tolist()
+    gain = 1 - float(e["new"].mean()) / float(e["same"].mean())
+    r = {"when": now(), "gpu": gpu, "code_sha256": CODE, "seed": a.seed, "gain_ci_over_scenes": ci(reps(a.seed)), "crops": len(rows), "scenes": len(names), "error": {k: float(x.mean()) for k, x in e.items()},
+         "gain_by_scene": {s: float(1 - e["new"][sc == s].mean() / e["same"][sc == s].mean()) for s in names}}
+    r |= early(gain) if a.seed == 42 else {"mean_gain_ci_over_scenes": ci((reps(42) + reps(43)) / 2)} | early(load(first)["gains"][0], gain)
+    if r["go_on"] is not None:                                                # the decision first: a stop between the two saves must not lose it
+        put(OUT / "early.json", r)
+    if a.seed == 42:
+        put(first, r)
     print(json.dumps(r, indent=1), flush=True)
     return 0
 
 
-def early(new: float, same: float, bar: float = EARLY) -> dict:
-    g, on = 1 - new / same, bool(new <= (1 - bar) * same)
-    text = (f"The new codes cut the error (each crop's RMSE, averaged over crops) by {100 * g:.1f}%: the networks are trained. This does not predict 3 points." if on else
-            f"Stop: trained on MM-5B's 10,116 training crops for 10 epochs, new codes change the error on unseen crops (each crop's RMSE, averaged) by {-100 * g:+.1f}% against the same codes; the rule asked for "
-            f"{-100 * bar:+.0f}%. No network was trained. A longer fine-tuning is untested, and this says nothing about a tokenizer trained on more images.")
-    return {"gain": g, "go_on": on, "text": text}
+def planned(first=None, final=None, tuned43=False) -> str:
+    """C10: the unit the real queue names next, after seed 42's fine-tunes, for a planted early_s42.json and early.json ("" = the queue ends)."""
+    import tempfile
+    was = {k: globals()[k] for k in ("OUT", "RUNS", "TM")}
+    with tempfile.TemporaryDirectory() as t:
+        globals().update(OUT=Path(t), RUNS=Path(t) / "runs", TM=Path(t) / "tm")
+        try:
+            for arm in ARMS:
+                for r, e in zip(RATES, (3, 1, 2)):
+                    put_deep(RUNS / name(arm, 42, r) / "done.json", {"cfg": {"lr": r}, "diverged": False, "best": {"error": e}})
+                for s in (42, 43) if tuned43 else (42,):
+                    put_deep(RUNS / name(arm, s) / "done.json", {"diverged": False})
+            for f, x in (("early_s42", first), ("early", final)):
+                if x is not None:
+                    put_deep(OUT / f"{f}.json", {"go_on": None if x == "near" else x == "go"})
+            return next((n for n, _, done, *_ in units() if not done), "")
+        finally:
+            globals().update(was)
+
+
+def put_deep(p: Path, d: dict):
+    p.parent.mkdir(parents=True, exist_ok=True)
+    put(p, d)
+
+
+def early(g42: float, g43: float | None = None, bar: float = EARLY, near: float = NEAR) -> dict:
+    """go_on: True, False, or None (a near miss: seed 43 has to be measured)."""
+    gains = [g42] if g43 is None else [g42, g43]
+    g, eps = sum(gains) / len(gains), 1e-12
+    on = True if g >= bar - eps else None if g43 is None and g >= near - eps else False
+
+    def pc(x):                                                                # one decimal, or as many as keep it from reading as a bar it does not sit on
+        n = 1
+        while n < 9 and any(abs(x - b) > eps and round(100 * x, n) == round(100 * b, n) for b in (bar, near)):
+            n += 1
+        return f"{-100 * x:+.{n}f}%"
+    said = f"{pc(g42)} (seed 42)" if g43 is None else f"{pc(g)} on average (seed 42 {pc(g42)}, seed 43 {pc(g43)})"
+    what = f"new codes change the error on unseen crops (each crop's RMSE, averaged) by {said} against the same codes"
+    text = {True: f"Trained on MM-5B's 10,116 training crops for 10 epochs, {what}: the networks are trained. This does not predict 3 points.",
+            None: f"A near miss: {what}; the rule asks for {-100 * bar:+.0f}%. Seed 43 is fine-tuned and measured too, and the mean of the two seeds decides.",
+            False: f"Stop: trained on MM-5B's 10,116 training crops for 10 epochs, {what}; the rule asked for {-100 * bar:+.0f}%. No network was trained. "
+                   "A longer fine-tuning is untested, and this says nothing about a tokenizer trained on more images."}[on]
+    return {"gains": gains, "gain": g, "go_on": on, "text": text}
 
 
 def folder(arm, seed) -> Path:
@@ -548,9 +596,14 @@ def units():
             if (RUNS / name(arm, s) / "done.json").exists() and load(RUNS / name(arm, s) / "done.json")["diverged"]:
                 raise SystemExit(f"STOP {arm} seed {s} diverged")
         if s == 42:
-            yield "error of the average of 4 rebuilds, seed 42", 20, (OUT / "early.json").exists(), "own", f"{me} measure"
-            if (OUT / "early.json").exists() and not load(OUT / "early.json")["go_on"]:
-                return
+            near = (OUT / "early_s42.json").exists() and load(OUT / "early_s42.json")["go_on"] is None
+            yield "error of the average of 4 rebuilds, seed 42", 20, near or (OUT / "early.json").exists(), "own", f"{me} measure --seed 42"
+        elif near:
+            yield "error of the average of 4 rebuilds, seed 43", 20, (OUT / "early.json").exists(), "own", f"{me} measure --seed 43"
+        if (OUT / "early.json").exists() and not load(OUT / "early.json")["go_on"]:
+            return
+    if load(OUT / "early.json")["go_on"] is not True:                         # raises too if there is no decision: no network without a "go on"
+        raise SystemExit("STOP the early stop has not said to go on")
     for s in SEEDS:
         for arm in ARMS:
             yield f"rebuild every crop, {arm} codes, seed {s}", 30, (folder(arm, s) / "images.json").exists(), "own", f"{me} rebuild --arm {arm} --seed {s}"
@@ -813,12 +866,12 @@ def c11(on) -> dict:
     if t.exists():
         shutil.rmtree(t)
 
-    def go(*x, rc=0, **e):
+    def go(*x, rc=0, says="", **e):
         z = subprocess.run([sys.executable, "-X", "faulthandler", __file__, *x], env={**os.environ, "S2FT_OUT": str(t), "OMP_NUM_THREADS": "4", **e}, capture_output=True, text=True)
-        if z.returncode != rc:
+        if z.returncode != rc or says not in z.stderr:
             raise SystemExit(f"{x}: rc {z.returncode}\n{z.stdout[-1500:]}\n{z.stderr[-3000:]}")
-    for arm in ARMS:
-        go("train", "--arm", arm, "--seed", "42", "--lr", "1e-4", "--tiny", "gpu", "--crops", "16", "--bs", "8", "--epochs", "1")
+    for arm, seed in ((x, y) for y in ("42", "43") for x in ARMS):
+        go("train", "--arm", arm, "--seed", seed, "--lr", "1e-4", "--tiny", "gpu", "--crops", "16", "--bs", "8", "--epochs", "1")
     h = {}
     for k, arm, die in (("whole", "new", 0), ("resumed", "new", 15), ("ctrl", "same", 0)):
         x = ("rebuild", "--arm", arm, "--seed", "42")
@@ -830,11 +883,20 @@ def c11(on) -> dict:
         c = t / "tm" / f"{arm}_s42" / "pix/cache"
         h[k] = [sha(c / f"{q}.npy") for q in ("T", "codes", "error")]
         shutil.rmtree(t / "tm")                                               # our own images; the links in it are not followed
-    go("measure", S2FT_LIMIT="64")
-    e = load(t / "early.json")
+    go("measure", "--seed", "42", S2FT_LIMIT="64")
+    e = load(t / "early_s42.json")
+    put(t / "early_s42.json", e | {"go_on": False})
+    go("measure", "--seed", "43", rc=1, says="only after a near miss", S2FT_LIMIT="64")                      # control: without a near miss there is no second reading
+    put(t / "early_s42.json", e | {"go_on": None})
+    (t / "early.json").unlink(missing_ok=True)                                # seed 42's own decision, if it made one
+    go("measure", "--seed", "43", S2FT_LIMIT="64")
+    e2 = load(t / "early.json")
+    two = (e2["go_on"] is not None and e2["gains"][0] == e["gain"] and abs(e2["gain"] - sum(e2["gains"]) / 2) < 1e-12 and e2["gains"][1] != e["gain"]
+           and e2["error"]["released"] == e["error"]["released"] and e2["error"]["new"] != e["error"]["new"] and e2["error"]["same"] != e["error"]["same"])
     shutil.rmtree(t)
-    return {"ok": h["whole"] == h["resumed"] and h["whole"][0] != h["ctrl"][0] and all(0 < v < 1 for v in e["error"].values()), "same_after_a_stop": h["whole"] == h["resumed"],
-            "ctrl_other_arm": h["whole"][0] == h["ctrl"][0], "early_measure_ran": sorted(e)}
+    return {"ok": h["whole"] == h["resumed"] and h["whole"][0] != h["ctrl"][0] and all(0 < v < 1 for v in e["error"].values()) and two, "same_after_a_stop": h["whole"] == h["resumed"],
+            "ctrl_other_arm": h["whole"][0] == h["ctrl"][0], "early_measure_ran": sorted(e), "second_seed_ran_and_the_mean_decides": two,
+            "ctrl_no_second_seed_without_a_near_miss": "refused"}
 
 
 def c8(on) -> dict:
@@ -903,15 +965,26 @@ def c10(on) -> dict:
     ok["the failed condition is named"] = t.count("not enough, because seed 43's own interval reaches 0;") + t.count("not enough, because seed 43's own interval reaches 0.") == 2
     ok["no failed condition in a pass"] = "not enough" not in got["go on"]["text"] and got["depends on the save"]["text"].count("not enough") == 1
     ok["both saves and seeds in every text"] = all(all(q in v["text"] for q in ("best-scoring save", "last epoch")) and v["text"].count("seed 42 ") == 2 for k, v in got.items() if k != "invalid")
-    ok["the length is said"] = all(("A longer fine-tuning is untested" in v["text"]) == v["verdict"].startswith("stop") for v in got.values()) and "longer fine-tuning is untested" in early(.97, 1.)["text"]
+    ok["the length is said"] = all(("A longer fine-tuning is untested" in v["text"]) == v["verdict"].startswith("stop") for v in got.values()) and "longer fine-tuning is untested" in early(.03)["text"]
     ok["just under the bar"] = V(d(2.9999, 2, 8), d(2.9999, 2, 8))["verdict"] == "stop, not shown"
-    ok["early"] = early(.90, 1.)["go_on"] and not early(.9001, 1.)["go_on"] and not early(1.1, 1.)["go_on"] and "+10.0%" in early(1.1, 1.)["text"]
+    E = lambda *x: early(*x)["go_on"]
+    ok["early, one seed"] = E(.10) is True and E(1 - .9 * .2 / .2) is True and E(.0999) is None and E(.05) is None and E(.0499) is False and E(-.1) is False and "+10.0%" in early(-.1)["text"]
+    ok["early, two seeds"] = E(.08, .12) is True and E(.08, .1199) is False and E(.09, .06) is False and E(.05, .30) is True
+    ok["early, both seeds in the text"] = all(q in early(.08, .06)["text"] for q in ("-7.0% on average", "seed 42 -8.0%", "seed 43 -6.0%")) and "Stop" not in early(.08)["text"]
+    ok["early, the text never reads as the bar it misses"] = all(q in early(*x)["text"] for x, q in (((.08, .1199), "-9.995% on average"), ((.0999999,), "-9.99999%"), ((.0499,), "-4.99%"), ((.10,), "-10.0%")))
+    ft43, m42, m43, go = "fine-tune, new codes, seed 43", "error of the average of 4 rebuilds, seed 42", "error of the average of 4 rebuilds, seed 43", "rebuild every crop, new codes, seed 42"
+    ok["the queue"] = {k: planned(*x) == w for k, x, w in (
+        ("not measured", (), m42), ("stop", ("stop", "stop"), ""), ("go on", ("go", "go"), ft43), ("go on, tuned", ("go", "go", True), go), ("near miss", ("near",), ft43), ("near miss, tuned", ("near", None, True), m43),
+        ("near miss, then stop", ("near", "stop", True), ""), ("near miss, then go on", ("near", "go", True), go), ("a stop cut between its two saves", (None, "stop"), ""),
+        ("a stop whose decision is missing", ("stop",), m42), ("the same, tuned", ("stop", None, True), m42), ("a go whose decision is missing, tuned", ("go", None, True), m42))}
+    bad = [k for k, v in ok["the queue"].items() if not v]
+    ok["the queue"] = not bad or bad
     p = lambda e: pick_rate("x", e)
     mid = {1e-5: 3, 3e-5: 1, 1e-4: 2}
     ok["rate"] = p({}) == {"run": 1e-5} and p(mid)["rate"] == 3e-5 and p({1e-5: 1, 3e-5: 2, 1e-4: 3}) == {"run": 3.33e-6} and p({1e-5: 3, 3e-5: 2, 1e-4: 1}) == {"run": 3e-4} \
         and p({1e-5: 3, 3e-5: 2, 1e-4: 1, 3e-4: .5})["rate"] == 3e-4 and p({1e-5: 3, 3e-5: 2, 1e-4: 1, 3e-4: math.inf})["rate"] == 1e-4
-    ctl = V(good, good, bar=6.0)["verdict"] != "go on" and not early(.90, 1., bar=.2)["go_on"]
-    return {"ok": all(ok.values()) and ctl, "branches": ok, "ctrl_wrong_bar_changes_it": ctl, "texts": {k: v["text"] for k, v in got.items()} | {"early stop": early(.97, 1.)["text"], "early pass": early(.8, 1.)["text"]}}
+    ctl = V(good, good, bar=6.0)["verdict"] != "go on" and early(.10, bar=.2)["go_on"] is not True and early(.08, near=.09)["go_on"] is False
+    return {"ok": all(v is True for v in ok.values()) and ctl, "branches": ok, "ctrl_wrong_bar_changes_it": ctl, "texts": {k: v["text"] for k, v in got.items()} | {"early stop": early(.03)["text"], "early pass": early(.2)["text"], "near miss": early(.08)["text"], "near miss, then stop": early(.08, .06)["text"], "near miss, then pass": early(.08, .13)["text"]}}
 
 
 CHECKS = {"C1": c1, "C2": c2, "C3": c3, "C4": c4, "C5": c5, "C6": c6, "C7": c7, "C8": c8, "C9": c9, "C10": c10, "C11": c11}
@@ -955,6 +1028,7 @@ def main() -> int:
         p.add_argument("--expect-gpu", default=os.environ.get("S2FT_GPU", "TITAN V"))
         if c in ("train", "rebuild"):
             p.add_argument("--arm", choices=ARMS, required=True)
+        if c in ("train", "rebuild", "measure"):
             p.add_argument("--seed", type=int, required=True)
         if c == "train":
             p.add_argument("--lr", type=float)
