@@ -20,7 +20,7 @@ C2  the stored codes of a turned crop are the codes of the image we feed, >= 99.
 C3  released weights: our loss at the highest noise is the known one-step error, 0.1623 +- 0.002 on 64 crops (control: another crop's codes)
 C4  `same` moves the decoder and no bit of the encoder; `new` moves both (control: each arm read as the other)
 C5  released weights through our rebuild give the stored images bit for bit (control: another noise seed)
-C6  a run stopped and resumed ends as an unbroken one (control: another seed)
+C6  a run stopped and resumed ends on an unbroken one's weights, bit for bit (controls: a resume that forgets the optimizer's state; another seed)
 C7  on 32 crops alone the rebuild error falls by >= 5% (control: learning rate 0)
 C8  from our folder and through s2_tokenizer_tm.py, TerraMind gets the known images, starting weights, crops and first loss (control:
     another image); the stored last epoch is the last epoch (its trained weights are not compared: they do not repeat on a card)
@@ -209,6 +209,14 @@ def cmd_train(a) -> int:
     import torch
     dev = "cpu" if a.tiny == "cpu" else "cuda"
     gpu = "cpu" if dev == "cpu" else PX.card(a.expect_gpu)
+    if os.environ.get("S2FT_EXACT"):                                          # C6 only: slower kernels that repeat themselves, or an error where there are none
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cuda.enable_flash_sdp(False), torch.backends.cuda.enable_mem_efficient_sdp(False)
+        interp = torch.nn.functional.interpolate                              # the position table's bicubic resize has no such kernel: on the processor
+
+        def resize(x, *y, **k):
+            return interp(x.cpu(), *y, **k).to(x.device) if k.get("mode") == "bicubic" else interp(x, *y, **k)
+        torch.nn.functional.interpolate = resize
     if a.pilot:
         lr = a.lr
     else:
@@ -248,7 +256,9 @@ def cmd_train(a) -> int:
                 p.copy_(q)
             for p, q in zip(ema, z["ema"]):
                 p.copy_(q)
-        opt.load_state_dict(z["opt"]), scaler.load_state_dict(z["scaler"])
+        if not (a.tiny and os.environ.get("S2FT_FORGET")):                    # C6's control: a resume that loses the optimizer's state
+            opt.load_state_dict(z["opt"])
+        scaler.load_state_dict(z["scaler"])
         S = z["S"]
         del z
         if dev == "cuda":
@@ -329,6 +339,11 @@ def cmd_train(a) -> int:
             os._exit(9)
     r = {"when": now(), "gpu": gpu, "cfg": cfg, "code_sha256": CODE, "diverged": diverged, "start": start, **S,
          "card_memory_GB": None if dev == "cpu" else round(torch.cuda.max_memory_reserved() / 2 ** 30, 2)}
+    if a.tiny:                                                                # the weights and their average as the last epoch left them
+        h = hashlib.sha256()
+        for q in (*ps, *ema):
+            h.update(q.detach().cpu().numpy().tobytes())
+        r["last"] = h.hexdigest()
     if not diverged:
         tok.load_state_dict(torch.load(rd / "best.pt", map_location=dev, weights_only=True, mmap=True))
         r |= {"best_sha256": sha(rd / "best.pt"), "end": part_hash(tok)}
@@ -686,11 +701,13 @@ def cmd_read(a) -> int:
 
 
 # --------------------------------------------------------------------------------------------------- the checks
-def tiny(tag: str, *args, resume: bool = False, on: str = "gpu") -> dict:
+def tiny(tag: str, *args, resume: bool = False, on: str = "gpu", exact: bool = False, forget: bool = False) -> dict:
     d = OUT / "check_tmp" / tag                                               # this check's own scratch folder
     if d.exists():
         shutil.rmtree(d)
     env = {**os.environ, "S2FT_OUT": str(d), "OMP_NUM_THREADS": "4"} | ({"CUDA_VISIBLE_DEVICES": ""} if on == "cpu" else {})
+    env |= {"S2FT_EXACT": "1", "CUBLAS_WORKSPACE_CONFIG": ":4096:8"} if exact else {}
+    env |= {"S2FT_FORGET": "1"} if forget else {}
     go = lambda *x: subprocess.run([sys.executable, "-X", "faulthandler", __file__, "train", *args, "--tiny", on, *x], env=env, capture_output=True, text=True)
     if resume:
         z = go("--die-after", "1")
@@ -768,11 +785,19 @@ def c5(on) -> dict:
 
 
 def c6(on) -> dict:
-    kw = ("--arm", "new", "--lr", "1e-4", "--crops", str(2 * BATCH) if on == "gpu" else "4", "--bs", str(BATCH) if on == "gpu" else "2", "--epochs", "2", "--seed")
-    o = {"whole": tiny("c6_whole", *kw, "42", on=on), "resumed": tiny("c6_resumed", *kw, "42", resume=True, on=on), "ctrl": tiny("c6_ctrl", *kw, "43", on=on)}
-    gap = lambda k: max(abs(o["whole"]["train_loss"][e] - o[k]["train_loss"][e]) / o["whole"]["train_loss"][e] for e in ("1", "2"))
-    return {"ok": gap("resumed") < 1e-3 < gap("ctrl"), "loss_difference": gap("resumed"), "ctrl_other_seed": gap("ctrl"), "same_weights": o["whole"]["end"] == o["resumed"]["end"],
-            "card_memory_GB": {k: v["card_memory_GB"] for k, v in o.items()}}
+    """Exact: with kernels that repeat themselves, a stopped and resumed run ends on the whole run's very weights. (The first two versions compared losses of
+    ordinary runs, which a card does not repeat, against a bar of 1e-3: 0.00058 passed, 0.00101 did not.) Then the same at the real batch: it must fit."""
+    kw = lambda n, bs: ("--arm", "new", "--lr", "1e-4", "--crops", str(n), "--bs", str(bs), "--epochs", "2", "--seed")
+    small = kw(8, 4) if on == "gpu" else kw(4, 2)
+    o = {k: tiny(f"c6_{k}", *small, "43" if k == "other seed" else "42", resume=k in ("resumed", "forgets the optimizer"), forget=k == "forgets the optimizer", on=on, exact=True)
+         for k in ("whole", "repeat", "resumed", "forgets the optimizer", "other seed")}
+    same = {k: v["last"] == o["whole"]["last"] for k, v in o.items() if k != "whole"}
+    r = {"ok": same == {"repeat": True, "resumed": True, "forgets the optimizer": False, "other seed": False}, "last weights equal the whole run's": same}
+    if on == "gpu":
+        big = {k: tiny(f"c6_{k}", *kw(2 * BATCH, BATCH), "42", resume=k == "resumed") for k in ("whole", "repeat", "resumed")}
+        gap = lambda k: {e: abs(big["whole"]["train_loss"][e] / big[k]["train_loss"][e] - 1) for e in ("1", "2")}
+        r |= {"real batch, ordinary kernels, loss difference by epoch (no bar)": {k: gap(k) for k in ("repeat", "resumed")}, "card_memory_GB": {k: v["card_memory_GB"] for k, v in big.items()}}
+    return r
 
 
 def c7(on) -> dict:
@@ -927,7 +952,7 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for c in ("measure", "next", "read", "known", "train", "rebuild", "check", "time"):
         p = sub.add_parser(c)
-        p.add_argument("--expect-gpu", default="TITAN V")
+        p.add_argument("--expect-gpu", default=os.environ.get("S2FT_GPU", "TITAN V"))
         if c in ("train", "rebuild"):
             p.add_argument("--arm", choices=ARMS, required=True)
             p.add_argument("--seed", type=int, required=True)
