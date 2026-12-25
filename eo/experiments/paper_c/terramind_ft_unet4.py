@@ -94,12 +94,12 @@ def share_text(x: dict) -> str:
     if a <= 0:
         return f"we did not find that finer tokens win anything back {WHERE}"
     if x["ci"][1] - x["ci"][0] > WIDE or hi - lo > WIDE:
-        return f"finer tokens win back part of what the normal tokens lose, and four starts do not settle how much: {lo:.0f}% to {hi:.0f}% by start, [{x['ci'][0]:.0f}, {x['ci'][1]:.0f}] over the scenes {WHERE}"
+        return f"finer tokens win back part of what the normal tokens lose, and four starts do not settle how much: {x['point']:.0f}% on average; by start, {lo:.0f}% to {hi:.0f}%; [{x['ci'][0]:.0f}, {x['ci'][1]:.0f}] over the scenes {WHERE}"
     return f"finer tokens win back {x['point']:.0f}% [{x['ci'][0]:.0f}, {x['ci'][1]:.0f}] of what the normal tokens lose; by start, {lo:.0f}% to {hi:.0f}% {WHERE}"
 
 
-GAIN = ("finer tokens score higher than the normal ones on every start", "finer tokens score higher on every start, but by less than the bar",
-        "that finer tokens score higher is not shown on every start")
+GAIN = ("finer tokens (an image that is also cleaner) score higher than the normal ones on every start",
+        "finer tokens (an image that is also cleaner) score higher on every start, but by less than the bar", "that finer tokens score higher is not shown on every start")
 
 
 # ---------------------------------------------------------------------------------------------------------- the read
@@ -139,12 +139,12 @@ def cmd_read(a) -> int:
     p = pooled(*([(q, np.full(W.shape[0], q)) for q in sel[i]] for i in ("finer", "rebuilt", "pixels")))
     res["last epoch"] = {"test, seeds 44 and 45": {"L3_by_seed": {i: [float(q[0]) for q in v] for i, v in new.items()}, "share": pooled(new["finer"], new["rebuilt"], new["pixels"])},
                          "selection crops, four seeds": {"L3_by_seed": sel, "share": p["point"], "each_seed": p["each_seed"]}}
-    TF.put(TF.OUT / "read_unet4.json", {"when": TF.now(), "code_sha256": CODE, "counting": RD.COUNTING, "statements": say["loss"], "reads": res})
     f = lambda v: " / ".join(f"{q:.1f}" for q in v)
     sh = lambda x: f"{x['point']:.0f}% [{x['ci'][0]:.0f}, {x['ci'][1]:.0f}], by start {f(x['each_seed'])}, leaving one start out {f(x['without_one_seed'])}"
     md = [f"# The token U-Nets on four starts ({TF.now()}; MM-5B test crops, L3, seeds 42 / 43 / 44 / 45)", ""]
-    md += [f"- **{k}:** {x}" + ("" if k == "share" or x == say["score"][k] else f" (at the best-scoring save: {say['score'][k]})") for k, x in say["loss"].items()]
-    md += [f"- share at the best-scoring save: {say['score']['share']}"]
+    final = {k: x if x == say["score"][k] else f"{x}; at the best-scoring save: {say['score'][k]}" for k, x in say["loss"].items()}      # both saves, one sentence
+    md += [f"- **{k}:** {x}" for k, x in final.items()]
+    TF.put(TF.OUT / "read_unet4.json", {"when": TF.now(), "code_sha256": CODE, "counting": RD.COUNTING, "statements": final, "reads": res})
     for save in say:
         md += ["", f"## {'Lowest-loss' if save == 'loss' else 'Best-scoring'} save", ""] + [f"- {i}: {f(v)}" for i, v in res[save]["L3_by_seed"].items()]
         md += [f"- {k}: {c['difference']:+.2f} [{c['ci'][0]:.2f}, {c['ci'][1]:.2f}], largest seed gap {c['largest_seed_gap']:.2f}" for k, c in res[save]["differences"].items()]
@@ -180,12 +180,12 @@ def cmd_gate(a) -> int:
                and [round(q) for q in x["without_one_seed"]] == [33, 38, 43, 50], "ctrl": abs(float(np.mean(x["each_seed"])) - 40) > 10, "got": x}
     v = lambda fine, pix, kf=0.3, kp=0.3: share_text(pooled(P(fine, kf), P([20] * 4), P(pix, kp)))
     c = lambda d, lo, hi: {"difference": d, "ci": [lo, hi], "over_gaps": True}
-    up, low, cut = [[1, 9]] * 4, [[1, 9]] * 3 + [[-1, 9]], lambda t: t.split(", [")[0]
+    up, low, cut = [[1, 9]] * 4, [[1, 9]] * 3 + [[-1, 9]], lambda t: t.split("; [")[0]
     part = "finer tokens win back part of what the normal tokens lose, and four starts do not settle how much: "
     got = {"share": [v([30, 31, 29, 30], [45] * 4)[:28], cut(v([26, 30, 31, 32], [45] * 4)), cut(v([30] * 4, [45] * 4, 6)), v([30] * 4, [45, 45, 45, 20.1]), v([20] * 4, [45] * 4), v([15] * 4, [45] * 4)],
            "gain": [F.seeded(q, w, *GAIN) for q, w in ((c(5, 3, 7), up), (c(2, 1, 3), up), (c(5, 3, 7), low), (c(5, -1, 7), up))],
            "starts": [starts_hold({(i, s): {"init_sha256": f"{s}{i if s == b else ''}", "views": {"0": f"{42 if s == t else s}"}} for i in IMAGES for s in ALL}) for b, t in ((0, 0), (44, 0), (0, 45))]}
-    want = {"share": ["finer tokens win back 40% [3", part + "24% to 48% by start", part + "40% to 40% by start", f"the share cannot be read: pixels minus normal reaches 0 {WHERE}",
+    want = {"share": ["finer tokens win back 40% [3", part + "39% on average; by start, 24% to 48%", part + "40% on average; by start, 40% to 40%", f"the share cannot be read: pixels minus normal reaches 0 {WHERE}",
                       f"we did not find that finer tokens win anything back {WHERE}", f"finer tokens score lower than the normal ones {WHERE}"],
             "gain": [GAIN[0], GAIN[1], GAIN[2], GAIN[2]], "starts": [True, False, False]}
     r["G3"] = {"ok": got == want, "ctrl": got != want | {"share": want["share"][::-1]}, "got": got}
