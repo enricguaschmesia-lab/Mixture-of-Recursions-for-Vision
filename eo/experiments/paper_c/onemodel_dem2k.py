@@ -182,6 +182,14 @@ def cmd_decode(a) -> int:
         ref = np.load(G.decoded_path("ceiling" if a.cond == "ceiling" else "base_k0", P))[:len(out)]
         r = {"equal": bool(np.array_equal(out, ref)), "max_abs": float(np.abs(out.astype(np.float32) - ref.astype(np.float32)).max())}
         r["ok"] = r["equal"]
+        if a.cond == "ceiling":   # tm_compare decoded it on 3 Nov in its own process: one fp16 step may move (26 Dec, 18:47)
+            step = np.abs(out.astype(np.float32) - ref.astype(np.float32)) <= 2.0 ** -11   # one fp16 step in [0.5, 1)
+            refs = np.load(G.OUT / "refs" / f"{P}.npy", mmap_mode="r")[:len(out)]
+            mae = lambda x: (lambda e: e[:, 0].sum() / e[:, 2].sum())(G.errors(TM.physical(x, T_), refs))  # noqa: E731
+            r.update({"differing": int((out != ref).sum()), "of": int(out.size), "within_one_fp16_step_of_the_top_range": bool(step.all()),
+                      "ceiling_mae_m": [float(mae(out)), float(mae(ref))]})
+            r["mae_diff_m"] = abs(r["ceiling_mae_m"][0] - r["ceiling_mae_m"][1])
+            r["ok"] = r["within_one_fp16_step_of_the_top_range"] and r["mae_diff_m"] < 1e-4
         G.dump(OUT / "old_check" / f"decode_{a.cond}.json", r); print(r)
         return 0 if r["ok"] else 1
     print(f"{G.now()} decoded {a.cond}: {time.time() - t0:.0f} s ({gpu})")
