@@ -11,7 +11,8 @@ The network, recipe, loop, maps, counts and statements are terramind_ft*.py's, u
     read                                    CPU; the stored two-seed statements must come out again first
 THE RULE
     A statement gets a clause if, at either save, (a) the three seeds give other words, or (b) seed 44 alone does. (b) is asked only of
-    finer minus normal: seed 44's two runs share a card, its pixel run is another card's. No share is given for seed 44.
+    finer minus normal. If seed 44's runs are another card's than the stored ones, the sentence says that the gap mixes seed and card, and
+    no share is given for seed 44.
     The three values stand beside every gap: over three seeds the mean gap over pairs is two thirds of the range.
 G1  seed 44's crops are the stored pixel run's (control: seed 43's)
 G2  the two-seed statements are read_finer.json's (control: the arms exchanged)
@@ -119,7 +120,7 @@ def words(fr: dict, pf: dict | None) -> dict:
     return w if pf is None else {"accuracy": w.pop("accuracy"), "still lost": F.lost(pf["miou3"]), **w}
 
 
-def clauses(two: dict, three: dict, own: dict, size: dict) -> dict:
+def clauses(two: dict, three: dict, own: dict, size: dict, mixed: bool) -> dict:
     """two, three, own: {save: {statement: words}}; size: {save: {statement: seed 44's own difference in words}}."""
     out = {}
     for k in two["score"]:
@@ -127,10 +128,10 @@ def clauses(two: dict, three: dict, own: dict, size: dict) -> dict:
         for s in SAVES:
             at = f"at the {SAVE[s]} save, " if s == "loss" else ""
             if three[s][k] != two[s][k]:
-                c.append(f"{at}three seeds would read: {three[s][k]} (their gap mixes seed and card)")
+                c.append(f"{at}three seeds would read: {three[s][k]}" + (" (their gap mixes seed and card)" if mixed else ""))
             if k in own[s] and own[s][k] != two[s][k]:
                 c.append(f"{at}the third seed alone would read: {own[s][k]}, {size[s][k]}")
-        out[k] = two["score"][k] + (" | A third seed, added after the read, changes the words: " + "; ".join(c) if c else " | The same with a third seed, added after the read")
+        out[k] = two["score"][k] + (" | A third seed, added after the read, does not read the same: " + "; ".join(c) if c else " | The same with a third seed, added after the read")
     return out
 
 
@@ -141,7 +142,7 @@ def compared(st: dict, seeds: tuple) -> tuple:
     return d("finer", "rebuilt"), d("pixels", "finer")
 
 
-def report(stats: dict) -> dict:
+def report(stats: dict, mixed: bool) -> dict:
     two, three, own, size, D = {}, {}, {}, {}, {}
     for s, st in stats.items():
         a, b, c = compared(st, (0, 1)), compared(st, (0, 1, 2)), compared(st, (2,))[0]
@@ -150,7 +151,7 @@ def report(stats: dict) -> dict:
         size[s] = {"accuracy": f(c["miou3"], 1, " points"), "levels fit the tree": f(c["agree"], 3, ""), "all three right": f(c["right"], 1, " points"), "all three agree on a wrong answer": f(c["wrong_agree"], 1, " points")}
         D[s] = {"two seeds": dict(zip(("finer minus normal", "pixels minus finer"), a)), "three seeds": dict(zip(("finer minus normal", "pixels minus finer"), b)), "seed 44 alone": {"finer minus normal": c},
                 "seeds": {i: {q: [float(x[q][0]) for x in v] for q in KEYS} for i, v in st.items()}}
-    return {"statements": clauses(two, three, own, size), "two": two, "three": three, "seed 44 alone": own, "differences": D}
+    return {"statements": clauses(two, three, own, size, mixed), "two": two, "three": three, "seed 44 alone": own, "differences": D}
 
 
 def cmd_read(a) -> int:
@@ -162,18 +163,23 @@ def cmd_read(a) -> int:
             own, other = F.wrong_l3(name(i, NEW), s)
             if not other < 0.5 * own or abs(own - stats[s][i][2]["miou3"][0]) > 1e-6:
                 raise SystemExit(F.FAIL + f"{i}, seed 44, {s}: another crop's image, or the counts do not match the maps")
-    r = report(stats)
+    gpu = {i: [done(i, k)["gpu"] for k in (42, 43, 44)] for i in ("rebuilt", "finer", "pixels")}
+    mixed = len({g for v in gpu.values() for g in v}) > 1
+    r = report(stats, mixed)
+    col = lambda s, i: [x["miou3"] for x in stats[s][i]]
+    low = lambda s: all(R.interval(p[1] - q[1])[0] > 0 for p, q in zip(col(s, "pixels"), col(s, "rebuilt")))
+    share = {s: F.share(col(s, "finer"), col(s, "rebuilt"), col(s, "pixels"), low(s))[:2 if mixed else 3] for s in SAVES}
     old = json.loads((F.BASE / "read_finer.json").read_text())["saves"]
     if any(r["two"][s] != old[s]["statements"] for s in SAVES):
         raise SystemExit(F.FAIL + "the two-seed statements are not the stored read's")
-    gpu = {i: [done(i, k)["gpu"] for k in (42, 43, 44)] for i in ("rebuilt", "finer", "pixels")}
-    TF.put(OUT / "read.json", {"when": TF.now(), "code_sha256": CODE, "counting": RD.COUNTING, "cards": gpu, **r})
+    TF.put(OUT / "read.json", {"when": TF.now(), "code_sha256": CODE, "counting": RD.COUNTING, "cards": gpu, "share_won_back_L3_by_seed": share, **r})
     md = [f"# TerraMind on the tokens' images with a third seed, added after the read ({TF.now()}; MM-5B test crops, seeds 42 / 43 / 44)", ""] + [f"- **{k}:** {x}" for k, x in r["statements"].items()]
     md += ["", "Cards: " + "; ".join(f"{i} {' / '.join(g.replace('NVIDIA ', '') for g in v)}" for i, v in gpu.items())]
     for s in SAVES:
         x = r["differences"][s]
         md += ["", f"## {SAVE[s].capitalize()} save", "", "| image | " + " | ".join(KEYS) + " |", "|---" * (len(KEYS) + 1) + "|"]
         md += [f"| {i} | " + " | ".join(" / ".join(f"{z:.{3 if q == 'agree' else 1}f}" for z in v[q]) for q in KEYS) + " |" for i, v in x["seeds"].items()]
+        md += ["", "Share won back at L3, by seed: " + (", ".join(f"{100 * q['point']:.0f}% [{100 * q['ci'][0]:.0f}, {100 * q['ci'][1]:.0f}]" for q in share[s]) or "not quoted")]
         for who in ("three seeds", "seed 44 alone", "two seeds"):
             for n, c in x[who].items():
                 md += ["", f"**{n}, {who}**: " + "; ".join(f"{q} {v['difference']:+.3f} [{v['ci'][0]:+.3f}, {v['ci'][1]:+.3f}]" + ("" if who == "seed 44 alone" else f" (gap {v['largest_seed_gap']:.3f})") for q, v in c.items())]
@@ -196,7 +202,7 @@ def cmd_gate(a) -> int:
     r["G2"] = {"ok": all(got[s] == old[s]["statements"] for s in SAVES), "ctrl": all(swap[s] != old[s]["statements"] for s in SAVES)}
     z = np.random.default_rng(0).normal(0, 1, 1000)
 
-    def play(l3=9.0, agree=0.007, right=7.0, wide=0.6, at=SAVES, wrong=-6.0):
+    def play(l3=9.0, agree=0.007, right=7.0, wide=0.6, at=SAVES, wrong=-6.0, card=False):
         one = lambda v, k: {"miou1": v["l"], "miou2": v["l"], "miou3": v["l"], "agree": v["a"], "right": v["r"], "wrong_agree": v["w"]} | {"_": k}
         mk = lambda v, k: {q: (x, x + (0.001 if q == "agree" else 1) * k * z) for q, x in one(v, k).items() if q != "_"}
         base, pix = {"l": 32.0, "a": 0.94, "r": 70.0, "w": 24.0}, {"l": 57.0, "a": 0.97, "r": 85.0, "w": 12.0}
@@ -206,9 +212,9 @@ def cmd_gate(a) -> int:
         for s in SAVES:
             third = up(l3, agree, right, wrong) if s in at else usual(0)
             full[s] = {"rebuilt": [mk(base, 0)] * 3, "finer": [mk(usual(-1), .3), mk(usual(1), .3), mk(third, wide)], "pixels": [mk(pix, .3)] * 3}
-        return report(full)["statements"]
-    said = lambda x: {k: " ".join(("loss:" if c.startswith("at the lowest-loss") else "score:") + ("alone" if "third seed alone" in c else "three") for c in v.split("changes the words: ")[1].split("; "))
-                      if "changes the words" in v else "" for k, v in x.items()}
+        return report(full, card)["statements"]
+    said = lambda x: {k: " ".join(("loss:" if c.startswith("at the lowest-loss") else "score:") + ("alone" if "third seed alone" in c else "three") for c in v.split("does not read the same: ")[1].split("; "))
+                      if "does not read the same" in v else "" for k, v in x.items()}
     none = dict.fromkeys(("accuracy", "still lost", "levels fit the tree", "all three right", "all three agree on a wrong answer"), "")
     own, both = "score:alone loss:alone", "score:three score:alone loss:three loss:alone"
     P = {"like the others": play(), "under 3 points": play(l3=2.0), "reaches 0": play(l3=1.0, wide=1.0), "far off": play(l3=-20.0), "less consistent": play(agree=-0.1),
@@ -217,7 +223,7 @@ def cmd_gate(a) -> int:
             "less consistent": none | {"levels fit the tree": both}, "right falls": none | {"all three right": both}, "at the other save only": none | {"accuracy": "loss:alone"},
             "no longer fewer": none | {"all three agree on a wrong answer": both}}
     G = {k: said(v) for k, v in P.items()}
-    r["G3"] = {"ok": all({q: t for q, t in G[k].items() if q != "still lost"} == {q: t for q, t in want[k].items() if q != "still lost"} for k in want), "ctrl": G["far off"] != none and G["like the others"] == none,
+    r["G3"] = {"ok": all({q: t for q, t in G[k].items() if q != "still lost"} == {q: t for q, t in want[k].items() if q != "still lost"} for k in want), "ctrl": G["far off"] != none and G["like the others"] == none and "seed and card" in play(l3=-20.0, card=True)["accuracy"] and "seed and card" not in P["far off"]["accuracy"],
                "got": G, "example": [P["under 3 points"]["accuracy"], P["far off"]["accuracy"], P["like the others"]["levels fit the tree"]]}
     ok = all(q["ok"] and q["ctrl"] for q in r.values())
     TF.put(OUT / "gate.json", {"when": TF.now(), "ok": ok, "code_sha256": CODE, **r})
