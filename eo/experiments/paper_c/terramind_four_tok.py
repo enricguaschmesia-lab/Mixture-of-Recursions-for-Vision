@@ -1,11 +1,14 @@
 #!/usr/bin/env python
 """Paper C, C16.TK: TerraMind-B alone on each of the one model's four tasks, reading our stored tokens instead of pixels. `mor` env.
 
-The rules are in docs/plans/paper_c_c16_scaling.md, "C16.TK". This is C16.T's TA with only the input changed. It imports
-terramind_four.py (frozen, sha256 0d2f55fb...), does not edit it, and replaces three of that module's names:
+The rules are in docs/plans/paper_c_c16_scaling.md, "C16.TK" and its change of 26 Dec, evening (BEN's F1 in two averages; the order of
+the runs). This is C16.T's TA with only the input changed. It imports terramind_four.py (frozen, sha256 b86432a8...), does not edit it,
+and replaces four of that module's names:
     Data      the stored tokens M1' read for each view, as stored (already turned and cut, so neither again), and TA's own labels
     standard  token ids -> TerraMind-B's token inputs tok_sen2l2a@224, tok_sen1grd@224 and tok_dem@224, dates side by side as TA's
     build     TA's network, its encoder rebuilt on the token inputs (the released tables; the tokenizers removed)
+    decide    TK's own choice: no shared run, and no floor from the published scores. terramind_four's rule() calls it once per average
+The average of BEN's F1 that leads is TA's file, <TA's out>/BEN_SCORE: one decision for both tests.
 Everything else (examples, updates, decoders and their first weights, schedule, loss, saves, scores) is terramind_four's own code.
 Commands:
     train   --tasks T --lr --seed [--form]   one single-task run, resumable (terramind_four.cmd_train)
@@ -29,10 +32,13 @@ T6  KuroSiwo: each S1 date sits beside its own sample's DEM, in TA's order; PAST
     dates shuffled; the frames reversed)
 T7  a 4-update CPU run through the frozen trainer: stopped and resumed ends where an uninterrupted one does, and it sees the plan's
     examples (controls: another seed; another seed's list)
-T8  the choice rule on made-up tables (control: another margin changes KuroSiwo's form)
+T8  the choice rule on made-up tables, BEN in one and in two averages (controls: another margin changes KuroSiwo's form; a rule that
+    starts what either average asks for starts BEN's runs before the decision)
 T9  test is shut: TK's test data and the test token roots refuse to open, and only the 12 chosen runs may touch test (control: val)
-T10 the read's words on made-up scores, every outcome, S's decodes changing a word (control: the sign of C turned)
+T10 the read's words on made-up scores, every outcome, S's decodes changing a word, BEN in its other average (control: the sign of C turned)
 T11 recomputing the encoder's activations in the backward pass changes one update by < 1e-6 (control: another batch)
+T12 training is the accepted version's (74559535 on 0d2f55fb): what `train` reaches differs only in the lines that replace the rule, and
+    short runs of both versions end on the same weights (controls: three planted changes; another seed)
 """
 from __future__ import annotations
 
@@ -53,13 +59,15 @@ sys.path[:0] = [str(REPO), str(REPO / "eo"), str(HERE)]
 import numpy as np                                                            # noqa: E402
 import terramind_four as F                                                    # noqa: E402
 
-FROZEN = "0d2f55fb624659dce4f5d6adf8d085e520a76adfe09b2e74a10050da5a69e1a6"
+FROZEN = "b86432a84f50b20ea71393167dbf2170028e46da8f3ff82c1da9e768fa4b766c"
 if F.CODE != FROZEN:
     raise SystemExit(f"terramind_four.py is {F.CODE[:12]}, not the frozen {FROZEN[:12]}")
 ME = F.sha(__file__)
 CODE = f"{FROZEN[:16]}+{ME}"
 F.CODE = CODE                                                                 # last.pt, done.json and finished() name both files
 TA_OUT = Path(os.environ.get("TA4_OUT", "/data/enric/reports/paper_c/thread1/tm_shared/tmft4"))
+F.LEAD = TA_OUT / "BEN_SCORE"                                                 # one decision for both tests
+F.ACCEPTED = {}                                                               # no run of an earlier version counts here: there is none
 GEO = Path(os.environ.get("TK_GEO", "/data/enric/data/geobench2"))
 GEO_TEST = Path(os.environ.get("TK_GEO_TEST", "/data/enric/data/geobench2_test"))
 BEN_TOK = Path(os.environ.get("TK_BEN", "/data/enric/data/geobench2_tta/benv2/tok")) / "S2L2A_tok224" / "tokens.npy"
@@ -206,8 +214,9 @@ F.Data, F.standard, F.build = TokData, standard_tk, build_tk
 
 
 # ------------------------------------------------------------------------------------------------- the choice rule
-def decide(done: dict, margin: float = F.MARGIN) -> dict:
-    """terramind_four.decide without the shared run and without GEO-Bench-2's floor."""
+def decide(done: dict, margin: float = F.MARGIN, avg: str = "micro") -> dict:
+    """terramind_four.decide without the shared run and without GEO-Bench-2's floor, which is all that avg would change there: BEN's scores in `done` are
+    already in it. Called through F.rule, once per average."""
     ready, pick, note = [], {}, []
 
     def grid(t, form):
@@ -245,31 +254,21 @@ def decide(done: dict, margin: float = F.MARGIN) -> dict:
     lost += [k for k in ((t, pick.get(t), 42, form if t == "kurosiwo" else "mean") for t in TASKS) if done.get(k) == -1]
     if lost:
         return {"stop": f"diverged at the chosen setting: {lost}; stop and ask", "pick": pick}
-    return {"ready": ready, "pick": pick, "form": form, "note": note, "end": not ready and form is not None and all(pick[t] is not None for t in TASKS)}
+    return {"ready": sorted(ready, key=F.turn), "pick": pick, "form": form, "note": note, "end": not ready and form is not None and all(pick[t] is not None for t in TASKS)}
+
+
+F.decide = decide
 
 
 def chosen(d: dict) -> list:
-    """The 12 runs that may touch test: four tasks at TK's chosen settings, three seeds."""
+    """The 12 runs that may touch test: four tasks at TK's chosen settings, three seeds. d: F.rule()'s end."""
     if not d.get("end"):
-        raise SystemExit("some runs are missing: the test split is read once, for every arm")
+        raise SystemExit("some runs are missing, or BEN's score is not decided: the test split is read once, for every arm")
     return [F.run_name(t, d["pick"][t], s, d["form"] if t == "kurosiwo" else "mean") for t in TASKS for s in SEEDS]
 
 
-def cmd_next(a) -> int:
-    r = decide(F.finished())
-    F.put(OUT_TK / "next.json", {"when": F.now(), **r})
-    for t, lr, s, f in r.get("ready", []):
-        print(f"--tasks {t} --lr {lr:g} --seed {s} --form {f}")
-    if "stop" in r:
-        print("STOP " + r["stop"])
-        return 3
-    if r["end"]:
-        print("END")
-    return 0
-
-
 def cmd_chosen(a) -> int:
-    print("\n".join(chosen(decide(F.finished()))))
+    print("\n".join(chosen(F.rule(F.finished(), F.lead()))))
     return 0
 
 
@@ -304,7 +303,7 @@ def cmd_predict(a) -> int:
         g = OUT_TK / "GO_TEST"
         if not g.exists() or CODE not in g.read_text():
             raise SystemExit("the test split needs its own go, with this code's hash")
-        names = chosen(decide(F.finished()))
+        names = chosen(F.rule(F.finished(), F.lead()))
         if a.run not in names:
             raise SystemExit(f"{a.run} is not one of the chosen runs: only those may touch test")
         F.sound(names)
@@ -350,7 +349,11 @@ DIFFERS = {
     "pastis": "S is told the dates and TerraMind-B is not; TerraMind-B averages the seven dates and trains on 4 examples an update",
     "kurosiwo": "TerraMind-B's dates are {tk} for TK ({same})"}
 C_IS = "C is what reading our tokens costs TerraMind-B through three pretrained token tables in place of its pixel projection: not what our tokenizers lose in general, nor what pixels would give our own model"
+NO_CLAIM = ("TerraMind-B alone is more than 3 points under its published score on this task, so the harness may be the reason, and R and D, the comparisons with "
+            "our specialist, are no claims here.")
 fmt = lambda x: f"{x[0]:+.2f} points [{x[1]:+.2f}, {x[2]:+.2f}]"
+listed = lambda x: ", ".join(x[:-1]) + (" and " if x[1:] else "") + x[-1]
+other = lambda avg: F.AVERAGES[1 - F.AVERAGES.index(avg)]
 neg = lambda x: (-x[0], -x[2], -x[1])
 side = lambda x: 1 if x[1] > 0 else -1 if x[2] < 0 else 0
 form_word = lambda f: "joined in date order" if f == "concat" else "averaged"
@@ -389,13 +392,15 @@ def part3(C, R, D) -> tuple:
     return "level", f"TerraMind-B alone and our specialist are not told apart ({fmt(D)}), so no share is given.", None
 
 
-def reading(TA: dict, TK: dict, S: dict, form_tk: str = "mean", form_ta: str = "mean") -> dict:
-    """TA, TK: {task: {save: [a score per seed]}}; S: {task: {decode: [a score per seed]}} (BEN: headline only)."""
+def reading(TA: dict, TK: dict, S: dict, form_tk: str = "mean", form_ta: str = "mean", avg: str = "micro", ben: dict | None = None, off=()) -> dict:
+    """TA, TK: {task: {save: [a score per seed]}}; S: {task: {decode: [a score per seed]}} (BEN: headline only), BEN in the average that leads, avg.
+    ben: BEN in the other average, {"TA": {save: [...]}, "TK": {save: [...]}, "S": [...] or None if our stored answers were not scored in it}: it stands
+    beside and decides nothing. off: the tasks on which TA's own read makes no claim."""
     w = F.welch
     main = "lowest_loss"
     text, per = [], {}
     for t in TASKS:
-        N = F.NAME[t]
+        N = f"BEN in {avg} F1" if t == "ben" else F.NAME[t]
         C = w([(1, TA[t][main]), (-1, TK[t][main])])
         R = w([(1, TK[t][main]), (-1, S[t]["headline"])])
         D = w([(1, TA[t][main]), (-1, S[t]["headline"])])
@@ -413,11 +418,28 @@ def reading(TA: dict, TK: dict, S: dict, form_tk: str = "mean", form_ta: str = "
             alt[dec] = {"R": R2, "D": D2, "part3_case": c2}
             changed = [q for q, a, b in (("part 2", side(R), side(R2)), ("part 3", case, c2)) if a != b]
             if changed:
-                p3 += f" Against S {label} ({np.mean(S[t][dec]):.2f}), R reads {fmt(R2)} and D {fmt(D2)}, and {' and '.join(changed)} would change" + (f": \"{t3}\"" if "part 3" in changed else "") + "."
-        diff = DIFFERS["all"] + ([DIFFERS["maps"]] if t != "ben" else []) + ([DIFFERS[t].format(tk=form_word(form_tk), same="as TA's" if form_tk == form_ta else f"TA's are {form_word(form_ta)}")] if t in ("ben", "pastis", "kurosiwo") else [])
+                p3 += f" Against S {label} ({np.mean(S[t][dec]):.2f}), R reads {fmt(R2)} and D {fmt(D2)}, and {' and '.join(changed)} would change" + (f": \"{t3}\"" if "part 3" in changed else ".")
+        if t == "ben" and ben:
+            C2, o = w([(1, ben["TA"][main]), (-1, ben["TK"][main])]), other(avg)
+            if ben["S"]:
+                R2, D2 = w([(1, ben["TK"][main]), (-1, ben["S"])]), w([(1, ben["TA"][main]), (-1, ben["S"])])
+                c2, t3, _ = part3(C2, R2, D2)
+                changed = [q for q, a, b in (("part 1", side(C), side(C2)), ("part 2", side(R), side(R2)), ("part 3", case, c2)) if a != b]
+                p3 += (f" With the same runs and scores in {o} F1, C reads {fmt(C2)}, R {fmt(R2)} and D {fmt(D2)}, and {listed(changed) if changed else 'no part'} would change"
+                       + (f": \"{t3}\"" if "part 3" in changed else "."))
+                alt[f"{o} F1"] = {"C": C2, "R": R2, "D": D2, "part3_case": c2}
+            else:
+                p3 += (f" With the same runs in {o} F1, C reads {fmt(C2)}, and part 1 would {'change' if side(C) != side(C2) else 'not change'}; our stored test answers have not been "
+                       f"scored in {o} F1, so R and D do not stand in it.")
+                alt[f"{o} F1"] = {"C": C2}
+        if t in off:
+            p3 += f" {NO_CLAIM}"
+        if t == "ben" and avg == "macro":
+            p3 += f" {F.NO_MACRO}."
+        diff = DIFFERS["all"] + ([F.CHOSEN_IN] if t == "ben" and avg == "micro" else []) + ([DIFFERS["maps"]] if t != "ben" else []) + ([DIFFERS[t].format(tk=form_word(form_tk), same="as TA's" if form_tk == form_ta else f"TA's are {form_word(form_ta)}")] if t in ("ben", "pastis", "kurosiwo") else [])
         text.append(f"{p1} {p2} {p3} (What else differs between TK and S: {'; '.join(diff)}.)")
         last = {k: w(g) for k, g in (("C", [(1, TA[t]["final"]), (-1, TK[t]["final"])]), ("R", [(1, TK[t]["final"]), (-1, S[t]["headline"])]), ("D", [(1, TA[t]["final"]), (-1, S[t]["headline"])]))}
-        per[t] = {"C": C, "R": R, "D": D, "part3_case": case, "share_percent": share, "other_decodes": alt, "last_saves": last}
+        per[t] = {"C": C, "R": R, "D": D, "part3_case": case, "share_percent": share, "beside": alt, "last_saves": last}
     bar = F.over_tasks([[(1, TA[t][main]), (-1, TK[t][main])] for t in TASKS])
     n = sum(side(per[t]["C"]) == 1 for t in TASKS)
     nb = sum(side(per[t]["C"]) == -1 for t in TASKS)
@@ -425,48 +447,70 @@ def reading(TA: dict, TK: dict, S: dict, form_tk: str = "mean", form_ta: str = "
             0: f"Over the four tasks, three seeds find no average cost of reading our tokens: {fmt(bar)}",
             -1: f"Over the four tasks, TerraMind-B reads our tokens better than its own pixels on average: {fmt(bar)}, pixels minus tokens"}[side(bar)]
     text.append(f"{head}; C is clear above 0 on {n} of 4 tasks and clear below 0 on {nb}.")
+    bar2 = F.over_tasks([[(1, (ben["TA"] if t == "ben" else TA[t])[main]), (-1, (ben["TK"] if t == "ben" else TK[t])[main])] for t in TASKS]) if ben else None
+    if ben:
+        text.append(f"That average has BEN in {avg} F1. With BEN in {other(avg)} F1 it reads {fmt(bar2)}, and its sentence would {'change' if side(bar2) != side(bar) else 'not change'}.")
     text.append("Intervals are 95% over the seeds (Welch), TA and TK at their lowest-loss saves; the last saves and the test samples' intervals stand beside in the record.")
-    return {"per_task": per, "mean_C": bar, "tasks_C_clear_above_0": n, "tasks_C_clear_below_0": nb, "c_is": C_IS, "text": text}
+    return {"per_task": per, "mean_C": bar, "tasks_C_clear_above_0": n, "tasks_C_clear_below_0": nb, "ben_score": avg, "mean_C_with_ben_in_the_other": bar2,
+            "no_claim_against_ours": list(off), "c_is": C_IS, "text": text}
 
 
-def stored_S() -> dict:
+def stored_S(avg: str, stand_in: bool = False) -> tuple:
+    """S's stored test scores with BEN in avg, and BEN's in the other average (None if our answers were not scored in it). By terramind_four's our_scores, which
+    refuses if avg is micro and Thread 1's micro read is missing; a rehearsal (stand_in) makes one up."""
     c = json.loads(F.STORED.read_text())["cells"]
-    out = {"ben": {"headline": c["ben_S2"]["rows"]["s"]["all"]["values"]}}
+    ours, both = F.our_scores(avg, stand_in)
+    out = {"ben": {"headline": ours["s"]["ben"]}}
     for t in TASKS[1:]:
         out[t] = {dec: c[t]["rows"][dec]["s"]["all"]["values"] for dec, _ in DECODES}
-    return out
+    beside = both[other(avg)]
+    return out, beside and beside["s"]
 
 
 def cmd_read(a) -> int:
     f = OUT_TK / f"read_{a.split}.json"
     if a.split == "test" and f.exists():
         raise SystemExit(f"{f} exists: the test is read once")
+    avg = F.lead()
+    d = F.rule(F.finished(), avg)
+    names = chosen(d)                                                          # refuses while BEN's score is not decided
     ta = json.loads((TA_OUT / f"read_{a.split}.json").read_text())             # TA's own read, by its rule, comes first
-    d = decide(F.finished())
-    names = chosen(d)
+    if ta["code_sha256"] != FROZEN or ta["ben_score"] != avg:
+        raise SystemExit("TA's read is not this version's, or it has BEN in the other average")
     F.sound(names)
-    res = lambda t, z: F.result(t, {k: z[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))})
-    TK, TA, bounds = {}, {}, {}
+    res = lambda t, z, x=avg: F.score(t, {k: z[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))}, x)
+    TK, TA, bounds, ben = {}, {}, {}, {x: {"TA": {}, "TK": {}} for x in F.AVERAGES}
     for t in TASKS:
         TK[t], TA[t] = {}, {}
         for sv in ("final", "lowest_loss"):
             fs = [np.load(F.RUNS / F.run_name(t, d["pick"][t], s, d["form"] if t == "kurosiwo" else "mean") / f"{a.split}_{sv}.npz") for s in SEEDS]
             TK[t][sv] = [res(t, z) for z in fs]
-            bounds[f"TK {t} {sv}"] = F.boot(fs, t)
+            for x in F.AVERAGES if t == "ben" else ():
+                ben[x]["TK"][sv] = [res(t, z, x) for z in fs]
+                bounds[f"TK {t} {sv}, {x} F1"] = F.boot(fs, t, avg=x)
+            if t != "ben":
+                bounds[f"TK {t} {sv}"] = F.boot(fs, t)
             gs = [np.load(TA_OUT / "runs" / F.run_name(t, ta["pick"][t], s, ta["form"] if t == "kurosiwo" else "mean") / f"{a.split}_{sv}.npz") for s in SEEDS]
             TA[t][sv] = [res(t, z) for z in gs]
-            if max(abs(x - y) for x, y in zip(TA[t][sv], ta["scores"]["TA"][t][sv])) > 1e-9:
+            back = [(TA[t][sv], ta["scores"]["TA"][t][sv])]
+            for x in F.AVERAGES if t == "ben" else ():
+                ben[x]["TA"][sv] = [res(t, z, x) for z in gs]
+                back.append((ben[x]["TA"][sv], ta["ben_in_both"][x]["TA"][sv]))
+            if max(abs(x - y) for p, q in back for x, y in zip(p, q)) > 1e-9:
                 raise SystemExit(f"TA's {t} {sv} scores do not read back from its files")
+    S, S2 = stored_S(avg, stand_in=a.split == "val")
     r = {"when": F.now(), "code_sha256": CODE, "split": a.split, "pick": d["pick"], "form": d["form"], "note": d["note"], "ta_pick": ta["pick"], "ta_form": ta["form"],
-         "scores": {"TK": TK, "TA": TA}, "S": stored_S(), "sample_intervals": bounds}
-    r.update(reading(TA, TK, r["S"], d["form"], ta["form"]))
+         "scores": {"TK": TK, "TA": TA}, "ben_in_both": ben, "S": S, "S_ben_in_the_other": S2, "sample_intervals": bounds}
+    r.update(reading(TA, TK, S, d["form"], ta["form"], avg, {**ben[other(avg)], "S": S2}, ta["no_q2_claim"]))
+    if a.split == "val":
+        r["text"].insert(0, "REHEARSAL on validation; our side's scores are stand-ins. Nothing here may be quoted.")
     F.put(f, r)
     print("\n".join(r["text"]))
     return 0
 
 
 # ------------------------------------------------------------------------------------------------- the gates
-def tiny(tag: str, task: str, seed: int = 42, die: int = 0, form: str = "mean") -> dict:
+def tiny(tag: str, task: str, seed: int = 42, die: int = 0, form: str = "mean", script=__file__) -> dict:
     """A 4-update CPU run in its own process and folder, two examples an update."""
     import shutil
     import subprocess
@@ -474,7 +518,7 @@ def tiny(tag: str, task: str, seed: int = 42, die: int = 0, form: str = "mean") 
     if d.exists():
         shutil.rmtree(d)
     env = {**os.environ, "TMFT4TK_OUT": str(d), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "3"), "PYTHONDONTWRITEBYTECODE": "1"}
-    cmd = [sys.executable, __file__, "train", "--tasks", task, "--lr", "1e-3", "--seed", str(seed), "--form", form, "--smoke", "cpu"]
+    cmd = [sys.executable, str(script), "train", "--tasks", task, "--lr", "1e-3", "--seed", str(seed), "--form", form, "--smoke", "cpu"]
     if die:
         z = subprocess.run(cmd + ["--die-after", str(die)], env=env, capture_output=True, text=True)
         assert z.returncode == 9, z.stderr[-1500:]
@@ -684,7 +728,24 @@ def t8():
            "a chosen run diverged": "stop" in n({**base, **ku, k5("concat"): 60, ("pastis", 5e-5, 43, "mean"): -1}), "another rate diverged": "stop" in n({**base, **ku, ("ben", 1e-4, 42, "mean"): -1})}
     want = {"start": 12, "edge": [("kurosiwo", 2e-4, 42, "mean")], "form asked": [k5("concat")], "tie keeps the mean": "mean", "concat wins": "concat", "no floor": False,
             "seeds": 8, "end": True, "chosen": 12, "far end wins": 2e-4, "a chosen run diverged": True, "another rate diverged": False}
-    return {"ok": got == want, "ctrl": n({**base, **ku, k5("concat"): 67.4}, margin=0.0)["form"] == "concat", "got": got, "differ": [k for k in want if got[k] != want[k]]}
+    # with BEN in two averages, as on TA's real validation scores of 26 Dec: micro asks for 5e-5, macro for 1e-4
+    two = lambda d, macro=None: {k: {"micro": v, "macro": (macro or {}).get(k, v)} for k, v in d.items()}
+    b, k = lambda lr: ("ben", lr, 42, "mean"), lambda t, lr, *s: [(t, lr, x, "mean") for x in s]
+    ben = two({b(2e-5): 75.64, b(5e-5): 76.53, b(1e-4): 75.75, b(2e-4): 74.67}, macro={b(2e-5): 66.57, b(5e-5): 67.93, b(1e-4): 68.84, b(2e-4): 66.84})
+    grids = two({q: v for q, v in {**base, **ku, k5("concat"): 60}.items() if q[0] != "ben"})
+    maps = {**grids, **two({q: v for q, v in ends.items() if q[0] != "ben"})}
+    agree = {**two({q: v for q, v in base.items() if q[0] == "ben"}), **maps}
+    wait, there = F.rule({**ben, **maps}, None), F.rule({**agree, **two({q: v for q, v in ends.items() if q[0] == "ben"})}, None)
+    got |= {"order": [F.turn(x) for x in F.rule({}, None)["ready"]], "maps do not wait for BEN": F.rule({**ben, **grids}, None)["ready"], "waits": (wait["ready"], "ben 5e-05 in micro, 0.0001 in macro" in (wait["waits"] or ""), wait["end"]),
+            "both averages agree": F.rule(agree, None)["ready"], "all there, not decided": (there["ready"], "the read needs it" in (there["waits"] or ""), there["end"]),
+            "micro": F.rule({**ben, **maps}, "micro")["ready"], "macro": F.rule({**ben, **maps}, "macro")["ready"], "decided and done": F.rule({**agree, **two({q: v for q, v in ends.items() if q[0] == "ben"})}, "macro")["end"],
+            "no floor in any": ["stop" in F.rule(two({**base, **mean("ben", (40, 50.5, 40)), **mean("cloudsen12", (40, 50, 40))}), x) for x in ("micro", "macro", None)],
+            "one average, one rule": all(F.rule(two(q), None)["ready"] == n(q)["ready"] for q in ({}, base, {**base, **ku}, {**base, **ku, k5("concat"): 67.6}))}
+    want |= {"order": [0] * 3 + [1] * 3 + [2] * 3 + [5] * 3, "maps do not wait for BEN": [(t, 5e-5, s, "mean") for s in (43, 44) for t in TASKS[1:]], "waits": ([], True, False),
+             "both averages agree": k("ben", 5e-5, 43, 44), "all there, not decided": ([], True, False), "micro": k("ben", 5e-5, 43, 44), "macro": k("ben", 1e-4, 43, 44), "decided and done": True,
+             "no floor in any": [False] * 3, "one average, one rule": True}
+    either = {x for a in F.AVERAGES for x in decide({q: v[a] for q, v in {**ben, **maps}.items()}, avg=a)["ready"]}      # control: what either average asks for
+    return {"ok": got == want, "ctrl": n({**base, **ku, k5("concat"): 67.4}, margin=0.0)["form"] == "concat" and any(x[0] == "ben" for x in either), "got": got, "differ": [k for k in want if got[k] != want[k]]}
 
 
 def t9():
@@ -704,7 +765,15 @@ def t9():
     roots = [tok_root(t, "test") / "views.parquet" for t in ("cloudsen12", "pastis", "kurosiwo")] + [tok_root("kurosiwo", "test") / "S1GRD_tok224" / "tokens.npy"]
     mean = lambda t, v, f="mean": {(t, lr, 42, f): x for lr, x in zip(GRID, v)}
     done = {k: v for t in TASKS for k, v in mean(t, (73, 75, 74)).items()} | {("kurosiwo", 5e-5, 42, "concat"): 70} | {(t, 5e-5, s, "mean"): 75 for t in TASKS for s in (43, 44)}
-    may, runs = chosen(decide(done)), [F.run_name(*k) for k in done]
+    done = {k: dict.fromkeys(F.AVERAGES, v) for k, v in done.items()}
+    may, runs = chosen(F.rule(done, "micro")), [F.run_name(*k) for k in done]
+    early = []                                                                # runs missing; or all there and BEN's score not decided
+    for d, avg in (({k: v for k, v in done.items() if k[2] != 44}, "micro"), (done, None)):
+        try:
+            chosen(F.rule(d, avg))
+            early.append(False)
+        except SystemExit:
+            early.append(True)
     a = argparse.Namespace(run=may[0], split="test", expect_gpu="none")
     nogo = False
     if not (OUT_TK / "GO_TEST").exists():
@@ -712,7 +781,7 @@ def t9():
             cmd_predict(a)
         except SystemExit as e:
             nogo = "its own go" in str(e)
-    return {"ok": refused and all(map(shut, roots)) and len(may) == len(set(may)) == 12 and set(may) <= set(runs) and len(set(runs) - set(may)) == 9 and nogo,
+    return {"ok": refused and all(map(shut, roots)) and len(may) == len(set(may)) == 12 and set(may) <= set(runs) and len(set(runs) - set(may)) == 9 and nogo and early == [True, True],
             "ctrl": not shut(F.PACK / "ben_val_y.npy") and TokData("val", ("ben",)) is not None, "may_touch_test": may, "never": sorted(set(runs) - set(may)), "roots_shut": [shut(p) for p in roots]}
 
 
@@ -720,12 +789,15 @@ def t10():
     j = np.array([-.3, 0, .3])
     s5 = lambda m: list(m + np.array([-.4, -.2, 0, .2, .4]))
 
-    def go(c, r, noise=1.0, plain=None, form_tk="mean"):
-        """TA = 70, TK = 70 - c, S = 70 - c - r: so C = c, R = r and D = c + r, with three-seed noise scaled."""
+    def go(c, r, noise=1.0, plain=None, form_tk="mean", avg="micro", two=None, off=(), scored=True):
+        """TA = 70, TK = 70 - c, S = 70 - c - r: so C = c, R = r and D = c + r, with three-seed noise scaled. two: C and R of BEN in its other average, there
+        around 58; scored: whether our stored answers were scored in it."""
         TA = {t: {"lowest_loss": list(70 + noise * j), "final": list(69.9 + noise * j)} for t in TASKS}
         TK = {t: {"lowest_loss": list(70 - c + noise * j), "final": list(69.9 - c + noise * j)} for t in TASKS}
         S = {t: {"headline": s5(70 - c - r), **({"plain": s5(70 - c - r - plain), "k8_plain": s5(70 - c - r)} if t != "ben" and plain is not None else {})} for t in TASKS}
-        return reading(TA, TK, S, form_tk, "mean")
+        v = lambda m: {"lowest_loss": list(m + noise * j), "final": list(m - .1 + noise * j)}
+        ben = two and {"TA": v(58), "TK": v(58 - two[0]), "S": s5(58 - sum(two)) if scored else None}
+        return reading(TA, TK, S, form_tk, "mean", avg, ben, off)
     case = lambda x, t="ben": x["per_task"][t]["part3_case"]
     x = {"split": go(3, 5), "more than all": go(5, -3), "removes, rest not found": go(3, 0.2), "tokens better": go(-2, 5), "no cost found": go(0.1, 5),
          "not split": go(2.5, 2.5, noise=4), "we lead": go(1, -4), "level": go(0.1, 0.1, noise=4), "worst": go(0.1, 14)}
@@ -746,9 +818,20 @@ def t10():
              "mean no cost": x["level"]["text"][4].startswith("Over the four tasks, three seeds find no average cost of reading our tokens: +0.10 points") and "clear above 0 on 0 of 4 tasks and clear below 0 on 0." in x["level"]["text"][4],
              "mean better": x["tokens better"]["text"][4].startswith("Over the four tasks, TerraMind-B reads our tokens better than its own pixels on average: -2.00 points") and x["tokens better"]["text"][4].endswith("clear above 0 on 0 of 4 tasks and clear below 0 on 4."),
              "mean counts": x["tokens better"]["tasks_C_clear_below_0"] == 4 and x["split"]["tasks_C_clear_below_0"] == 0}
+    b = {"agrees": go(3, 5, two=(3, 5)), "two parts": go(3, 5, two=(-2, 5)), "three parts": go(3, 5, two=(-3, -6)), "mean moves": go(3, 5, two=(-9, 5)), "macro leads": go(3, 5, avg="macro", two=(2, 4)),
+         "ours not scored": go(3, 5, avg="macro", two=(3, 5), scored=False), "not scored, C turns": go(3, 5, avg="macro", two=(-3, 5), scored=False), "TA makes no claim": go(3, 5, two=(3, 5), off=("ben",))}
+    q = {k: v["text"] for k, v in b.items()}
+    extra |= {"other average, the same": "BEN in micro F1. " in q["agrees"][0] and "scores in macro F1, C reads +3.00 points" in q["agrees"][0] and "R +5.00 points" in q["agrees"][0] and "D +8.00 points" in q["agrees"][0] and "and no part would change." in q["agrees"][0],
+              "other average, two parts": "and part 1 and part 3 would change: \"TerraMind-B reads our tokens better than its pixels" in q["two parts"][0], "other average, three parts": "and part 1, part 2 and part 3 would change: \"Here our specialist is ahead" in q["three parts"][0],
+              "the mean in both": "With BEN in macro F1 it reads +3.00 points" in q["agrees"][5] and q["agrees"][5].endswith("would not change.") and abs(b["mean moves"]["mean_C_with_ben_in_the_other"][0]) < 1e-9 and q["mean moves"][5].endswith("would change."),
+              "only BEN has two": all("With the same runs" not in v[i] and F.NO_MACRO not in v[i] and F.CHOSEN_IN not in v[i] for v in q.values() for i in (1, 2, 3)),
+              "chosen in macro, said": F.CHOSEN_IN in q["agrees"][0] and F.CHOSEN_IN not in q["macro leads"][0], "no floor in macro, said": F.NO_MACRO in q["macro leads"][0] and F.NO_MACRO not in q["agrees"][0] and "BEN in macro F1. " in q["macro leads"][0] and "in micro F1, C reads +2.00" in q["macro leads"][0],
+              "ours not scored": "have not been scored in micro F1, so R and D do not stand in it" in q["ours not scored"][0] and "part 1 would not change" in q["ours not scored"][0] and "R +" not in q["ours not scored"][0] and "part 1 would change" in q["not scored, C turns"][0],
+              "no claim where TA makes none": NO_CLAIM in q["TA makes no claim"][0] and not any(NO_CLAIM in v for v in q["TA makes no claim"][1:]) and not any(NO_CLAIM in v for v in q["agrees"]),
+              "one average, no second sentence": len(x["split"]["text"]) == 6 and len(q["agrees"]) == 7}
     turned = go(-3, 5)
     return {"ok": got == want and all(extra.values()), "ctrl": turned["per_task"]["ben"]["part3_case"] != "split" and not turned["text"][0].startswith("Reading our tokens costs"),
-            "got": got, "extra": extra, "texts": {k: v["text"][0] for k, v in x.items()}, "pastis_with_decodes": p_text}
+            "got": got, "extra": extra, "texts": {k: v["text"][0] for k, v in x.items()}, "pastis_with_decodes": p_text, "ben_in_both": {k: [v[0], *v[5:-1]] for k, v in q.items()}}
 
 
 def t11():
@@ -771,7 +854,35 @@ def t11():
     return {"ok": d < 1e-6, "ctrl": e > 1e-4, "largest_difference": d, "another_batch": e}
 
 
-GATES = {"T1": t1, "T2": t2, "T3": t3, "T4": t4, "T5": t5, "T6": t6, "T7": t7, "T8": t8, "T9": t9, "T10": t10, "T11": t11}
+OLD = Path("/data/enric/reports/paper_c/thread1/tm_shared/tmft4_tok/site/code/Mixture-of-Recursions-for-Vision/eo/experiments/paper_c/terramind_four_tok.py")      # the accepted version, in its frozen folder
+ACCEPTED = "74559535b02aba2c4fd5168a412ada83a4108c945de30d30e5e1263f8a844a26"
+
+
+def t12():
+    """What `train` uses is the accepted version's, but for the lines that replace the rule; and short runs of both end on the same weights."""
+    old, new, fold, fnew = OLD.read_text(), Path(__file__).read_text(), (OLD.parent / "terramind_four.py").read_text(), Path(F.__file__).read_text()
+    a, b = (F.reached(s, "cmd_train") for s in (old, new))
+    changed = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+    was, now = (set(x["when loaded"].splitlines()) for x in (a, b))
+    trainer = [F.reached(s, "cmd_train") for s in (fold, fnew)]
+    files = None
+    sums = [Path(p).resolve().parents[3] / "SHA256SUM" for p in (OLD, __file__)]
+    if all(p.exists() for p in sums):                                         # in its own frozen folder: every other file is the accepted folder's
+        fa, fb = (dict(reversed(l.split(None, 1)) for l in p.read_text().splitlines()) for p in sums)
+        files = sorted(k for k in fa.keys() | fb.keys() if fa.get(k) != fb.get(k))
+    what = ("final_sha256", "init_sha256", "seen", "train_loss", "val_loss", "val_score", "parts", "moved")
+    runs = {f"{t} {f}": [{k: r[k] for k in what} for r in (tiny(f"t12_{t}_{f}_{i}", t, form=f, script=s) for i, s in enumerate((OLD, __file__)))] for t, f in
+            (("ben", "mean"), ("cloudsen12", "mean"), ("pastis", "mean"), ("kurosiwo", "mean"), ("kurosiwo", "concat"))}
+    same = {k: x == y for k, (x, y) in runs.items()}
+    seed = {k: tiny("t12_other", "ben", seed=43)[k] for k in what}
+    broken = new.replace("F.Data, F.standard, F.build = TokData, standard_tk, build_tk", "F.Data, F.standard, F.build = TokData, standard0, build_tk"), new.replace("return 8 * row + k\n", "return 8 * row\n"), new.replace('e.tokenizer = torch.nn.ModuleDict()', 'e.tokenizer = None')
+    return {"ok": F.sha(OLD) == ACCEPTED and changed == ["FROZEN", "decide", "when loaded"] and now - was == {"F.ACCEPTED = {}", 'F.LEAD = TA_OUT / "BEN_SCORE"', "F.decide = decide"} and not was - now and trainer[0] == trainer[1]
+            and not {"decide", "LEAD", "ACCEPTED", "rule"} & set(trainer[1]) and all(same.values()) and files in (None, ["./eo/experiments/paper_c/terramind_four.py", "./eo/experiments/paper_c/terramind_four_tok.py"]),
+            "ctrl": all(x != new and F.reached(x, "cmd_train") != b for x in broken) and seed != runs["ben mean"][1], "changed": changed, "new_lines_when_loaded": sorted(now - was), "gone_lines_when_loaded": sorted(was - now),
+            "compared": sorted(b), "trainer_the_same": trainer[0] == trainer[1], "same_weights": same, "files_that_differ": files}
+
+
+GATES = {"T1": t1, "T2": t2, "T3": t3, "T4": t4, "T5": t5, "T6": t6, "T7": t7, "T8": t8, "T9": t9, "T10": t10, "T11": t11, "T12": t12}
 
 
 def cmd_gate(a) -> int:
@@ -815,7 +926,7 @@ def main() -> int:
     a = p.parse_args()
     if a.cmd == "train":
         a.weights, a.miswire, a.miswire_from = None, None, None               # the frozen trainer's gate-only options, unused here
-    return {"train": cmd_train, "next": cmd_next, "chosen": cmd_chosen, "gate": cmd_gate, "read": cmd_read, "predict": cmd_predict}[a.cmd](a)
+    return {"train": cmd_train, "next": F.cmd_next, "chosen": cmd_chosen, "gate": cmd_gate, "read": cmd_read, "predict": cmd_predict}[a.cmd](a)
 
 
 if __name__ == "__main__":
