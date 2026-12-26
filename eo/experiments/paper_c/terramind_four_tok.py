@@ -420,9 +420,13 @@ def reading(TA: dict, TK: dict, S: dict, form_tk: str = "mean", form_ta: str = "
         per[t] = {"C": C, "R": R, "D": D, "part3_case": case, "share_percent": share, "other_decodes": alt, "last_saves": last}
     bar = F.over_tasks([[(1, TA[t][main]), (-1, TK[t][main])] for t in TASKS])
     n = sum(side(per[t]["C"]) == 1 for t in TASKS)
-    text.append(f"Over the four tasks, reading our tokens costs TerraMind-B {fmt(bar)} on average; C is clear above 0 on {n} of 4 tasks.")
+    nb = sum(side(per[t]["C"]) == -1 for t in TASKS)
+    head = {1: f"Over the four tasks, reading our tokens costs TerraMind-B {fmt(bar)} on average",
+            0: f"Over the four tasks, three seeds find no average cost of reading our tokens: {fmt(bar)}",
+            -1: f"Over the four tasks, TerraMind-B reads our tokens better than its own pixels on average: {fmt(bar)}, pixels minus tokens"}[side(bar)]
+    text.append(f"{head}; C is clear above 0 on {n} of 4 tasks and clear below 0 on {nb}.")
     text.append("Intervals are 95% over the seeds (Welch), TA and TK at their lowest-loss saves; the last saves and the test samples' intervals stand beside in the record.")
-    return {"per_task": per, "mean_C": bar, "tasks_C_clear_above_0": n, "c_is": C_IS, "text": text}
+    return {"per_task": per, "mean_C": bar, "tasks_C_clear_above_0": n, "tasks_C_clear_below_0": nb, "c_is": C_IS, "text": text}
 
 
 def stored_S() -> dict:
@@ -737,7 +741,11 @@ def t10():
              "decode changes named": "without the class-frequency correction" in p_text and "would change" in p_text and "would change" not in b_text,
              "form named": "C holds the form too" in kuro, "mean C": abs(x["split"]["mean_C"][0] - 3) < 1e-9 and x["split"]["tasks_C_clear_above_0"] == 4,
              "what differs": all("What else differs" in q for q in x["split"]["text"][:4]) and "acquisition date" in x["split"]["text"][0] and "map tokens" in x["split"]["text"][1],
-             "costs text": x["split"]["text"][0].startswith("Reading our tokens costs TerraMind-B +3.00 points")}
+             "costs text": x["split"]["text"][0].startswith("Reading our tokens costs TerraMind-B +3.00 points"),
+             "mean costs": x["split"]["text"][4].startswith("Over the four tasks, reading our tokens costs TerraMind-B +3.00 points") and x["split"]["text"][4].endswith("clear above 0 on 4 of 4 tasks and clear below 0 on 0."),
+             "mean no cost": x["level"]["text"][4].startswith("Over the four tasks, three seeds find no average cost of reading our tokens: +0.10 points") and "clear above 0 on 0 of 4 tasks and clear below 0 on 0." in x["level"]["text"][4],
+             "mean better": x["tokens better"]["text"][4].startswith("Over the four tasks, TerraMind-B reads our tokens better than its own pixels on average: -2.00 points") and x["tokens better"]["text"][4].endswith("clear above 0 on 0 of 4 tasks and clear below 0 on 4."),
+             "mean counts": x["tokens better"]["tasks_C_clear_below_0"] == 4 and x["split"]["tasks_C_clear_below_0"] == 0}
     turned = go(-3, 5)
     return {"ok": got == want and all(extra.values()), "ctrl": turned["per_task"]["ben"]["part3_case"] != "split" and not turned["text"][0].startswith("Reading our tokens costs"),
             "got": got, "extra": extra, "texts": {k: v["text"][0] for k, v in x.items()}, "pastis_with_decodes": p_text}
