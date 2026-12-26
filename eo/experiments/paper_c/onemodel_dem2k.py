@@ -228,41 +228,95 @@ def fmt(c) -> str:
     return f"{c['delta']:+.3f} [{c['ci95'][0]:+.3f}, {c['ci95'][1]:+.3f}]"
 
 
-def sentences(S: dict) -> dict:
-    """The rule (orchestrator 26 Dec 17:2x, fixed before any number on the new rows)."""
+def base_skill(T) -> dict:
+    return {"skill": float(G.skill(T["g"]["base"], T["ceil"], T["wrong"])), "ci95": G.ci(G.skill(T["g"]["base"], T["ceil"], T["wrong"], T["W"]))}
+
+
+def recipe(S: dict, r: str, place: str, split: bool) -> tuple:
+    """One recipe against its base on optical to elevation, in the rule's words, at a place ("on new locations", ...)."""
+    T, Place = S[P], place[0].upper() + place[1:]
+    c = G.compare(S, r, "base", [P])["tasks"][P]
+    w, v = LABEL[r], c["verdict"]
+    if v == "behind":
+        s = f"{Place} {w} is behind its base on elevation from optical: {fmt(c)}, beyond −{G.M_TASK}."
+    elif v == "lower, by an amount not resolved against the margin":
+        s = f"{Place} {w} is lower than its base on elevation from optical again: {fmt(c)}; whether by more than the margin of {G.M_TASK} is not resolved."
+    elif v == "lower, by less than the margin":
+        s = f"{Place} {w} is lower than its base on elevation from optical again, by less than the margin of {G.M_TASK}: {fmt(c)}."
+    elif v == "not resolved":
+        s = f"Whether the loss repeats {place} is not resolved: {w} reads {fmt(c)} against its base on elevation from optical."
+    elif v == "seed-dependent":
+        s = (f"The loss is not there on every seed {place}: {w}'s three seeds read {', '.join(f'{x:+.3f}' for x in c['per_seed'])} against its "
+             f"base on elevation from optical, and their mean {fmt(c)}.")
+    else:
+        s = f"The loss does not repeat {place}: {w} reads {fmt(c)} against its base on elevation from optical ({v})."
+    sp = None
+    if split and v in LOWER and "m0l" in T["g"]:
+        lo, ta = G.compare(S, "m0l", "base", [P])["tasks"][P], G.compare(S, r, "m0l", [P])["tasks"][P]
+        sp = {"m0l_vs_base": lo, f"{r}_vs_m0l": ta}
+        s += (f" Of that, longer training (M0-long − base) is {fmt(lo)} ({lo['verdict']}), and the tasks ({w} − M0-long) "
+              f"{fmt(ta)} ({ta['verdict']}). M0-long is one training seed; its three values are three samples of it.")
+    c["sentence"] = s
+    return s, c, sp
+
+
+def floor_text(bs: dict, place: str) -> str:
+    return (f"{place[0].upper() + place[1:]} the base cannot do elevation from optical (skill {bs['skill']:.3f}, interval "
+            f"[{bs['ci95'][0]:.3f}, {bs['ci95'][1]:.3f}], not above {G.FLOOR}), so there is nothing to lose there.")
+
+
+def sentences(S: dict, sub: dict = None, old: dict = None) -> dict:
+    """The rule (orchestrator 26 Dec, fixed before any number on the new rows). First all 2,048 locations; then, as a stated
+    second look (orchestrator 17:5x, on the 256's corpus description), the new SSL4EO-S12 locations with verdicts, the split
+    where the loss repeats, and Major TOM's verdict beside. sub: {"ssl4eos12": S, "majortom": S}; old: by_corpus of the 256."""
     T = S[P]
-    bs = {"skill": float(G.skill(T["g"]["base"], T["ceil"], T["wrong"])), "ci95": G.ci(G.skill(T["g"]["base"], T["ceil"], T["wrong"], T["W"]))}
+    bs = base_skill(T)
     res = {"base_skill": bs, "locations": T["L"], "text": []}
     if bs["ci95"][0] <= G.FLOOR:
-        res["text"].append(f"On the new locations the base cannot do elevation from optical (skill {bs['skill']:.3f}, interval "
-                           f"[{bs['ci95'][0]:.3f}, {bs['ci95'][1]:.3f}], not above {G.FLOOR}), so there is nothing to lose there. {CANNOT}")
+        res["text"].append(floor_text(bs, "on the new locations") + " " + CANNOT)
         return res
+    main = []
     for r in ("m1", "eh"):
-        if r not in T["g"]:
-            continue
-        c = G.compare(S, r, "base", [P])["tasks"][P]
-        res[f"{r}_vs_base"] = c
-        w, v = LABEL[r], c["verdict"]
-        if v == "behind":
-            s = f"On new locations {w} is behind its base on elevation from optical: {fmt(c)}, beyond −{G.M_TASK}."
-        elif v == "lower, by an amount not resolved against the margin":
-            s = f"On new locations {w} is lower than its base on elevation from optical again: {fmt(c)}; whether by more than the margin of {G.M_TASK} is not resolved."
-        elif v == "lower, by less than the margin":
-            s = f"On new locations {w} is lower than its base on elevation from optical again, by less than the margin of {G.M_TASK}: {fmt(c)}."
-        elif v == "not resolved":
-            s = f"Whether the loss repeats on new locations is not resolved: {w} reads {fmt(c)} against its base on elevation from optical."
-        elif v == "seed-dependent":
-            s = (f"The loss is not there on every seed: {w}'s three seeds read {', '.join(f'{x:+.3f}' for x in c['per_seed'])} against its base "
-                 f"on elevation from optical, and their mean {fmt(c)}.")
+        if r in T["g"]:
+            s, c, sp = recipe(S, r, "on new locations", True)
+            res[f"{r}_vs_base"] = c
+            if sp:
+                res[f"{r}_split"] = sp
+            main.append(s)
+    res["text"].append(" ".join(main))
+    if sub:                                   # right after the 2,048, so a "does not repeat" above is never left alone
+        ss, mt = sub["ssl4eos12"], sub["majortom"]
+        n_s, n_m = ss[P]["L"], mt[P]["L"]
+        o = old or {}
+        head = ("The 256 had the loss within SSL4EO-S12 only (" + "; ".join(
+            f"{LABEL[r]} {fmt(o['ssl4eos12'][f'{r}_vs_base'])} there against {fmt(o['majortom'][f'{r}_vs_base'])} within Major TOM"
+            for r in ("m1", "eh") if f"{r}_vs_base" in o.get("ssl4eos12", {})) + "). ") if o else ""
+        place = f"on the {n_s:,} new SSL4EO-S12 locations"
+        bss = base_skill(ss[P]); res["ssl4eos12"] = {"base_skill": bss, "locations": n_s}
+        if bss["ci95"][0] <= G.FLOOR:
+            look = [floor_text(bss, place)]
         else:
-            s = f"The loss does not repeat on new locations: {w} reads {fmt(c)} against its base on elevation from optical ({v})."
-        if v in LOWER and "m0l" in T["g"]:
-            lo, ta = G.compare(S, "m0l", "base", [P])["tasks"][P], G.compare(S, r, "m0l", [P])["tasks"][P]
-            res[f"{r}_split"] = {"m0l_vs_base": lo, f"{r}_vs_m0l": ta}
-            s += (f" Of that, longer training (M0-long − base) is {fmt(lo)} ({lo['verdict']}), and the tasks ({w} − M0-long) "
-                  f"{fmt(ta)} ({ta['verdict']}). M0-long is one training seed; its three values are three samples of it.")
-        res[f"{r}_vs_base"]["sentence"] = s
-        res["text"].append(s)
+            look = []
+            for r in ("m1", "eh"):
+                if r in ss[P]["g"]:
+                    s, c, sp = recipe(ss, r, place, True)
+                    res["ssl4eos12"][f"{r}_vs_base"] = c
+                    if sp:
+                        res["ssl4eos12"][f"{r}_split"] = sp
+                    look.append(s)
+        res["text"].append(head + " ".join(look))
+        place_m = f"on the {n_m:,} new Major TOM locations"
+        bsm = base_skill(mt[P]); res["majortom"] = {"base_skill": bsm, "locations": n_m}
+        if bsm["ci95"][0] <= G.FLOOR:
+            side = [floor_text(bsm, place_m)]
+        else:
+            side = []
+            for r in ("m1", "eh"):
+                if r in mt[P]["g"]:
+                    s, c, _ = recipe(mt, r, place_m, False)
+                    res["majortom"][f"{r}_vs_base"] = c
+                    side.append(s)
+        res["text"].append("Beside, to test \"SSL4EO-S12 only\": " + " ".join(side) + " A difference between the two corpora is not explained here.")
     res["text"].append(CANNOT)
     if len(T["members"]["base"]) >= 2:
         T["g"]["_b0"], T["g"]["_b1"] = T["members"]["base"][0], T["members"]["base"][1]
@@ -291,11 +345,14 @@ def by_corpus(score_dir: Path, locs: list, groups: dict, name) -> dict:
 
 def cmd_read(a) -> int:
     d = json.loads((OUT / "rows.json").read_text())
-    S = load(OUT / "score", d["location"], CONDS, lambda c: f"{c}.npy")
-    res = sentences(S)
-    res["by_corpus_beside"] = by_corpus(OUT / "score", d["location"], CONDS, lambda c: f"{c}.npy")
+    nm = lambda c: f"{c}.npy"  # noqa: E731
+    S = load(OUT / "score", d["location"], CONDS, nm)
+    sub = {c: load(OUT / "score", d["location"], CONDS, nm, np.array([x.startswith(c + "|") for x in d["location"]])) for c in ("ssl4eos12", "majortom")}
     old_locs = json.loads((G.OUT / "rows.json").read_text())["location"][P]
-    res["by_corpus_beside_the_256"] = by_corpus(G.OUT / "score", old_locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy")
+    old_bc = by_corpus(G.OUT / "score", old_locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy")
+    res = sentences(S, sub, old_bc)
+    res["by_corpus_beside"] = by_corpus(OUT / "score", d["location"], CONDS, nm)
+    res["by_corpus_beside_the_256"] = old_bc
     res["text"] += ["Beside, a description: the same differences within each corpus, new locations. "
                     + " ".join(v["text"] for v in res["by_corpus_beside"].values()),
                     "The 256, within each corpus: " + " ".join(v["text"] for v in res["by_corpus_beside_the_256"].values())]
@@ -328,6 +385,11 @@ def cmd_control_old(a) -> int:
     out["by_corpus on the 256"] = {"equal": bc["ssl4eos12"]["rows"] + bc["majortom"]["rows"] == len(locs) and
                                    not any(w in v["text"] for v in bc.values() for w in words),
                                    "rows": [bc[c]["rows"] for c in bc], "text": [v["text"] for v in bc.values()]}
+    sub = {c: load(G.OUT / "score", locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy",
+                   np.array([x.startswith(c + "|") for x in locs])) for c in ("ssl4eos12", "majortom")}
+    tx = sentences(S, sub, bc)["text"]                 # the read's path runs on real scores (its words on the 256 are not printed)
+    out["the read's path runs"] = {"equal": len(tx) == 4 and tx[1].startswith("The 256 had the loss within SSL4EO-S12 only")
+                                   and "not explained here" in tx[2]}
     S[P]["g"]["m1"] = S[P]["g"]["m1"] * 1.01      # the control: a 1% change in M1''s errors must be seen
     c = G.compare(S, "m1", "base", [P])["tasks"][P]
     out["control: changed errors differ"] = c["delta"] != old["m1_vs_base"]["tasks"][P]["delta"]
@@ -366,10 +428,36 @@ def cmd_selftest(a) -> int:
     expect("does not repeat: higher", planted({"m1": 0.1, "eh": 0.1, "m0l": 0.0}), ["does not repeat", "ahead"], ["Of that"])
     expect("one recipe repeats, the other not", planted({"m1": -0.15, "eh": 0.0, "m0l": 0.0}, sd=0.1), ["M1′ is behind", "does not repeat on new locations: E-half"], [])
     expect("seed-dependent, mean below 0", planted({"m1": -0.04, "eh": 0.0, "m0l": 0.0}, sd=0.1, seeds={"m1": [-0.1, 0.0, -0.02]}),
-           ["The loss is not there on every seed: M1′'s three seeds read", "and their mean -0.0"], ["does not repeat on new locations: M1′", "Of that"])
+           ["The loss is not there on every seed on new locations: M1′'s three seeds read", "and their mean -0.0"], ["does not repeat on new locations: M1′", "Of that"])
     expect("not resolved", planted({"m1": -0.02, "eh": 0.0, "m0l": 0.0}, sd=2.5),
            ["Whether the loss repeats on new locations is not resolved: M1′"], ["does not repeat on new locations: M1′", "Of that"])
     expect("floor", planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, base_skill=0.05), ["cannot do elevation from optical"], ["does not repeat", "Of that"])
+    # the second look: level on all 2,048, lower within SSL4EO-S12; "does not repeat" must be followed at once by the look
+    old = {"ssl4eos12": {"m1_vs_base": {"delta": -0.161, "ci95": [-0.273, -0.060]}, "eh_vs_base": {"delta": -0.066, "ci95": [-0.137, 0.008]}},
+           "majortom": {"m1_vs_base": {"delta": 0.009, "ci95": [-0.078, 0.093]}, "eh_vs_base": {"delta": -0.048, "ci95": [-0.141, 0.040]}}}
+
+    def look(name, S, sub, check):
+        tx = sentences(S, sub, old)["text"]
+        ok = check(tx)
+        cases.append({"case": name, "ok": ok, "text": " | ".join(tx)})
+        fails.extend([] if ok else [name])
+    lvl = lambda: planted({"m1": 0.006, "eh": 0.006, "m0l": 0.006}, sd=0.1)  # noqa: E731   (+0.006: "higher, within the margin", never drawn lower
+    low = lambda: planted({"m1": -0.15, "eh": -0.15, "m0l": -0.07}, sd=0.1)  # noqa: E731
+    def follows(tx):
+        i = next(k for k, t in enumerate(tx) if "does not repeat on new locations" in t)
+        return (tx[i + 1].startswith("The 256 had the loss within SSL4EO-S12 only (M1′ -0.161 [-0.273, -0.060] there against +0.009")
+                and "new SSL4EO-S12 locations M1′ is behind" in tx[i + 1] and "new SSL4EO-S12 locations E-half is behind" in tx[i + 1]
+                and tx[i + 1].count("Of that, longer training") == 2 and "does not repeat on the 2,048" in tx[i + 2]
+                and "not explained here" in tx[i + 2] and "Of that" not in tx[i + 2])
+    look("level on all, lower within SSL4EO-S12", lvl(), {"ssl4eos12": low(), "majortom": lvl()}, follows)
+    look("control: the look moved after the closing line is caught", lvl(), {"ssl4eos12": low(), "majortom": lvl()},
+         lambda tx: not follows([tx[0], tx[-1], *tx[1:-1]]))
+    look("SSL4EO-S12 level too: no split there", lvl(), {"ssl4eos12": lvl(), "majortom": lvl()},
+         lambda tx: "does not repeat on the 2,048 new SSL4EO-S12" in tx[1] and "Of that" not in " ".join(tx))
+    look("Major TOM's verdict stands beside", low(), {"ssl4eos12": low(), "majortom": low()},
+         lambda tx: "new Major TOM locations M1′ is behind" in tx[2] and "Of that" not in tx[2])
+    look("floor within SSL4EO-S12", lvl(), {"ssl4eos12": planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, base_skill=0.05), "majortom": lvl()},
+         lambda tx: "new SSL4EO-S12 locations the base cannot do" in tx[1])
     res = {"ok": not fails, "fails": fails, "cases": cases, "code": CODE, "made": G.now()}
     G.dump(OUT / "selftest.json", res)
     for c in cases:
