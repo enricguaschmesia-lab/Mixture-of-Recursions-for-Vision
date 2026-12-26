@@ -211,10 +211,12 @@ def cmd_score(a) -> int:
 
 
 # ====================================================================================== the read (CPU)
-def load(score_dir: Path, locs: list, groups: dict, name=lambda c: c) -> dict:
-    """One task's S in onemodel_gen.read_core's shape, resampling locations (one draw set, seed BOOT_SEED + 3 as before)."""
-    li, L = G.loc_index(locs)
-    ld = lambda c: G.per_loc(np.load(score_dir / name(c)), li, L)  # noqa: E731
+def load(score_dir: Path, locs: list, groups: dict, name=lambda c: c, keep=None) -> dict:
+    """One task's S in onemodel_gen.read_core's shape, resampling locations (one draw set, seed BOOT_SEED + 3 as before).
+    keep: a row mask (one corpus); each row keeps its own wrong-scene error, as scored on the whole list."""
+    keep = np.ones(len(locs), bool) if keep is None else np.asarray(keep)
+    li, L = G.loc_index([x for x, k in zip(locs, keep) if k])
+    ld = lambda c: G.per_loc(np.load(score_dir / name(c))[keep], li, L)  # noqa: E731
     have = {g: [c for c in cs if (score_dir / name(c)).exists()] for g, cs in groups.items()}
     T = {"W": G.draws(L, G.BOOT_SEED + G.PAIRS.index(P)), "ceil": ld("ceiling"), "wrong": ld("wrong_scene"),
          "members": {g: [ld(c) for c in cs] for g, cs in have.items() if cs}, "have": {g: cs for g, cs in have.items() if cs}, "L": L}
@@ -247,6 +249,11 @@ def sentences(S: dict) -> dict:
             s = f"On new locations {w} is lower than its base on elevation from optical again: {fmt(c)}; whether by more than the margin of {G.M_TASK} is not resolved."
         elif v == "lower, by less than the margin":
             s = f"On new locations {w} is lower than its base on elevation from optical again, by less than the margin of {G.M_TASK}: {fmt(c)}."
+        elif v == "not resolved":
+            s = f"Whether the loss repeats on new locations is not resolved: {w} reads {fmt(c)} against its base on elevation from optical."
+        elif v == "seed-dependent":
+            s = (f"The loss is not there on every seed: {w}'s three seeds read {', '.join(f'{x:+.3f}' for x in c['per_seed'])} against its base "
+                 f"on elevation from optical, and their mean {fmt(c)}.")
         else:
             s = f"The loss does not repeat on new locations: {w} reads {fmt(c)} against its base on elevation from optical ({v})."
         if v in LOWER and "m0l" in T["g"]:
@@ -264,10 +271,34 @@ def sentences(S: dict) -> dict:
     return res
 
 
+PAIRS_BESIDE = (("m1", "base"), ("eh", "base"), ("m0l", "base"), ("eh", "m0l"), ("m1", "m0l"))
+CORPUS_NAME = {"ssl4eos12": "SSL4EO-S12", "majortom": "Major TOM"}
+
+
+def by_corpus(score_dir: Path, locs: list, groups: dict, name) -> dict:
+    """Beside, a description with no verdict words: the same differences within each corpus."""
+    out = {}
+    for c in ("ssl4eos12", "majortom"):
+        keep = np.array([x.startswith(c + "|") for x in locs])
+        S = load(score_dir, locs, groups, name, keep)
+        d = {f"{a}_vs_{b}": G.compare(S, a, b, [P])["tasks"][P] for a, b in PAIRS_BESIDE if a in S[P]["g"] and b in S[P]["g"]}
+        out[c] = {"locations": S[P]["L"], "rows": int(keep.sum()), **{k: {"delta": v["delta"], "ci95": v["ci95"]} for k, v in d.items()}}
+        out[c]["text"] = (f"Within {CORPUS_NAME[c]} ({S[P]['L']} locations): " + "; ".join(
+            f"{LABEL.get(a, 'the base') if a != 'base' else 'the base'} − {LABEL.get(b, 'the base')} {fmt(v)}"
+            for (a, b), v in zip([x for x in PAIRS_BESIDE if f"{x[0]}_vs_{x[1]}" in d], d.values())) + ".")
+    return out
+
+
 def cmd_read(a) -> int:
     d = json.loads((OUT / "rows.json").read_text())
     S = load(OUT / "score", d["location"], CONDS, lambda c: f"{c}.npy")
     res = sentences(S)
+    res["by_corpus_beside"] = by_corpus(OUT / "score", d["location"], CONDS, lambda c: f"{c}.npy")
+    old_locs = json.loads((G.OUT / "rows.json").read_text())["location"][P]
+    res["by_corpus_beside_the_256"] = by_corpus(G.OUT / "score", old_locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy")
+    res["text"] += ["Beside, a description: the same differences within each corpus, new locations. "
+                    + " ".join(v["text"] for v in res["by_corpus_beside"].values()),
+                    "The 256, within each corpus: " + " ".join(v["text"] for v in res["by_corpus_beside_the_256"].values())]
     old = json.loads((G.OUT / "read.json").read_text())
     res["beside_the_256_never_pooled"] = {r: old[f"{r}_vs_base"]["tasks"][P] for r in ("m1", "eh")}
     m0 = G.OUT / "read_m0l_beside.json"
@@ -292,6 +323,11 @@ def cmd_control_old(a) -> int:
     if m0.exists() and "m0l" in S[P]["g"]:
         c, o = G.compare(S, "m0l", "base", [P])["tasks"][P], json.loads(m0.read_text())["m0l_vs_base"]["tasks"][P]
         out["m0l"] = {"equal": c["delta"] == o["delta"] and c["ci95"] == o["ci95"], "new": fmt(c), "stored": fmt(o)}
+    bc = by_corpus(G.OUT / "score", locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy")
+    words = ("behind", "ahead", "level", "resolved", "lower", "higher", "margin")
+    out["by_corpus on the 256"] = {"equal": bc["ssl4eos12"]["rows"] + bc["majortom"]["rows"] == len(locs) and
+                                   not any(w in v["text"] for v in bc.values() for w in words),
+                                   "rows": [bc[c]["rows"] for c in bc], "text": [v["text"] for v in bc.values()]}
     S[P]["g"]["m1"] = S[P]["g"]["m1"] * 1.01      # the control: a 1% change in M1''s errors must be seen
     c = G.compare(S, "m1", "base", [P])["tasks"][P]
     out["control: changed errors differ"] = c["delta"] != old["m1_vs_base"]["tasks"][P]["delta"]
@@ -329,8 +365,10 @@ def cmd_selftest(a) -> int:
     expect("does not repeat: level", planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, sd=0.1), ["The loss does not repeat on new locations: M1′", "(level)"], ["Of that"])
     expect("does not repeat: higher", planted({"m1": 0.1, "eh": 0.1, "m0l": 0.0}), ["does not repeat", "ahead"], ["Of that"])
     expect("one recipe repeats, the other not", planted({"m1": -0.15, "eh": 0.0, "m0l": 0.0}, sd=0.1), ["M1′ is behind", "does not repeat on new locations: E-half"], [])
-    expect("seed-dependent is not a repeat", planted({"m1": -0.04, "eh": 0.0, "m0l": 0.0}, sd=0.1, seeds={"m1": [-0.1, 0.0, -0.02]}),
-           ["does not repeat on new locations: M1′", "seed-dependent"], [])
+    expect("seed-dependent, mean below 0", planted({"m1": -0.04, "eh": 0.0, "m0l": 0.0}, sd=0.1, seeds={"m1": [-0.1, 0.0, -0.02]}),
+           ["The loss is not there on every seed: M1′'s three seeds read", "and their mean -0.0"], ["does not repeat on new locations: M1′", "Of that"])
+    expect("not resolved", planted({"m1": -0.02, "eh": 0.0, "m0l": 0.0}, sd=2.5),
+           ["Whether the loss repeats on new locations is not resolved: M1′"], ["does not repeat on new locations: M1′", "Of that"])
     expect("floor", planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, base_skill=0.05), ["cannot do elevation from optical"], ["does not repeat", "Of that"])
     res = {"ok": not fails, "fails": fails, "cases": cases, "code": CODE, "made": G.now()}
     G.dump(OUT / "selftest.json", res)
