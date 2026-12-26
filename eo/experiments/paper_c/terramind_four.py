@@ -7,8 +7,8 @@ The rules are in docs/plans/paper_c_c16_scaling.md, "C16.T". One released encode
 Commands:
     lists   --seed S                     the examples of every update, for the shared run and each single-task run, with hashes
     train   --tasks all|T --lr --seed    one run, resumable
-    next                                 the runs that may start now, by the rule (decide)
-    gate    [--only G1 ...]              G1-G10
+    next                                 the runs that may start now, by the rule (rule, decide), in their order
+    gate    [--only G1 ...]              G1-G11
     chosen                               the 15 runs that may touch test
     predict --run R --split val|test     per-sample results at both saves; test needs its own go (GO_TEST)
     read    [--split val]                the final read, by the page's rules (val: a rehearsal, against stand-ins)
@@ -20,8 +20,10 @@ draws (terramind_four_plan.py). A single-task run is the shared run without the 
 LOSS. The mean of the tasks' losses: binary cross-entropy over the 19 labels, or the pixel mean of the cross-entropy on the native
 grid (PASTIS 128 px). Schedule, M1's shape: warm-up over 354 updates, flat to 5,753, linear to 0 at 7,104. AdamW, decay 0.05, clip 1.
 SAVES. Validation is read 15 times. Kept: the last weights, and those with the lowest validation loss (mean over the run's tasks).
-SCORES. BEN macro F1 at 0.5 (eo/eval/ben.f1_macro_tm). Maps: eo/maps/scoring.Confusion over the split; CloudSen12's 3 x 3 crops by
-eo/maps/tiling.stitch on class probabilities.
+SCORES. BEN: a run prints and stores the macro F1 at 0.5 (eo/eval/ben.f1_macro_tm). The published score is very likely a micro F1, so the rule
+and the read take both, the micro F1 from the answers the run stored. OUT/BEN_SCORE, written by hand, says which one leads. Without it a run
+starts only if both ask for it, and then the rule waits. Runs of the version of fork f937907 count: what `train` uses is unchanged (G11).
+Maps: eo/maps/scoring.Confusion over the split; CloudSen12's 3 x 3 crops by eo/maps/tiling.stitch on class probabilities.
 TEST. An audit hook refuses to open any test file or source archive in every command but `predict --split test`.
 
 GATES, each with a control that must fail
@@ -36,11 +38,14 @@ G4  mixing: with a task's weight at 0 its decoder's trained weights do not move,
 G5  scoring: the true maps read 100 through the same path, crops and stitching included, and random maps read what torchmetrics
     reads (control: the crops in another order); averaging 8 turns changes nothing for a network without a direction (control: not
     turned back)
-G6  the choice rule on made-up tables (control: another margin changes the choice)
+G6  the choice rule on made-up tables, and on the real BEN scores in both averages (control: another margin changes the choice; a rule that starts what
+    either average asks for would start runs of BEN before the decision)
 G7  a stopped and resumed run ends where an uninterrupted one does (control: another seed)
 G8  a test file cannot be opened (control: a validation file can), and only the 15 chosen runs may be predicted on test
 G10 the final read's words on made-up scores, one set for each outcome, and its refusal of a chosen run that does not read back its score
     or does not need its image (control: the difference with its sign turned, and a sound run)
+G11 every function, class, constant and import `train` reaches is the accepted version's, character for character, every other file of the frozen
+    folder is the accepted folder's, and short runs of both versions end on the same weights (control: three one-line changes; another seed)
 G9  each single-task list is the shared run's list for that task, the exposures are exact, and the trainer reads what the list says
     (control: another seed's list)
 """
@@ -76,7 +81,7 @@ U, WARM, FLAT_TO, EVALS = 7104, 354, 5753, 15
 WD, CLIP = 0.05, 1.0
 GRID, MARGIN = (2e-5, 5e-5, 1e-4), 0.5
 SEEDS = (42, 43, 44)
-GB2 = {"ben": 75.61, "cloudsen12": 62.00}                  # GEO-Bench-2's TerraMind-B on test; the floor is 5 points under
+GB2 = {"ben": 75.61, "cloudsen12": 62.00}                  # GEO-Bench-2's TerraMind-B on test (BEN: very likely a micro F1); the floor is 5 points under
 sha = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
 CODE = sha(__file__)
 now = lambda: time.strftime("%F %T %Z")
@@ -534,9 +539,43 @@ def cmd_train(a) -> int:
 
 
 # ------------------------------------------------------------------------------------------------- the choice rule
-def decide(done: dict, margin: float = MARGIN) -> dict:
-    """done: {(tasks, lr, seed, form): validation score in points}: for a single-task run its score at its lowest-loss save, for the shared
-    run the mean of its four at its last save; a diverged run is -1. Returns the runs that may start now, or a stop, or the end."""
+AVERAGES = ("micro", "macro")
+LEAD = OUT / "BEN_SCORE"                                   # one word, written by hand once it is decided: the average of BEN's F1 that leads
+ACCEPTED = {"0d2f55fb624659dce4f5d6adf8d085e520a76adfe09b2e74a10050da5a69e1a6": "fork f937907"}      # runs of this version count: all that `train` uses is the same (G11)
+
+
+def ben_f1(y, p) -> dict:
+    """BEN's F1 at 0.5 in both averages, in points. macro: the mean of the 19 labels' own F1, which a run prints and stores as its score. micro: one F1
+    over all answers together, very likely the leaderboard's (terratorch up to 1.0.2; the leaderboard's other metric names exist only there)."""
+    y, h = np.asarray(y) > 0, np.asarray(p) > 0.5
+    return {"macro": result("ben", {"y": y, "p": np.asarray(p)}), "micro": 200 * float((y & h).sum()) / max(1, int(y.sum()) + int(h.sum()))}
+
+
+def lead() -> str | None:
+    """The average that leads, or None while it is not decided."""
+    if not LEAD.exists():
+        return None
+    w = (LEAD.read_text().split() or [""])[0]
+    if w not in AVERAGES:
+        raise SystemExit(f"{LEAD} holds {w!r}, not micro or macro")
+    return w
+
+
+def floors(avg: str) -> dict:
+    """5 points under the published test score, checked on validation. BEN's published score is taken as a micro F1; in macro it has none."""
+    return {t: v - 5 for t, v in GB2.items() if t != "ben" or avg == "micro"}
+
+
+def turn(k: tuple) -> int:
+    """The order of the runs. Clouds first: they carry the floor that stands whatever BEN's average. Then the other maps, the maps' second and third seeds and
+    the shared run's rates; BEN, and what waits for it, last."""
+    t, _, s, _ = k
+    return {"cloudsen12": 0, "pastis": 1, "kurosiwo": 2, "all": 4, "ben": 5}[t] if s == 42 else {"ben": 5, "all": 6}.get(t, 3)
+
+
+def decide(done: dict, margin: float = MARGIN, avg: str = "micro") -> dict:
+    """done: {(tasks, lr, seed, form): validation score in points, BEN in the average avg}: for a single-task run its score at its lowest-loss save, for the
+    shared run the mean of its four at its last save; a diverged run is -1. Returns the runs that may start now, in their order, or a stop, or the end."""
     ready, pick, note = [], {}, []
 
     def grid(t, form):
@@ -558,9 +597,9 @@ def decide(done: dict, margin: float = MARGIN) -> dict:
         return best
     for t in TASKS:
         pick[t] = grid(t, "mean")
-    for t, v in GB2.items():
-        if pick[t] is not None and done[(t, pick[t], 42, "mean")] < v - 5:
-            return {"stop": f"{t} alone reads {done[(t, pick[t], 42, 'mean')]:.1f} on validation, under {v - 5:.1f}: look at the harness before going on", "pick": pick}
+    for t, v in floors(avg).items():
+        if pick[t] is not None and done[(t, pick[t], 42, "mean")] < v:
+            return {"stop": f"{t} alone reads {done[(t, pick[t], 42, 'mean')]:.1f} on validation, under {v:.1f}: look at the harness before going on", "pick": pick}
     form = None
     if pick["kurosiwo"] is not None:
         k = ("kurosiwo", pick["kurosiwo"], 42, "concat")
@@ -579,27 +618,62 @@ def decide(done: dict, margin: float = MARGIN) -> dict:
     lost += [k for k in ((t, pick.get(t), 42, form if t in ("kurosiwo", "all") else "mean") for t in (*TASKS, "all")) if done.get(k) == -1]
     if lost:
         return {"stop": f"diverged at the chosen setting: {lost}; stop and ask", "pick": pick}
-    return {"ready": ready, "pick": pick, "form": form, "note": note, "end": not ready and form is not None and pick.get("all") is not None}
+    return {"ready": sorted(ready, key=turn), "pick": pick, "form": form, "note": note, "end": not ready and form is not None and pick.get("all") is not None}
+
+
+def rule(done: dict, avg: str | None, margin: float = MARGIN) -> dict:
+    """decide() with BEN in the average that leads. done: {run: {average: score}}. avg None (not decided yet): a run may start only if both averages ask
+    for it, and when none is left the rule waits. Whatever runs before the decision is then what either decision would have run."""
+    r = {x: decide({k: v[x] for k, v in done.items()}, margin, x) for x in AVERAGES}
+    if avg:
+        return {**r[avg], "ben_score": avg}
+    a, b = (r[x] for x in AVERAGES)
+    if "stop" in a and "stop" in b:
+        return {**a, "ben_score": None}
+    ready = [k for k in a.get("ready", []) if k in b.get("ready", [])] if "stop" not in a and "stop" not in b else []
+    differ = [f"{t} {a['pick'].get(t)} in micro, {b['pick'].get(t)} in macro" for t in (*TASKS, "all") if a["pick"].get(t) != b["pick"].get(t)]
+    differ += [f"a stop in {x} only: {r[x]['stop']}" for x in AVERAGES if "stop" in r[x]]
+    return {"ready": ready, "picks": {x: r[x]["pick"] for x in AVERAGES}, "form": a.get("form"), "ben_score": None, "end": False,
+            "waits": None if ready else f"for {LEAD.name}: which average of BEN's F1 leads is not decided ({'; '.join(differ) or 'the runs are all there, the read needs it'})"}
+
+
+def records():
+    """(folder, record) of every finished run that is not a short one."""
+    for f in sorted(RUNS.glob("*/done.json")):
+        d = json.loads(f.read_text())
+        if d["cfg"]["smoke"]:
+            continue
+        if d["code_sha256"] != CODE and d["code_sha256"] not in ACCEPTED:
+            raise SystemExit(f"{f.parent.name} was made by another version of this script")
+        yield f.parent, d
+
+
+def val_scores(rd: Path, d: dict, save: str) -> dict:
+    """{average: {task: validation score of one save}}; BEN's from the answers the run stored, which must give back its stored macro F1."""
+    v = d[save]["val_score"]
+    if "ben" not in v:
+        return {a: v for a in AVERAGES}
+    with np.load(rd / f"val_{save}.npz") as z:
+        b = ben_f1(z["ben_y"], z["ben_p"])
+    if abs(b["macro"] - v["ben"]) > 1e-6:
+        raise SystemExit(f"{rd.name}, {save}: the stored answers give {b['macro']:.4f}, the record says {v['ben']:.4f}")
+    return {a: {**v, "ben": b[a]} for a in AVERAGES}
 
 
 def finished() -> dict:
+    """{run: {average: its score in the rule}}."""
     out = {}
-    for f in sorted(RUNS.glob("*/done.json")):
-        d = json.loads(f.read_text())
+    for rd, d in records():
         c = d["cfg"]
-        if c["smoke"]:
-            continue
-        if d["code_sha256"] != CODE:
-            raise SystemExit(f"{f.parent.name} was made by another version of this script")
-        v = -1.0 if d["diverged"] else (float(np.mean(list(d["final"]["val_score"].values()))) if c["tasks"] == "all" else d["lowest_loss"]["val_score"][c["tasks"]])
-        out[(c["tasks"], c["lr"], c["seed"], c["form"])] = v
+        v = {} if d["diverged"] else val_scores(rd, d, "final" if c["tasks"] == "all" else "lowest_loss")
+        out[(c["tasks"], c["lr"], c["seed"], c["form"])] = {a: float(np.mean(list(v[a].values()))) if v else -1.0 for a in AVERAGES}
     return out
 
 
 def chosen(d: dict) -> list:
     """The 15 runs that may touch test: five networks at their chosen settings, three seeds. d: decide()'s end."""
     if not d.get("end"):
-        raise SystemExit("some runs are missing: the test split is read once, for every arm")
+        raise SystemExit("some runs are missing, or BEN's score is not decided: the test split is read once, for every arm")
     return [run_name(t, d["pick"][t], s, d["form"] if t in ("kurosiwo", "all") else "mean") for t in (*TASKS, "all") for s in SEEDS]
 
 
@@ -622,18 +696,24 @@ def untrained(shared: dict, alone: dict) -> list:
 
 
 def cmd_chosen(a) -> int:
-    print("\n".join(chosen(decide(finished()))))
+    print("\n".join(chosen(rule(finished(), lead()))))
     return 0
 
 
 def cmd_next(a) -> int:
-    r = decide(finished())
-    put(OUT / "next.json", {"when": now(), **r})
+    """Also stores every run's score in the rule, and BEN's in both averages at both saves (ben_val.json)."""
+    done = finished()
+    r = rule(done, lead())
+    put(OUT / "ben_val.json", {rd.name: {n: {a: v["ben"] for a, v in val_scores(rd, d, n).items()} for n in ("lowest_loss", "final")}
+                               for rd, d in records() if d["cfg"]["tasks"] in ("ben", "all") and not d["diverged"]})
+    put(OUT / "next.json", {"when": now(), "code_sha256": CODE, **r, "scores": {run_name(*k): v for k, v in done.items()}})
     for t, lr, s, f in r.get("ready", []):
         print(f"--tasks {t} --lr {lr:g} --seed {s} --form {f}")
     if "stop" in r:
         print("STOP " + r["stop"])
         return 3
+    if r.get("waits"):
+        print("WAITS " + r["waits"])
     if r["end"]:
         print("END")
     return 0
@@ -646,7 +726,7 @@ def cmd_predict(a) -> int:
         g = OUT / "GO_TEST"
         if not g.exists() or CODE not in g.read_text():
             raise SystemExit("the test split needs its own go, with this script's hash")
-        names = chosen(decide(finished()))
+        names = chosen(rule(finished(), lead()))
         if a.run not in names:
             raise SystemExit(f"{a.run} is not one of the chosen runs: only those may touch test")
         sound(names)
@@ -680,6 +760,7 @@ def cmd_predict(a) -> int:
 
 # ------------------------------------------------------------------------------------------------- the final read
 STORED = Path("/data/enric/reports/paper_c/thread1/c15t/read/read.json")
+OURS_MICRO = Path("/data/enric/reports/paper_c/thread1/c15t/read_micro/read_micro.json")      # made once, by c15_test_read_micro.py
 SAY = {"BEN": "TerraMind-B saw S2 in every example and no date; ours saw S2 in about two thirds of them, with the date",
        "PASTIS": "TerraMind-B's seven dates are averaged, joining them is untested, and it is not told the dates; it trains on 4 examples an update, "
                  "against 16 in GEO-Bench-2, so its decoder's batch norm sees 4 values at the coarsest pooling",
@@ -725,7 +806,9 @@ def q1_text(d: float, lo: float, hi: float) -> str:
     return f"Whether sharing costs TerraMind-B more or less than it costs us is not settled by three seeds: {x}."
 
 
-PUBLISHED = {"ben": 75.61, "cloudsen12": 62.00, "pastis": 42.20, "kurosiwo": 67.90}
+PUBLISHED = {"ben": 75.61, "cloudsen12": 62.00, "pastis": 42.20, "kurosiwo": 67.90}       # BEN's is taken as a micro F1
+CHOSEN_IN = "our recipe was chosen on validation in macro F1, TerraMind-B's rate in micro F1"
+NO_MACRO = "BEN stands in macro F1, in which there is no published score, so no floor was checked on it"
 NAME = {"ben": "BEN", "cloudsen12": "CloudSen12", "pastis": "PASTIS", "kurosiwo": "KuroSiwo"}
 VOTES = "ours votes over many samples and views, TerraMind-B is read once"
 NOT_DONE = ("What TerraMind-B does not do in this form, whatever the numbers: with these decoders it writes no images and no dates (its generative path is separate from them), "
@@ -736,9 +819,12 @@ def q2_word(x) -> str:
     return "is ahead of our one model" if x[1] > 0 else "is behind our one model" if x[2] < 0 else "and our one model: no difference found"
 
 
-def reading(TS, TA, M, S, form: str = "mean", turned: dict | None = None, lost=()) -> dict:
-    """{task: {save: [a score per seed]}} for TS and TA, {task: [a score per seed]} for M1' and S. turned: {task: [TS's scores with its 8
-    turns averaged]}. lost: the tasks the shared run did not learn (untrained)."""
+def reading(TS, TA, M, S, form: str = "mean", turned: dict | None = None, lost=(), avg: str = "micro", ben: dict | None = None) -> dict:
+    """{task: {save: [a score per seed]}} for TS and TA, {task: [a score per seed]} for M1' and S, BEN in the average that leads, avg. turned: {task: [TS's
+    scores with its 8 turns averaged]}. lost: the tasks the shared run did not learn (untrained). ben: BEN's scores in the other average, {"TS": {save: [...]},
+    "TA": {save: [...]}, "M": [...], "S": [...]}, M and S None if our stored answers were not scored in it: they stand beside and decide nothing."""
+    other = AVERAGES[1 - AVERAGES.index(avg)]
+    TAm = TA["ben"]["lowest_loss"] if avg == "micro" else ben and ben["TA"]["lowest_loss"]      # TerraMind-B alone in micro, for the published score
     f = lambda x: f"{x[0]:+.2f} points [{x[1]:+.2f}, {x[2]:+.2f}]"
     main, beside = ("final", "lowest_loss"), ("lowest_loss", "final")
     dod = lambda t, sv: [(1, TS[t][sv[0]]), (-1, TA[t][sv[1]]), (-1, M[t]), (1, S[t])]
@@ -746,6 +832,14 @@ def reading(TS, TA, M, S, form: str = "mean", turned: dict | None = None, lost=(
     half = (a[2] - a[1]) / 2
     w = q1_word(a[1], a[2])
     text = [q1_text(*a)]
+    b2 = None
+    if ben and ben["M"]:
+        X = lambda t: [(1, ben["TS"]["final"]), (-1, ben["TA"]["lowest_loss"]), (-1, ben["M"]), (1, ben["S"])] if t == "ben" else dod(t, main)
+        b2 = over_tasks([X(t) for t in TASKS])
+        text.append(f"BEN stands in {avg} F1, in which TerraMind-B's rates for BEN and for the shared run were chosen. With the same runs and BEN in {other} F1 it reads {f(b2)} ({q1_side(b2[1], b2[2])})"
+                    + ("." if q1_side(*b2[1:]) == q1_side(*a[1:]) else "; the reading depends on BEN's average."))
+    else:
+        text.append(f"BEN stands in {avg} F1; our stored test answers have not been scored in {other} F1, so it does not stand beside.")
     text.append(f"With the two saves exchanged it reads {f(b)} ({q1_side(b[1], b[2])})" + ("; the choice of save moves it by more than the interval's half-width." if abs(a[0] - b[0]) > half else "."))
     keep = [t for t in TASKS if t not in lost]
     less = over_tasks([dod(t, main) for t in keep]) if lost and keep else None
@@ -757,70 +851,109 @@ def reading(TS, TA, M, S, form: str = "mean", turned: dict | None = None, lost=(
     text.append(f"With each shared run's four scores averaged first, since they come from one training, it reads {f(once)} ({q1_side(once[1], once[2])}; beside, decides nothing).")
     q2 = {t: welch([(1, TS[t]["final"]), (-1, M[t])]) for t in TASKS}
     q2t = {t: welch([(1, turned[t]), (-1, M[t])]) for t in TASKS} if turned else {}
-    miss = {t: float(np.mean(TA[t]["lowest_loss"])) - PUBLISHED[t] for t in TASKS}
-    off = [t for t in ("ben", "cloudsen12") if miss[t] < -3]
-    text.append("TerraMind-B alone (UPerNet decoder) minus its published test score (U-Net decoder): " + ", ".join(f"{NAME[t]} {miss[t]:+.1f}" for t in TASKS) + ".")
+    miss = {t: float(np.mean(TAm if t == "ben" else TA[t]["lowest_loss"])) - PUBLISHED[t] for t in TASKS}
+    off, over = [t for t in ("ben", "cloudsen12") if miss[t] < -3], [t for t in TASKS if miss[t] > 3]
+    text.append("TerraMind-B alone (UPerNet decoder) minus its published test score (U-Net decoder): " + ", ".join(f"{NAME[t]} {miss[t]:+.1f}" for t in TASKS)
+                + ". BEN's is in micro F1, very likely the published score's average." + (f" {NO_MACRO}." if avg == "macro" else ""))
+    if over:
+        text.append(f"On {', '.join(NAME[t] for t in over[:-1]) + (' and ' if over[1:] else '') + NAME[over[-1]]} TerraMind-B alone scores more than 3 points above its published run in our setup, which differs in the decoder and in the training. "
+                    "The comparison with ours uses our setup's scores, not the published ones.")
     flips = lambda x, y: f"; with TerraMind-B's 8 turns averaged it {q2_word(y)}, {f(y)}" if q2_word(x) != q2_word(y) else ""
+    o2 = welch([(1, ben["TS"]["final"]), (-1, ben["M"])]) if b2 else None
     for t in TASKS:
-        x, q = q2[t], "; ".join(filter(None, (VOTES, SAY.get(NAME[t], "").format(form="joined in date order" if form == "concat" else "averaged"))))
-        line = (f"{NAME[t]}: no claim; TerraMind-B alone is {-miss[t]:.1f} points under its published score, so the harness may be the reason. The shared TerraMind-B minus ours: {f(x)}"
-                if t in off else f"{NAME[t]}: the shared TerraMind-B {q2_word(x)}, {f(x)}{flips(x, q2t[t]) if q2t else ''}")
+        x, q = q2[t], "; ".join(filter(None, (VOTES, SAY.get(NAME[t], "").format(form="joined in date order" if form == "concat" else "averaged"), "" if t != "ben" else NO_MACRO if avg == "macro" else CHOSEN_IN)))
+        name = f"BEN, {avg} F1" if t == "ben" else NAME[t]
+        line = (f"{name}: no claim; TerraMind-B alone is {-miss[t]:.1f} points under its published score{', both in micro F1' if t == 'ben' else ''}, so the harness may be the reason. The shared TerraMind-B minus ours: {f(x)}"
+                if t in off else f"{name}: the shared TerraMind-B {q2_word(x)}, {f(x)}{flips(x, q2t[t]) if q2t else ''}")
+        if t == "ben" and o2:
+            line += f"; in {other} F1 {f(o2)}" if t in off else f"; in {other} F1 it {q2_word(o2)}, {f(o2)}"
         text.append(f"{line} ({q}).")
     whole, wt = (over_tasks([[(1, v[t]), (-1, M[t])] for t in TASKS]) if v else None for v in ({t: TS[t]["final"] for t in TASKS}, turned))
-    text.append(f"Mean of the four, shared TerraMind-B minus our one model: {f(whole)}{flips(whole, wt) if wt else ''} ({VOTES})" + (f"; not a claim, because of {' and '.join(NAME[t] for t in off)}." if off else "."))
+    w2 = over_tasks([[(1, ben["TS"]["final"]), (-1, ben["M"])] if t == "ben" else [(1, TS[t]["final"]), (-1, M[t])] for t in TASKS]) if b2 else None
+    text.append(f"Mean of the four with BEN in {avg} F1, shared TerraMind-B minus our one model: {f(whole)}{flips(whole, wt) if wt else ''}" + (f"; with BEN in {other} F1 {f(w2)}" if w2 else "")
+                + f" ({VOTES})" + (f"; not a claim, because of {' and '.join(NAME[t] for t in off)}." if off else "."))
     if lost and keep:
         text.append(f"Without {' and '.join(NAME[t] for t in lost)}: {f(over_tasks([[(1, TS[t]['final']), (-1, M[t])] for t in keep]))} ({VOTES}).")
     text.append(NOT_DONE.format(joined=" (39 million for KuroSiwo's joined dates)" if form == "concat" else ""))
     text.append("Intervals are 95% over the seeds; the test samples' own intervals stand beside in the record.")
     return {"q1": a, "q1_word": w, "q1_saves_exchanged": b, "q1_saves_exchanged_word": q1_word(b[1], b[2]), "q1_by_task": {t: welch(dod(t, main)) for t in TASKS},
             "cost_of_sharing_terramind": {t: welch([(1, TS[t]["final"]), (-1, TA[t]["lowest_loss"])]) for t in TASKS}, "cost_of_sharing_ours": {t: welch([(1, M[t]), (-1, S[t])]) for t in TASKS},
-            "q1_without_the_untrained": less, "q1_each_shared_run_averaged_first": once, "untrained": list(lost), "q2": q2, "q2_mean": whole, "q2_eight_turns": q2t, "q2_mean_eight_turns": wt, "alone_minus_published": miss, "no_q2_claim": off, "text": text}
+            "q1_without_the_untrained": less, "q1_each_shared_run_averaged_first": once, "untrained": list(lost), "q2": q2, "q2_mean": whole, "q2_eight_turns": q2t, "q2_mean_eight_turns": wt, "alone_minus_published": miss, "no_q2_claim": off, "above_published": over,
+            "ben_score": avg, "with_ben_in_the_other": {"q1": b2, "q2_ben": o2, "q2_mean": w2}, "text": text}
 
 
-def boot(files, t: str, n: int = 1000) -> list:
+def score(t: str, r: dict, avg: str = "macro") -> float:
+    return ben_f1(r["y"], r["p"])[avg] if t == "ben" else result(t, r)
+
+
+def boot(files, t: str, n: int = 1000, avg: str = "macro") -> list:
     """95% interval of the seeds' mean score over resampled test samples (the same draw for every seed)."""
     rs = [{k: f[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))} for f in files]
     g, N = np.random.default_rng(0), len(next(iter(rs[0].values())))
     v = []
     for _ in range(n):
         i = g.integers(0, N, N)
-        v.append(np.mean([result(t, {k: x[i] for k, x in r.items()}) for r in rs]))
+        v.append(np.mean([score(t, {k: x[i] for k, x in r.items()}, avg) for r in rs]))
     return [float(q) for q in np.percentile(v, (2.5, 97.5))]
+
+
+def our_scores(avg: str, stand_in: bool = False) -> tuple:
+    """C1.5's stored test scores of S and M1', five seeds each: {arm: {task: [...]}} with BEN in avg, and BEN in both averages. Our micro F1 is Thread 1's read,
+    whose macro F1 must be C1.5's. It may be missing only when macro leads; a rehearsal (stand_in) then makes one up."""
+    stored = json.loads(STORED.read_text())["cells"]
+    ours = {k: {t: (stored["ben_S2"]["rows"] if t == "ben" else stored[t]["rows"]["headline"])[k]["all"]["values"] for t in TASKS} for k in ("s", "m")}
+    ben = {"macro": {k: ours[k]["ben"] for k in ours}, "micro": None}
+    if OURS_MICRO.exists():
+        c = json.loads(OURS_MICRO.read_text())["cells"]["ben_S2"]
+        if any(len(c["micro"][k]["all"]["values"]) != 5 or not np.allclose(c["macro"][k]["all"]["values"], ours[k]["ben"], rtol=0, atol=1e-6) for k in ours):
+            raise SystemExit(f"{OURS_MICRO}: its macro F1 is not C1.5's")
+        ben["micro"] = {k: c["micro"][k]["all"]["values"] for k in ours}
+    elif stand_in:
+        ben["micro"] = {k: [v + 12 for v in ours[k]["ben"]] for k in ours}
+    if ben[avg] is None:
+        raise SystemExit(f"micro leads, and our stored test answers have not been scored in it: {OURS_MICRO.name} is missing")
+    return {k: {**ours[k], "ben": ben[avg][k]} for k in ours}, ben
 
 
 def cmd_read(a) -> int:
     f = OUT / f"read_{a.split}.json"
     if a.split == "test" and f.exists():
         raise SystemExit(f"{f} exists: the test is read once")
-    d = decide(finished())
+    avg = lead()
+    d = rule(finished(), avg)
     sound(chosen(d))
-    stored = json.loads(STORED.read_text())["cells"]
-    ours = {k: {t: (stored["ben_S2"]["rows"] if t == "ben" else stored[t]["rows"]["headline"])[k]["all"]["values"] for t in TASKS} for k in ("s", "m")}
+    ours, ben_ours = our_scores(avg, stand_in=a.split == "val")
     run = lambda t, s: RUNS / run_name(t, d["pick"][t], s, d["form"] if t in ("kurosiwo", "all") else "mean")
-    P, bounds = {"TS": {}, "TA": {}}, {}
-    for arm in P:
+    P, bounds, ben = {"TS": {}, "TA": {}, "TS, 8 turns": {}}, {}, {x: {"TS": {}, "TA": {}} for x in AVERAGES}
+    get = lambda t, z: {k: z[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))}
+    for arm in ("TS", "TA"):
         for t in TASKS:
             P[arm][t] = {}
             for sv in ("final", "lowest_loss"):
                 fs = [np.load(run("all" if arm == "TS" else t, s) / f"{a.split}_{sv}.npz") for s in SEEDS]
-                P[arm][t][sv] = [result(t, {k: z[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))}) for z in fs]
-                bounds[f"{arm} {t} {sv}"] = boot(fs, t)
-    turned = {}
+                P[arm][t][sv] = [score(t, get(t, z), avg) for z in fs]
+                for x in AVERAGES if t == "ben" else ():
+                    ben[x][arm][sv] = [score(t, get(t, z), x) for z in fs]
+                    bounds[f"{arm} {t} {sv}, {x} F1"] = boot(fs, t, avg=x)
+                if t != "ben":
+                    bounds[f"{arm} {t} {sv}"] = boot(fs, t)
     for t in TASKS:
-        fs = [np.load(run("all", s) / f"{a.split}_final_turns.npz") for s in SEEDS]
-        turned[t] = [result(t, {k: z[f"{t}_{k}"] for k in (("p", "y") if t == "ben" else ("cm",))}) for z in fs]
-    ck = lambda p: json.loads((p / "done.json").read_text())
-    rates = {k[1]: ck(RUNS / run_name(*k))["final"]["val_score"] for k, v in finished().items() if k[0] == "all" and k[2] == 42 and v >= 0}
-    lost = untrained(rates, {t: ck(run(t, 42))["lowest_loss"]["val_score"][t] for t in TASKS})
-    P["TS, 8 turns"] = turned
-    r = {"when": now(), "code_sha256": CODE, "split": a.split, "pick": d["pick"], "form": d["form"], "note": d["note"], "scores": P, "sample_intervals": bounds, "ours": ours, **reading(P["TS"], P["TA"], ours["m"], ours["s"], d["form"], turned, lost)}
+        P["TS, 8 turns"][t] = [score(t, get(t, np.load(run("all", s) / f"{a.split}_final_turns.npz")), avg) for s in SEEDS]
+    ck = lambda p, sv: val_scores(p, json.loads((p / "done.json").read_text()), sv)[avg]
+    rates = {k[1]: ck(RUNS / run_name(*k), "final") for k, v in finished().items() if k[0] == "all" and k[2] == 42 and v[avg] >= 0}
+    lost = untrained(rates, {t: ck(run(t, 42), "lowest_loss")[t] for t in TASKS})
+    other = AVERAGES[1 - AVERAGES.index(avg)]
+    r = {"when": now(), "code_sha256": CODE, "split": a.split, "pick": d["pick"], "form": d["form"], "note": d["note"], "scores": P, "ben_in_both": ben, "sample_intervals": bounds, "ours": ours, "ours_ben_in_both": ben_ours,
+         **reading(P["TS"], P["TA"], ours["m"], ours["s"], d["form"], P["TS, 8 turns"], lost, avg, {**ben[other], "M": ben_ours[other] and ben_ours[other]["m"], "S": ben_ours[other] and ben_ours[other]["s"]})}
+    if a.split == "val":
+        r["text"].insert(0, "REHEARSAL on validation; our side's scores are stand-ins. Nothing here may be quoted.")
     put(f, r)
     print("\n".join(r["text"]))
     return 0
 
 
 # ------------------------------------------------------------------------------------------------- the gates
-def tiny(tag: str, *args, weights=None, seed=42, tasks="all", die=0, miswire=None) -> dict:
+def tiny(tag: str, *args, weights=None, seed=42, tasks="all", die=0, miswire=None, form="concat", script=__file__) -> dict:
     """A 4-update CPU run in its own process and folder, two examples a task. Returns done.json, with the saved hashes."""
     import shutil
     import subprocess
@@ -828,7 +961,7 @@ def tiny(tag: str, *args, weights=None, seed=42, tasks="all", die=0, miswire=Non
     if d.exists():
         shutil.rmtree(d)
     env = {**os.environ, "TMFT4_OUT": str(d), "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "3"), "PYTHONDONTWRITEBYTECODE": "1"}
-    cmd = [sys.executable, __file__, "train", "--tasks", tasks, "--lr", "1e-3", "--seed", str(seed), "--form", "concat", "--smoke", "cpu"]
+    cmd = [sys.executable, str(script), "train", "--tasks", tasks, "--lr", "1e-3", "--seed", str(seed), "--form", form, "--smoke", "cpu"]
     if weights:
         cmd += ["--weights", json.dumps(weights)]
     if miswire:
@@ -987,7 +1120,28 @@ def g6():
            "a chosen run diverged": "stop" in n({**base, **ku, k5("concat"): 60, **sh, ("pastis", 5e-5, 43, "mean"): -1}), "another rate diverged": "stop" in n({**base, **ku, ("ben", 1e-4, 42, "mean"): -1})}
     want = {"start": 12, "edge": [("kurosiwo", 2e-4, 42, "mean")], "form asked": [k5("concat")], "tie keeps the mean": "mean", "concat wins": "concat", "floor": True,
             "shared waits for the form": False, "seeds": 10, "end": True, "far end wins": 2e-4, "a chosen run diverged": True, "another rate diverged": False}
-    return {"ok": got == want, "ctrl": n({**base, **ku, k5("concat"): 67.4}, margin=0.0)["form"] == "concat", "got": got, "differ": [k for k in want if got[k] != want[k]]}
+    # with BEN in two averages. The real validation scores of 26 Dec: micro asks for 5e-5, macro for 1e-4
+    two = lambda d, **o: {k: {"micro": v, "macro": o.get("macro", {}).get(k, v)} for k, v in d.items()}
+    b = lambda lr: ("ben", lr, 42, "mean")
+    real = {b(2e-5): 75.64, b(5e-5): 76.53, b(1e-4): 75.75, b(2e-4): 74.67}
+    ben = two(real, macro={b(2e-5): 66.57, b(5e-5): 67.93, b(1e-4): 68.84, b(2e-4): 66.84})
+    maps = two({**{k: v for k, v in base.items() if k[0] != "ben"}, **ku, k5("concat"): 60, **{k: v for k, v in ends.items() if k[0] not in ("ben", "all")}})
+    k = lambda t, lr, *s: [(t, lr, x, "mean") for x in s]
+    apart = two(sh, macro={("all", 1e-4, 42, "mean"): 62, ("all", 2e-4, 42, "mean"): 50})
+    first, wait = rule(ben, None), rule({**ben, **maps, **two(sh), **two({x: 61 for x in k("all", 5e-5, 43, 44)})}, None)
+    got |= {"first": first["ready"], "order": [turn(x) for x in rule({}, None)["ready"]] == [0] * 3 + [1] * 3 + [2] * 3 + [5] * 3, "maps' seeds before the shared run": [x[0] for x in rule({**ben, **{q: v for q, v in maps.items() if q[2] == 42}}, None)["ready"]],
+            "shared, both agree": rule({**ben, **maps, **two(sh)}, None)["ready"], "shared, they differ": rule({**ben, **maps, **apart}, None)["ready"], "waits": (wait["ready"], bool(wait["waits"]), "ben 5e-05 in micro, 0.0001 in macro" in (wait["waits"] or ""), "all" in (wait["waits"] or "").split("(")[1]),
+            "micro": rule({**ben, **maps, **two(sh)}, "micro")["ready"], "macro": rule({**ben, **maps, **two(sh)}, "macro")["ready"],
+            "clouds under the floor": ["stop" in rule({**ben, **two(mean("cloudsen12", v=(50, 56.9, 50)))}, x) for x in ("micro", "macro", None)],
+            "ben under the floor": ["stop" in (q := rule(two(mean("ben", v=(60, 70.5, 60))), x)) or bool(q.get("waits")) for x in ("micro", "macro", None)],
+            "one average, one rule": all(rule(two(d), None)["ready"] == n(d)["ready"] for d in ({}, base, {**base, **ku}, {**base, **ku, k5("concat"): 67.6})),
+            "no test without the decision": "end" in rule(two({**base, **ku, k5("concat"): 60, **sh, **ends}), None) and not rule(two({**base, **ku, k5("concat"): 60, **sh, **ends}), None)["end"]}
+    want |= {"first": [x for t in ("cloudsen12", "pastis", "kurosiwo") for x in ((t, lr, 42, "mean") for lr in GRID)], "order": True, "maps' seeds before the shared run": ["cloudsen12", "pastis", "kurosiwo"] * 2 + ["all"] * 3,
+             "shared, both agree": k("all", 5e-5, 43, 44), "shared, they differ": [], "waits": ([], True, True, False), "micro": k("ben", 5e-5, 43, 44) + k("all", 5e-5, 43, 44), "macro": k("ben", 1e-4, 43, 44) + k("all", 5e-5, 43, 44),
+             "clouds under the floor": [True] * 3, "ben under the floor": [True, False, True], "one average, one rule": True, "no test without the decision": True}
+    # control: a rule that starts what either average asks for would start runs of BEN before the decision
+    either = {x for a in AVERAGES for x in decide({q: v[a] for q, v in {**ben, **maps, **two(sh)}.items()}, avg=a)["ready"]}
+    return {"ok": got == want, "ctrl": n({**base, **ku, k5("concat"): 67.4}, margin=0.0)["form"] == "concat" and any(x[0] == "ben" for x in either), "got": got, "differ": [k for k in want if got[k] != want[k]]}
 
 
 def g7():
@@ -1013,12 +1167,15 @@ def g8():
         refused = True
     k5 = lambda t, f="mean": {(t, lr, 42, f): v for lr, v in zip(GRID, (73, 75, 74))}
     done = {k: v for t in (*TASKS, "all") for k, v in k5(t).items()} | {("kurosiwo", 5e-5, 42, "concat"): 70} | {(t, 5e-5, s, "mean"): 75 for t in (*TASKS, "all") for s in (43, 44)}
-    may, runs = chosen(decide(done)), [run_name(*k) for k in done]
-    early = False
-    try:
-        chosen(decide({k: v for k, v in done.items() if k[2] != 44}))
-    except SystemExit:
-        early = True
+    done = {k: dict.fromkeys(AVERAGES, v) for k, v in done.items()}
+    may, runs = chosen(rule(done, "micro")), [run_name(*k) for k in done]
+    early = True
+    for d, avg in (({k: v for k, v in done.items() if k[2] != 44}, "micro"), (done, None)):      # runs missing; or all there and BEN's average not decided
+        try:
+            chosen(rule(d, avg))
+            early = False
+        except SystemExit:
+            pass
     rejected = [x for x in runs if x not in may]
     return {"ok": all(map(shut, bad)) and refused and early and len(may) == len(set(may)) == 15 and set(may) <= set(runs) and len(rejected) == 11 and not any("lr5e-05" in x and "concat" not in x for x in rejected),
             "ctrl": not shut(PACK / "ben_val_y.npy"), "may_touch_test": may, "never": rejected}
@@ -1047,21 +1204,33 @@ def g10():
     S = {t: list(60 + np.tile(j, 2)[:5]) for t in TASKS}
     M = {t: list(np.array(S[t]) - .8) for t in TASKS}
 
-    def go(cost, ta=None, sign=1, noise=1.0, other=None, turned=None, lost=(), form="concat"):
+    def go(cost, ta=None, sign=1, noise=1.0, other=None, turned=None, lost=(), form="concat", avg="micro", shift=-9.0, extra=0.0, scored=True, alone=None):
+        """shift: BEN's other average minus the leading one, for every model; extra: what it adds to the shared TerraMind-B alone. alone: TerraMind-B alone on BEN in the other average."""
         TA = {t: {"lowest_loss": list((ta or {}).get(t, 70) + noise * j), "final": list((ta or {}).get(t, 70) - .1 + noise * j)} for t in TASKS}
         TS = {t: {"final": list(np.array(TA[t]["lowest_loss"]) + sign * cost), "lowest_loss": list(np.array(TA[t]["lowest_loss"]) + sign * (cost if other is None else other))} for t in TASKS}
-        return reading(TS, TA, M, S, form, {t: list(np.array(TS[t]["final"]) + (turned or {}).get(t, 0)) for t in TASKS}, lost)
+        o = lambda v, x=0.0: list(np.array(v) + shift + x)
+        ben = {"TS": {k: o(v, extra) for k, v in TS["ben"].items()}, "TA": {k: o(v) if alone is None else list(alone + j) for k, v in TA["ben"].items()}, "M": o(M["ben"]) if scored else None, "S": o(S["ben"]) if scored else None}
+        return reading(TS, TA, M, S, form, {t: list(np.array(TS[t]["final"]) + (turned or {}).get(t, 0)) for t in TASKS}, lost, avg, ben)
     line = lambda x, k: next(q for q in x["text"] if q.startswith(k))
     fine = {"ben": 74}
     ok = {n: {"reread_ok": True, "images_matter": {"ben": True}} for n in ("final", "lowest_loss")}
     cases = {"pays more": go(-4), "the same": go(-.8), "pays less": go(2), "not settled": go(-2, noise=4), "near the bar": go(-1.9), "saves differ": go(-.8, other=-4), "harness off": go(-.8, ta={"ben": 71}),
              "harness fine": go(-.8, ta=fine), "behind": go(-.8, ta=fine | {"pastis": 45}), "no difference": go(-.8, ta=fine | {"pastis": 60}),
              "turns move ahead": go(-.8, ta=fine | {"pastis": 60}, turned={"pastis": 3}), "turns change nothing": go(-.8, ta=fine, turned={"pastis": 1}), "a task not learned": go(-.8, lost=("pastis",)),
-             "dates averaged": go(0, form="mean")}
+             "dates averaged": go(0, form="mean"), "the other average agrees": go(-.8, ta=fine), "it reads otherwise": go(-.8, ta=fine, extra=9.0), "macro leads": go(-.8, ta={"ben": 66}, avg="macro", shift=9.0),
+             "macro leads, harness off": go(-.8, ta={"ben": 66}, avg="macro", alone=71.0), "ours not scored": go(-.8, ta={"ben": 66}, avg="macro", shift=9.0, scored=False),
+             "above the published": go(-.8, ta={"ben": 74, "cloudsen12": 66, "pastis": 43, "kurosiwo": 68})}
     x = cases
-    got = {**{k: x[k]["q1_word"] for k in ("pays more", "the same", "pays less", "not settled", "near the bar")}, "saves differ": "more than the interval" in x["saves differ"]["text"][1],
-           "saves agree": "more than the interval" in x["the same"]["text"][1], "harness off": (x["harness off"]["no_q2_claim"], "no claim" in line(x["harness off"], "BEN"), "not a claim" in line(x["harness off"], "Mean of")),
-           "harness fine": (x["harness fine"]["no_q2_claim"], "is ahead" in line(x["harness fine"], "BEN")), "behind": "is behind" in line(x["behind"], "PASTIS"),
+    got = {**{k: x[k]["q1_word"] for k in ("pays more", "the same", "pays less", "not settled", "near the bar")}, "saves differ": "more than the interval" in line(x["saves differ"], "With the two saves"),
+           "saves agree": "more than the interval" in line(x["the same"], "With the two saves"), "harness off": (x["harness off"]["no_q2_claim"], "no claim" in line(x["harness off"], "BEN, micro"), "not a claim" in line(x["harness off"], "Mean of")),
+           "harness fine": (x["harness fine"]["no_q2_claim"], "is ahead" in line(x["harness fine"], "BEN, micro")),
+           "the other average agrees": (q1b := line(x["the other average agrees"], "BEN stands in"), "BEN in macro F1 it reads" in q1b and "depends" not in q1b, "; in macro F1 it " in line(x["the other average agrees"], "BEN, micro"), "with BEN in macro F1" in line(x["the other average agrees"], "Mean of"), CHOSEN_IN in line(x["the other average agrees"], "BEN, micro"))[1:],
+           "it reads otherwise": "the reading depends on BEN's average" in line(x["it reads otherwise"], "BEN stands in"),
+           "macro leads": (NO_MACRO in line(x["macro leads"], "BEN, macro"), NO_MACRO in line(x["macro leads"], "TerraMind-B alone"), x["macro leads"]["no_q2_claim"], round(x["macro leads"]["alone_minus_published"]["ben"], 2), "; in micro F1 it " in line(x["macro leads"], "BEN, macro")),
+           "macro leads, harness off": (x["macro leads, harness off"]["no_q2_claim"], "both in micro F1" in line(x["macro leads, harness off"], "BEN, macro")),
+           "ours not scored": ("have not been scored in micro F1" in line(x["ours not scored"], "BEN stands in"), any("; in micro F1 it" in q or "with BEN in micro" in q for q in x["ours not scored"]["text"]), x["ours not scored"]["with_ben_in_the_other"]["q1"]),
+           "above the published": (x["above the published"]["above_published"], line(x["above the published"], "On CloudSen12 TerraMind-B alone scores more than 3 points above").endswith("The comparison with ours uses our setup's scores, not the published ones."), sum(" above its published run" in q for q in x["above the published"]["text"])),
+           "one mean over the tasks": abs(x["it reads otherwise"]["with_ben_in_the_other"]["q1"][0] - x["it reads otherwise"]["q1"][0] - 9 / 4) < 1e-9 and abs(x["it reads otherwise"]["with_ben_in_the_other"]["q2_mean"][0] - x["it reads otherwise"]["q2_mean"][0] - 9 / 4) < 1e-9, "behind": "is behind" in line(x["behind"], "PASTIS"),
            "no difference": "no difference found" in line(x["no difference"], "PASTIS"), "turns move ahead": "8 turns averaged it is ahead" in line(x["turns move ahead"], "PASTIS"),
            "turns change nothing": any("8 turns" in q for q in x["turns change nothing"]["text"]), "a task not learned": sum("ithout" in q for q in x["a task not learned"]["text"]),
            "all learned": sum("ithout" in q for q in x["the same"]["text"]), "votes named": all(sum(VOTES in q for q in v["text"]) >= 5 for v in x.values()),
@@ -1072,7 +1241,8 @@ def g10():
                          for lo, hi in ((-1.5, -.3), (.2, 1.5), (-.9, -.1), (.1, .9), (-1.2, .3), (-.5, .5), (-3, -1.1), (1.1, 3), (-2, 2))],
            "faults": [len(faults("r", ok)), len(faults("r", ok | {"final": {"reread_ok": False, "images_matter": {"ben": True}}})), len(faults("r", ok | {"lowest_loss": {"reread_ok": True, "images_matter": {"ben": False}}}))]}
     want = {"pays more": "pays more", "the same": "the same", "pays less": "pays less", "not settled": "not settled", "near the bar": "not settled", "saves differ": True, "saves agree": False,
-            "harness off": (["ben"], True, True), "harness fine": ([], True), "behind": True, "no difference": True, "turns move ahead": True, "turns change nothing": False, "a task not learned": 2, "all learned": 0,
+            "harness off": (["ben"], True, True), "harness fine": ([], True), "the other average agrees": (True, True, True, True), "it reads otherwise": True, "macro leads": (True, True, [], -.61, True),
+            "macro leads, harness off": (["ben"], True), "ours not scored": (True, False, None), "above the published": (["cloudsen12"], True, 1), "one mean over the tasks": True, "behind": True, "no difference": True, "turns move ahead": True, "turns change nothing": False, "a task not learned": 2, "all learned": 0,
             "votes named": True, "what it does not do": True, "joined": True, "averaged": True, "averaged first": True, "untrained": ["cloudsen12", "kurosiwo"], "faults": [0, 1, 1],
             "sentences": ["Sharing costs TerraMind-B more than it costs our decoder: X. Three seeds do not settle whether by more than 1 point.",
                           "Sharing costs TerraMind-B less than it costs our decoder: X. Three seeds do not settle whether by more than 1 point.",
@@ -1083,7 +1253,47 @@ def g10():
     return {"ok": got == want, "ctrl": go(-4, sign=-1)["q1_word"] != "pays more", "got": got, "differ": [k for k in want if got[k] != want[k]], "texts": {k: v["text"] for k, v in cases.items()}}
 
 
-GATES = {"G1": g1, "G2": g2, "G3": g3, "G4": g4, "G5": g5, "G6": g6, "G7": g7, "G8": g8, "G9": g9, "G10": g10}
+OLD = Path("/data/enric/reports/paper_c/thread1/tm_shared/tmft4/site/code/Mixture-of-Recursions-for-Vision/eo/experiments/paper_c/terramind_four.py")      # the accepted version, in its frozen folder
+
+
+def reached(src: str, start: str) -> dict:
+    """{name: its source} for every function, class, constant and import of a file that `start` reaches, plus what the file does when it is loaded."""
+    import ast
+    tree, top = ast.parse(src), {}
+    for n in tree.body:
+        names = ([n.name] if isinstance(n, (ast.FunctionDef, ast.ClassDef)) else [x.id for g in n.targets for x in ast.walk(g) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)] if isinstance(n, ast.Assign)
+                 else [(x.asname or x.name).split(".")[0] for x in n.names] if isinstance(n, (ast.Import, ast.ImportFrom)) else [])
+        for q in names or ([] if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) else ["when loaded"]):      # the docstring apart
+            top.setdefault(q, []).append(n)
+    out, todo = {}, [start, "when loaded"]
+    while todo:
+        q = todo.pop()
+        if q not in out and q in top:
+            out[q] = "\n".join(ast.get_source_segment(src, n) for n in top[q])
+            todo += [x.id for n in top[q] for x in ast.walk(n) if isinstance(x, ast.Name)]
+    return out
+
+
+def g11():
+    """What `train` uses is the accepted version's, character for character, and short runs of both end on the same weights."""
+    old, new = OLD.read_text(), Path(__file__).read_text()
+    a, b = reached(old, "cmd_train"), reached(new, "cmd_train")
+    seg = lambda s: reached(s, "main")["main"]                                 # the command line itself
+    changed = {k for k in reached(old, "main").keys() | reached(new, "main").keys() if reached(old, "main").get(k) != reached(new, "main").get(k)}
+    broken = new.replace("WD, CLIP = 0.05, 1.0", "WD, CLIP = 0.05, 1.5"), new.replace('return u / w if u < w', 'return u / w if u <= w'), new.replace('import numpy as np', 'import numpy as np\nnp.seterr(all="ignore")', 1)
+    folder = lambda p: dict(reversed(l.split(None, 1)) for l in (Path(p).resolve().parents[3] / "SHA256SUM").read_text().splitlines()) if (Path(p).resolve().parents[3] / "SHA256SUM").exists() else None
+    fa, fb = folder(OLD), folder(__file__)                                     # in its own frozen folder: every other file is the accepted folder's
+    files = None if fb is None else sorted(k for k in fa.keys() | fb.keys() if fa.get(k) != fb.get(k))
+    what = ("final_sha256", "init_sha256", "seen", "train_loss", "val_loss", "val_score", "parts", "moved")
+    runs = {f"{t} {f}": [{k: r[k] for k in what} for r in (tiny(f"g11_{t}_{f}_{i}", tasks=t, form=f, script=s) for i, s in enumerate((OLD, __file__)))] for t, f in
+            (("all", "mean"), ("ben", "mean"), ("cloudsen12", "mean"), ("pastis", "mean"), ("kurosiwo", "mean"), ("kurosiwo", "concat"))}
+    other = {k: tiny("g11_other", tasks="cloudsen12", form="mean", seed=43)[k] for k in what}
+    same = {k: x == y for k, (x, y) in runs.items()}
+    return {"ok": sha(OLD) in ACCEPTED and a == b and seg(old) == seg(new) and all(same.values()) and files in (None, ["./eo/experiments/paper_c/terramind_four.py"]),
+            "ctrl": all(reached(x, "cmd_train") != a for x in broken) and "decide" in changed and other != runs["cloudsen12 mean"][1], "compared": sorted(a), "changed_elsewhere": sorted(changed), "same_weights": same, "files_that_differ": files}
+
+
+GATES = {"G1": g1, "G2": g2, "G3": g3, "G4": g4, "G5": g5, "G6": g6, "G7": g7, "G8": g8, "G9": g9, "G10": g10, "G11": g11}
 
 
 def cmd_gate(a) -> int:
