@@ -271,10 +271,10 @@ def words_of(r: dict) -> dict:
     x, way = D[A]["miou3"], S.size(D[B]["miou3"])
     total = x["difference"] + D[B]["miou3"]["difference"]
     if S.size(x) == "higher" and way == "within the bar":
-        w["both together"] = f"Under one recipe TerraMind-B's network stays ahead by {x['difference']:.1f} of the {total:.1f} points. Together, our way of training and writing accounts for less than 3 points of them. " \
+        w["both together"] = f"Under one recipe TerraMind-B's network stays ahead by {x['difference']:.1f} points; against our own way it was {total:.1f}. Together, our way of training and writing accounts for less than 3 points. " \
                              "Our pretrained decoder is the weaker one here, from the same tokens and under a recipe chosen for TerraMind-B"
     elif S.size(x) == "higher" and way == "not found":
-        w["both together"] = f"Under one recipe TerraMind-B's network stays ahead by {x['difference']:.1f} of the {total:.1f} points. We did not find that our own way of training and writing costs accuracy, " \
+        w["both together"] = f"Under one recipe TerraMind-B's network stays ahead by {x['difference']:.1f} points; against our own way it was {total:.1f}. We did not find that our own way of training and writing costs accuracy, " \
                              "and a cost of 3 points or more is not ruled out"
     else:
         w["both together"] = "no sentence is fixed for the two differences together: each is quoted alone"
@@ -305,6 +305,10 @@ def together(mm, re: dict, RD) -> dict:
             out[k] = f"On MM-5B and on reBEN: {t} ({sizes})"
         else:
             out[k] = "not the same on both datasets, so neither is quoted without the other: " + "; ".join(f"{d}: " + S.both(*(v[s] for s in SAVE)) for d, v in w.items()) + f" ({sizes})"
+        for s in SAVE:                                                        # N's two-seed words, where its third seed changes them
+            t = re[s].get("two seeds")
+            if t and word(t[n][q]) != w["reBEN"][s]:
+                out[k] += f". reBEN, {SAVE[s]}, with TerraMind-B's first two seeds alone: {word(t[n][q])} ({t[n][q]['difference']:{f}} [{t[n][q]['ci'][0]:{f}}, {t[n][q]['ci'][1]:{f}}])"
         clause = {s: common(re[s], k) for s in SAVE} if texts else {}
         out[k] += "".join(f". reBEN, {SAVE[s]}{c}" for s, c in clause.items() if c)
     return out
@@ -315,7 +319,10 @@ def cmd_read(a) -> int:
     TF = swap(read=True)
     import terramind_ft_read as RD
     R = RD.R
-    ours, old = chosen(), [TM.format(s) for s in (42, 43, 44) if (BASE / "runs" / TM.format(s) / "done.json").exists()]      # 44: 19.2
+    ours, old = chosen(), [TM.format(s) for s in (42, 43)]
+    late = [BASE / "runs" / TM.format(44) / "done.json"] + [BASE / "counts_reben" / f"{TM.format(44)}@{q}__{w}.npz" for q in SAVE for w in ("alone", "wrong", "tree", "path")]
+    if all(f.exists() for f in late):                                         # N's third seed, only once all of it is there (plan, 19.2)
+        old.append(TM.format(44))
     here = lambda n, d: json.loads((d / "runs" / n / "done.json").read_text())
     done, ref = {n: here(n, OUT) for n in ours}, {s: here(n, BASE) for s, n in VIEWS_OF.items()}
     third = {n: here(n, BASE) for n in old[2:]}
@@ -342,7 +349,8 @@ def cmd_read(a) -> int:
         one = S.one_save(m, RD)
         one["words"] = words_of(one)
         if third:                                                             # N's two-seed words stand beside where they differ
-            two = words_of(S.one_save(m | {"tm": RD.mean(st["tm"][:2])}, RD))
+            pair = S.one_save(m | {"tm": RD.mean(st["tm"][:2])}, RD)
+            two, one["two seeds"] = words_of(pair), pair["differences"]
             one["words"] = {k: x + (f" [with TerraMind-B's first two seeds alone: {two[k]}]" if two[k] != x else "") for k, x in one["words"].items()}
         res[save] = one | {"seeds": {k: {q: v[q]["seeds"] for q in S.KEYS} for k, v in m.items()}, "another_patch_share": wrong, "stored_numbers_differ_by": off}
         res[save]["coarse to fine"] = {q: x["seeds"] for q, x in RD.mean([stats(o, BASE, "sequence") for o in RD.OURS]).items() if q in S.KEYS}
@@ -355,6 +363,7 @@ def cmd_read(a) -> int:
                                "MM-5B's read": mm and {"when": mm["when"], "code_sha256": mm["code_sha256"]}, "saves": res})
     q = decide(finished())
     md = [f"# One recipe, the same tokens, on reBEN ({TF.now()}; its 4,000 test patches, a further look at them)", ""] + [f"- **{k}:** {x}" for k, x in words.items()]
+    md += [f"- *TerraMind-B's seeds:* " + ("42, 43 and 44" if third else "42 and 43; its seed 44 was not trained and counted when this was read")]
     md += ["", "## Both datasets", ""] + [f"- **{k}:** {x}" for k, x in two.items()] + ["", "## Beside", "", *NOT_SAID]
     md += [f"- *rate:* {q['choice']:g}, seeds {q['seeds']}, tried {sorted(q['tried'])}" + ("; **the best at the end of the range**" if q["at_an_end"] else "")]
     md += S.beside(res, (A, B))
@@ -508,10 +517,15 @@ def h5() -> dict:
              "sizes": all(q in t["both worst"][N] for q in ("+14.8", "+14.5")) and "MM-5B +" in t["both worst"][F2]}
     pair = lambda *v, common=None, **kw: words_of(S.one_save({k: arm(k, x, **kw) | ({"miou3_common": arm(k, common[i], **kw)["miou3"]} if common else {}) for i, (k, x) in enumerate(zip(("tm", "ours", "own"), v))}, RD))
     rare = pair(33.4, 26, 18.3, common=(51, 50.8, 41.5))
-    more = {"worst": "accounts for less than 3 points" in pair(33.4, 18.6, 18.3)["both together"] and "by 14.8 of the 15.1" in pair(33.4, 18.6, 18.3)["both together"],
+    more = {"worst": "accounts for less than 3 points" in pair(33.4, 18.6, 18.3)["both together"] and "by 14.8 points; against our own way it was 15.1" in pair(33.4, 18.6, 18.3)["both together"]
+            and "by 15.6 points; against our own way it was 15.1" in pair(33.4, 17.8, 18.3)["both together"],
             "the likelier form": "a cost of 3 points or more is not ruled out" in pair(33.4, 19.3, 18.3, wide=2.0)["both together"], "neither": "each is quoted alone" in pair(33.4, 26, 18.3)["both together"],
             "rare classes": rare[N].startswith(S.NETS["higher"]) and "says otherwise: within the bar" in rare[N] and "says otherwise" not in rare[Y], "no clause": pair(33.4, 26, 18.3)[N] == S.NETS["higher"]}
     both = together(bad, {s: S.one_save({k: arm(k, x) | {"miou3_common": arm(k, y)["miou3"]} for k, x, y in (("tm", 33.4, 51), ("ours", 26, 50.8), ("own", 18.3, 41.5))}, RD) for s in SAVE}, RD)
+    late = {s: x | {"two seeds": level[s]["differences"]} for s, x in bad.items()}
+    seed44, same44 = together(bad, late, RD), together(bad, {s: x | {"two seeds": x["differences"]} for s, x in bad.items()}, RD)
+    joint |= {"two seeds say otherwise": seed44[N].startswith("On MM-5B and on reBEN") and seed44[N].count("with TerraMind-B's first two seeds alone: within the bar (+0.") == 2,
+              "two seeds say the same": same44 == t["both worst"]}
     joint |= more | {"rare classes, both datasets": both[N].count("says otherwise: within the bar") == 2 and "says otherwise" not in both[Y] + both[F1]}
     return {"ok": got == want and named and all(joint.values()), "ctrl": got != want | {"worst for us": want["ours ahead"]} and pair(33.4, 18.6, 18.3)["both together"] != pair(33.4, 26, 18.3)["both together"] and together(level, bad, RD) != together(bad, bad, RD),
             "joint": joint, "differ": [k for k in want if got[k] != want[k]], "example": t["both worst"], "example_apart": t["apart"][N]}
