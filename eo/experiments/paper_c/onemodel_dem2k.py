@@ -1,0 +1,358 @@
+#!/usr/bin/env python
+"""Paper C, Thread 1, C16.G beside: elevation from optical (S2L2A -> DEM) alone, on 2,048 new validation locations.
+
+The 256 stored rows (tm_compare's) put the one model's optical-to-elevation skill below its base's, with intervals too wide to
+say whether longer training or the tasks did it. This script asks again on new locations, by onemodel_gen.py's protocol
+(imported, not copied): the same prompt, sampler (temperature 1, top-p 0.8), seeds (base 1000 + 100 K, + batch index),
+batch 32, fp32 on the GTX Titan X, TerraMind's DEM decoder (10 steps, seed 0), physical units, pooled MAE, the same skill
+(wrong scene = the decoded truth rolled by half the list; ceiling = the decoded truth) and the same verdict words.
+
+ROWS (fixed before any number, seed ROW_SEED): validation rows carrying S2L2A and DEM, outside every 5-km group
+(eval_split.spatial_groups) that holds one of the 256's rows, one location per group, one row per location, 2,048
+locations: SSL4EO-S12 first, as many as it has groups to itself (its locations crowd: 720 under this seed), Major TOM the rest. Every model compared here trained on the train split only, so the whole validation split is unseen.
+
+    .venv  python onemodel_dem2k.py rows                       CPU: the 2,048 rows and their checks
+    .venv  python onemodel_dem2k.py gen --model TAG [--sample K]   GPU (Titan X); --old-check: first batch on the 256
+    mor    python onemodel_dem2k.py decode --cond COND         GPU (Titan X); COND "ceiling" decodes the true tokens
+    mor    python onemodel_dem2k.py score                      CPU
+    any    python onemodel_dem2k.py read | control-old | selftest
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve()
+sys.path.insert(0, str(HERE.parent))
+import onemodel_gen as G  # noqa: E402
+
+import numpy as np  # noqa: E402
+
+OUT = Path(os.environ.get("DEM2K_OUT", "/data/enric/generations/onemodel_dem2k"))
+P, S_, T_ = "S2L2A-DEM", "S2L2A", "DEM"
+N_ROWS, ROW_SEED = 2048, 20261226
+# onemodel_gen.py's two versions with the functions used here unchanged: the GO's (ad10efb3) and the temperature-1 one
+GEN_OK = {"ad10efb3b2fffd2ada7766e1c731408699d217e3bb2811bc4f6da7c3fccd99da",
+          "39b43c457278b184b67c6e9ec4e76804dca145b16c466f23e595e53c9230071b"}
+CONDS = {"base": ["base_k0", "base_k1", "base_k2"], "m0l": ["m0l_k0", "m0l_k1", "m0l_k2"],
+         "m1": ["m1_s42_k0", "m1_s43_k0", "m1_s44_k0"], "eh": ["eh_s42_k0", "eh_s43_k0", "eh_s44_k0"]}
+LABEL = {"m1": "M1′", "eh": "E-half", "m0l": "M0-long"}
+LOWER = ("behind", "lower, by an amount not resolved against the margin", "lower, by less than the margin")
+CANNOT = ("This says nothing about the other eight tasks: this one was asked again because it came out lowest on the 256.")
+
+
+def sha(p: Path) -> str:
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+CODE = sha(HERE)
+
+
+def code() -> str:
+    g = sha(Path(G.__file__))
+    if g not in GEN_OK:
+        raise SystemExit(f"onemodel_gen.py is {g[:16]}…, not one of the versions this script was checked with")
+    return f"{CODE}+{g}"
+
+
+# ====================================================================================== rows (.venv, CPU)
+def cmd_rows(a) -> int:
+    import consistency_step3b as S3
+    from eo.data.eval_split import load_row_table, spatial_groups
+    t = load_row_table(str(S3.VAL_CLEAN))
+    n, corpus, sid = len(t), t.corpus.values, t.sample_id.values
+    loc = np.array([f"{corpus[r]}|" + "_".join(sid[r].split("_")[:1 if corpus[r] == "ssl4eos12" else 2]) for r in range(n)])
+    grp = spatial_groups(t.center_lat.values, t.center_lon.values)
+    ds = S3.replay_ds()
+    ok = np.array([{S_, T_} <= set(ds.present_modalities(r)) for r in range(n)])
+    old = G.tmc_rows()[P]
+    old_loc, old_grp = set(loc[old]), set(grp[old])
+    free = ok & ~np.isin(grp, list(old_grp))
+    rng = np.random.default_rng(ROW_SEED)
+    used_g, pick = set(), []
+    for c in ("ssl4eos12", "majortom"):          # SSL4EO-S12 first (its locations crowd into fewer groups), Major TOM fills to N_ROWS
+        locs = sorted(set(loc[free & (corpus == c)]))
+        rng.shuffle(locs)
+        for L in locs:
+            rows = np.flatnonzero((loc == L) & free)
+            g = int(grp[rows[0]])
+            if g in used_g or len(set(grp[rows])) != 1:
+                continue
+            pick.append(int(rng.choice(rows))); used_g.add(g)
+            if len(pick) == N_ROWS:
+                break
+    pick = sorted(pick)
+    pl, pg = loc[pick], grp[pick]
+    checks = {"2,048 rows": len(pick) == N_ROWS, "both corpora": all(int((corpus[pick] == c).sum()) > 0 for c in ("ssl4eos12", "majortom")),
+              "every row carries S2L2A and DEM": bool(ok[pick].all()),
+              "one row per location": len(set(pl)) == len(pick), "one location per 5-km group": len(set(pg)) == len(pick),
+              "none of the 256's locations": not (set(pl) & old_loc), "none in the 256's 5-km groups": not (set(pg) & old_grp),
+              "control: the 256 themselves would fail both": bool(set(loc[old]) & old_loc) and bool(set(grp[old]) & old_grp)}
+    res = {"ok": all(checks.values()), "checks": checks, "rows": pick, "location": pl.tolist(), "group": pg.tolist(),
+           "corpus": corpus[pick].tolist(), "per_corpus": {c: int((corpus[pick] == c).sum()) for c in ("ssl4eos12", "majortom")}, "seed": ROW_SEED, "available": {"locations": int(len(set(loc[free]))), "groups": int(len(set(grp[free])))},
+           "old": {"rows": len(old), "locations": len(old_loc), "groups": len(old_grp)}, "made": G.now(), "code": CODE}
+    G.dump(OUT / "rows.json", res)
+    print(json.dumps(checks, indent=1), "\n", res["available"], "ok" if res["ok"] else "FAILED")
+    return 0 if res["ok"] else 1
+
+
+def rows_new() -> np.ndarray:
+    d = json.loads((OUT / "rows.json").read_text())
+    if not d["ok"]:
+        raise SystemExit("rows.json did not pass")
+    return np.asarray(d["rows"], dtype=np.int64)
+
+
+# ====================================================================================== generation (.venv, GPU)
+def cmd_gen(a) -> int:
+    import torch
+    import consistency_step3b as S3
+    from eo.eval import ben_chain as BC
+    from eo.generate.cached import sample
+    torch.set_float32_matmul_precision("highest")
+    if torch.cuda.device_count() != 1 or G.GPU not in torch.cuda.get_device_name(0):
+        raise SystemExit(f"expected exactly one {G.GPU}")
+    cd = code()
+    rr = G.tmc_rows()[P][:G.BATCH] if a.old_check else rows_new()
+    cond = f"{a.model}_k{a.sample}"
+    f = OUT / ("old_check" if a.old_check else "gen") / f"{cond}.npz"
+    if f.exists() and not a.old_check:      # a check always runs again
+        return 0
+    f.parent.mkdir(parents=True, exist_ok=True)
+    ds, model, t0 = S3.replay_ds(), G.load_model(a.model), time.time()
+    Pm = np.stack([G.prompt(ds, int(r), S_, T_) for r in rr])
+    if not all(G.layout_ok(c, S_, T_) for c in Pm):
+        raise SystemExit("a prompt outside the nc layout")
+    truth = np.stack([ds._load_chunk(T_, int(r)).numpy()[1:-1] for r in rr]) - BC.slot(T_)[0]
+    prompts = torch.from_numpy(Pm).cuda()
+    chk = BC.gen_cache_check(model, prompts[:8], torch.from_numpy(truth[:8]), T_, n_steps=4)
+    ctl = BC.gen_cache_check(model, prompts[:8], torch.from_numpy(truth[:8]), T_, n_steps=4, shift=1)
+    if not (chk < G.CACHE_TOL and ctl > G.CONTROL_MIN):
+        raise SystemExit(f"cache check {chk:.2e}, control {ctl:.2f}")
+    base, toks = G.SEED0 + 100 * a.sample, []
+    for b, i in enumerate(range(0, len(rr), G.BATCH)):
+        x, _ = sample(model, prompts[i:i + G.BATCH], T_, seed=base + b, temperature=1.0, top_p=G.TOP_P)
+        toks.append(x.cpu())
+    tok = torch.cat(toks).numpy().astype(np.uint16).reshape(-1, 14, 14)
+    np.savez(f.with_suffix(".tmp.npz"), rows=rr, truth=truth.astype(np.uint16).reshape(-1, 14, 14), tokens=tok)
+    os.replace(f.with_suffix(".tmp.npz"), f)
+    G.dump(f.with_suffix(".json"), {"cond": cond, "model": a.model, "checkpoint": G.MODELS[a.model][0], "seed_base": base, "batch": G.BATCH,
+                                    "top_p": G.TOP_P, "temperature": 1.0, "gpu": torch.cuda.get_device_name(0), "cache_check": chk,
+                                    "cache_control": ctl, "token_accuracy": float((tok.reshape(len(rr), -1) == truth).mean()),
+                                    "seconds": round(time.time() - t0, 1), "code": cd})
+    if a.old_check:     # the 256's first batch through this code must equal onemodel_gen's stored tokens bit for bit
+        ref = np.load(G.OUT / "gen" / cond / f"{P}.npz")["tokens"][:G.BATCH]
+        other = np.load(G.OUT / "gen" / f"{a.model}_k{(a.sample + 1) % 3}" / f"{P}.npz")["tokens"][:G.BATCH]
+        r = {"equal": bool(np.array_equal(tok, ref)), "control_other_sample_differs": float((other != ref).mean())}
+        r["ok"] = r["equal"] and r["control_other_sample_differs"] > 0.5
+        G.dump(OUT / "old_check" / f"gen_{cond}.json", r); print(r)
+        return 0 if r["ok"] else 1
+    print(f"{G.now()} {cond}: {time.time() - t0:.0f} s")
+    return 0
+
+
+# ====================================================================================== decode (mor, GPU) and score (mor, CPU)
+def cmd_decode(a) -> int:
+    import torch
+    import tm_compare_eval as TM
+    from terramesh_tok import tokenizers as TK
+    gpu, old = TM.D.assert_gpu(False), a.old_check
+    src = (OUT / "old_check" / "base_k0.npz") if old else (OUT / "gen" / f"{'base_k0' if a.cond == 'ceiling' else a.cond}.npz")
+    f = OUT / ("old_check" if old else "decoded") / f"{a.cond}.npy"
+    if f.exists() and not old:
+        return 0
+    z = np.load(src)
+    if not old and not np.array_equal(z["rows"], rows_new()):
+        raise SystemExit("rows differ")
+    g = np.asarray(z["truth" if a.cond == "ceiling" else "tokens"], dtype=np.int64).reshape(-1, 14, 14)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tok, outs, t0 = TK.build(T_, device=TK.DEVICE), [], time.time()
+    with torch.no_grad():
+        for i in range(0, len(g), TM.BATCH):
+            outs.append(TK.decode(tok, torch.from_numpy(g[i:i + TM.BATCH]).to(TK.DEVICE), timesteps=TM.STEPS,
+                                  seed=TM.DECODE_SEED).float().cpu().numpy())
+    out = np.concatenate(outs).astype(np.float16)
+    np.save(f.with_suffix(".tmp.npy"), out); os.replace(f.with_suffix(".tmp.npy"), f)
+    if old:             # the 256's first batch, decoded here, must equal the stored decodes
+        ref = np.load(G.decoded_path("ceiling" if a.cond == "ceiling" else "base_k0", P))[:len(out)]
+        r = {"equal": bool(np.array_equal(out, ref)), "max_abs": float(np.abs(out.astype(np.float32) - ref.astype(np.float32)).max())}
+        r["ok"] = r["equal"]
+        G.dump(OUT / "old_check" / f"decode_{a.cond}.json", r); print(r)
+        return 0 if r["ok"] else 1
+    print(f"{G.now()} decoded {a.cond}: {time.time() - t0:.0f} s ({gpu})")
+    return 0
+
+
+def cmd_score(a) -> int:
+    import tm_compare_eval as TM
+    from terramesh_tok import preprocess as PP
+    rr = rows_new()
+    rf = OUT / "refs.npy"
+    if not rf.exists():
+        r = np.stack([PP.center_crop(x[0] if x.ndim == 4 else x).astype(np.float32) for x in TM.D.read_rasters(T_, rr, "clean")]) * TM.SCALE.get(T_, 1.0)
+        np.save(rf.with_suffix(".tmp.npy"), r); os.replace(rf.with_suffix(".tmp.npy"), rf)
+    refs = np.load(rf, mmap_mode="r")
+    for cond in ["ceiling", "wrong_scene"] + [c for v in CONDS.values() for c in v]:
+        f, src = OUT / "score" / f"{cond}.npy", OUT / "decoded" / f"{'ceiling' if cond == 'wrong_scene' else cond}.npy"
+        if f.exists() or not src.exists():
+            continue
+        pred = TM.physical(np.load(src), T_)
+        if cond == "wrong_scene":
+            pred = np.roll(pred, len(pred) // 2, axis=0)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        np.save(f.with_suffix(".tmp.npy"), G.errors(pred, refs)); os.replace(f.with_suffix(".tmp.npy"), f)
+        print(f"{G.now()} scored {cond}", flush=True)
+    return 0
+
+
+# ====================================================================================== the read (CPU)
+def load(score_dir: Path, locs: list, groups: dict, name=lambda c: c) -> dict:
+    """One task's S in onemodel_gen.read_core's shape, resampling locations (one draw set, seed BOOT_SEED + 3 as before)."""
+    li, L = G.loc_index(locs)
+    ld = lambda c: G.per_loc(np.load(score_dir / name(c)), li, L)  # noqa: E731
+    have = {g: [c for c in cs if (score_dir / name(c)).exists()] for g, cs in groups.items()}
+    T = {"W": G.draws(L, G.BOOT_SEED + G.PAIRS.index(P)), "ceil": ld("ceiling"), "wrong": ld("wrong_scene"),
+         "members": {g: [ld(c) for c in cs] for g, cs in have.items() if cs}, "have": {g: cs for g, cs in have.items() if cs}, "L": L}
+    T["g"] = {g: np.mean(v, axis=0) for g, v in T["members"].items()}
+    return {P: T}
+
+
+def fmt(c) -> str:
+    return f"{c['delta']:+.3f} [{c['ci95'][0]:+.3f}, {c['ci95'][1]:+.3f}]"
+
+
+def sentences(S: dict) -> dict:
+    """The rule (orchestrator 26 Dec 17:2x, fixed before any number on the new rows)."""
+    T = S[P]
+    bs = {"skill": float(G.skill(T["g"]["base"], T["ceil"], T["wrong"])), "ci95": G.ci(G.skill(T["g"]["base"], T["ceil"], T["wrong"], T["W"]))}
+    res = {"base_skill": bs, "locations": T["L"], "text": []}
+    if bs["ci95"][0] <= G.FLOOR:
+        res["text"].append(f"On the new locations the base cannot do elevation from optical (skill {bs['skill']:.3f}, interval "
+                           f"[{bs['ci95'][0]:.3f}, {bs['ci95'][1]:.3f}], not above {G.FLOOR}), so there is nothing to lose there. {CANNOT}")
+        return res
+    for r in ("m1", "eh"):
+        if r not in T["g"]:
+            continue
+        c = G.compare(S, r, "base", [P])["tasks"][P]
+        res[f"{r}_vs_base"] = c
+        w, v = LABEL[r], c["verdict"]
+        if v == "behind":
+            s = f"On new locations {w} is behind its base on elevation from optical: {fmt(c)}, beyond −{G.M_TASK}."
+        elif v == "lower, by an amount not resolved against the margin":
+            s = f"On new locations {w} is lower than its base on elevation from optical again: {fmt(c)}; whether by more than the margin of {G.M_TASK} is not resolved."
+        elif v == "lower, by less than the margin":
+            s = f"On new locations {w} is lower than its base on elevation from optical again, by less than the margin of {G.M_TASK}: {fmt(c)}."
+        else:
+            s = f"The loss does not repeat on new locations: {w} reads {fmt(c)} against its base on elevation from optical ({v})."
+        if v in LOWER and "m0l" in T["g"]:
+            lo, ta = G.compare(S, "m0l", "base", [P])["tasks"][P], G.compare(S, r, "m0l", [P])["tasks"][P]
+            res[f"{r}_split"] = {"m0l_vs_base": lo, f"{r}_vs_m0l": ta}
+            s += (f" Of that, longer training (M0-long − base) is {fmt(lo)} ({lo['verdict']}), and the tasks ({w} − M0-long) "
+                  f"{fmt(ta)} ({ta['verdict']}). M0-long is one training seed; its three values are three samples of it.")
+        res[f"{r}_vs_base"]["sentence"] = s
+        res["text"].append(s)
+    res["text"].append(CANNOT)
+    if len(T["members"]["base"]) >= 2:
+        T["g"]["_b0"], T["g"]["_b1"] = T["members"]["base"][0], T["members"]["base"][1]
+        T["members"]["_b0"] = [T["members"]["base"][0]]
+        res["base_noise"] = G.compare(S, "_b0", "_b1", [P])["tasks"][P]
+    return res
+
+
+def cmd_read(a) -> int:
+    d = json.loads((OUT / "rows.json").read_text())
+    S = load(OUT / "score", d["location"], CONDS, lambda c: f"{c}.npy")
+    res = sentences(S)
+    old = json.loads((G.OUT / "read.json").read_text())
+    res["beside_the_256_never_pooled"] = {r: old[f"{r}_vs_base"]["tasks"][P] for r in ("m1", "eh")}
+    m0 = G.OUT / "read_m0l_beside.json"
+    if m0.exists():
+        b = json.loads(m0.read_text())
+        res["beside_the_256_never_pooled"].update({"m0l_vs_base": b["m0l_vs_base"]["tasks"][P], "eh_vs_m0l": b["eh_vs_m0l"]["tasks"][P]})
+    res["code"], res["made"] = code(), G.now()
+    G.dump(OUT / "read.json", res)
+    print("\n".join(res["text"]))
+    return 0
+
+
+def cmd_control_old(a) -> int:
+    """The 256 through this script's read must give onemodel_gen's read.json numbers again (and read_m0l_beside's, if any)."""
+    locs = json.loads((G.OUT / "rows.json").read_text())["location"][P]
+    S = load(G.OUT / "score", locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy")
+    old, out = json.loads((G.OUT / "read.json").read_text()), {}
+    for r in ("m1", "eh"):
+        c, o = G.compare(S, r, "base", [P])["tasks"][P], old[f"{r}_vs_base"]["tasks"][P]
+        out[r] = {"equal": c["delta"] == o["delta"] and c["ci95"] == o["ci95"] and c["verdict"] == o["verdict"], "new": fmt(c), "stored": fmt(o)}
+    m0 = G.OUT / "read_m0l_beside.json"
+    if m0.exists() and "m0l" in S[P]["g"]:
+        c, o = G.compare(S, "m0l", "base", [P])["tasks"][P], json.loads(m0.read_text())["m0l_vs_base"]["tasks"][P]
+        out["m0l"] = {"equal": c["delta"] == o["delta"] and c["ci95"] == o["ci95"], "new": fmt(c), "stored": fmt(o)}
+    S[P]["g"]["m1"] = S[P]["g"]["m1"] * 1.01      # the control: a 1% change in M1''s errors must be seen
+    c = G.compare(S, "m1", "base", [P])["tasks"][P]
+    out["control: changed errors differ"] = c["delta"] != old["m1_vs_base"]["tasks"][P]["delta"]
+    out["ok"] = all(v["equal"] for k, v in out.items() if isinstance(v, dict)) and out["control: changed errors differ"]
+    out["code"], out["made"] = code(), G.now()
+    G.dump(OUT / "control_old.json", out); print(json.dumps(out, indent=1))
+    return 0 if out["ok"] else 1
+
+
+def cmd_selftest(a) -> int:
+    rng = np.random.default_rng(3)
+    L = 2048
+
+    def planted(shift: dict, base_skill=0.5, sd=0.3, seeds=None):
+        li = np.arange(L)
+        mk = lambda e: G.per_loc(np.c_[np.clip(e + rng.normal(0, sd, L), 0, None), np.zeros(L), np.ones(L), np.zeros(L)], li, L)  # noqa: E731
+        T = {"W": G.draws(L, 0), "ceil": mk(np.full(L, 1.0)), "wrong": mk(np.full(L, 3.0)), "L": L,
+             "members": {"base": [mk(np.full(L, 3 - 2 * base_skill)) for _ in range(3)]}}
+        for g, sh in shift.items():
+            ss = (seeds or {}).get(g, [0, 0, 0])
+            T["members"][g] = [mk(np.full(L, 3 - 2 * (base_skill + sh + ss[k]))) for k in range(3)]
+        T["g"] = {g: np.mean(v, axis=0) for g, v in T["members"].items()}
+        return {P: T}
+    cases, fails = [], []
+
+    def expect(name, S, must, must_not=()):
+        t = " ".join(sentences(S)["text"])
+        ok = all(x in t for x in must) and not any(x in t for x in must_not)
+        cases.append({"case": name, "ok": ok, "text": t})
+        fails.extend([] if ok else [name])
+    expect("behind, split given", planted({"m1": -0.15, "eh": -0.15, "m0l": -0.07}), ["M1′ is behind", "E-half is behind", "longer training (M0-long − base) is -0.",
+           "one training seed", "other eight tasks"], ["does not repeat"])
+    expect("lower, not resolved", planted({"m1": -0.05, "eh": -0.05, "m0l": 0.0}, sd=1.6), ["lower than its base on elevation from optical again", "not resolved", "Of that"], ["does not repeat"])
+    expect("lower within the margin", planted({"m1": -0.02, "eh": -0.02, "m0l": -0.01}, sd=0.1), ["by less than the margin", "Of that"], ["does not repeat", "behind"])
+    expect("does not repeat: level", planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, sd=0.1), ["The loss does not repeat on new locations: M1′", "(level)"], ["Of that"])
+    expect("does not repeat: higher", planted({"m1": 0.1, "eh": 0.1, "m0l": 0.0}), ["does not repeat", "ahead"], ["Of that"])
+    expect("one recipe repeats, the other not", planted({"m1": -0.15, "eh": 0.0, "m0l": 0.0}, sd=0.1), ["M1′ is behind", "does not repeat on new locations: E-half"], [])
+    expect("seed-dependent is not a repeat", planted({"m1": -0.04, "eh": 0.0, "m0l": 0.0}, sd=0.1, seeds={"m1": [-0.1, 0.0, -0.02]}),
+           ["does not repeat on new locations: M1′", "seed-dependent"], [])
+    expect("floor", planted({"m1": 0.0, "eh": 0.0, "m0l": 0.0}, base_skill=0.05), ["cannot do elevation from optical"], ["does not repeat", "Of that"])
+    res = {"ok": not fails, "fails": fails, "cases": cases, "code": CODE, "made": G.now()}
+    G.dump(OUT / "selftest.json", res)
+    for c in cases:
+        print(("ok  " if c["ok"] else "FAIL") + f" {c['case']}: {c['text'][:200]}")
+    print("selftest", "passed" if res["ok"] else f"FAILED {fails}")
+    return 0 if res["ok"] else 1
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    sp.add_parser("rows")
+    g = sp.add_parser("gen"); g.add_argument("--model", required=True, choices=["base", "m0l", "m1_s42", "m1_s43", "m1_s44", "eh_s42", "eh_s43", "eh_s44"])
+    g.add_argument("--sample", type=int, default=0); g.add_argument("--old-check", action="store_true")
+    d = sp.add_parser("decode"); d.add_argument("--cond", required=True); d.add_argument("--old-check", action="store_true")
+    for x in ("score", "read", "control-old", "selftest"):
+        sp.add_parser(x)
+    a = ap.parse_args()
+    return {"rows": cmd_rows, "gen": cmd_gen, "decode": cmd_decode, "score": cmd_score, "read": cmd_read,
+            "control-old": cmd_control_old, "selftest": cmd_selftest}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
