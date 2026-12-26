@@ -288,9 +288,9 @@ def sentences(S: dict, sub: dict = None, old: dict = None) -> dict:
         ss, mt = sub["ssl4eos12"], sub["majortom"]
         n_s, n_m = ss[P]["L"], mt[P]["L"]
         o = old or {}
-        head = ("The 256 had the loss within SSL4EO-S12 only (" + "; ".join(
-            f"{LABEL[r]} {fmt(o['ssl4eos12'][f'{r}_vs_base'])} there against {fmt(o['majortom'][f'{r}_vs_base'])} within Major TOM"
-            for r in ("m1", "eh") if f"{r}_vs_base" in o.get("ssl4eos12", {})) + "). ") if o else ""
+        head = ("On the 256, by corpus: " + "; ".join(
+            f"{LABEL[r]} {fmt(o['ssl4eos12'][f'{r}_vs_base'])} within SSL4EO-S12 and {fmt(o['majortom'][f'{r}_vs_base'])} within Major TOM"
+            for r in ("m1", "eh") if f"{r}_vs_base" in o.get("ssl4eos12", {})) + ". M1′'s numbers are why SSL4EO-S12 is read on its own here. ") if o else ""
         place = f"on the {n_s:,} new SSL4EO-S12 locations"
         bss = base_skill(ss[P]); res["ssl4eos12"] = {"base_skill": bss, "locations": n_s}
         if bss["ci95"][0] <= G.FLOOR:
@@ -316,7 +316,7 @@ def sentences(S: dict, sub: dict = None, old: dict = None) -> dict:
                     s, c, _ = recipe(mt, r, place_m, False)
                     res["majortom"][f"{r}_vs_base"] = c
                     side.append(s)
-        res["text"].append("Beside, to test \"SSL4EO-S12 only\": " + " ".join(side) + " A difference between the two corpora is not explained here.")
+        res["text"].append("Beside, Major TOM alone: " + " ".join(side) + " A difference between the two corpora is not explained here.")
     res["text"].append(CANNOT)
     if len(T["members"]["base"]) >= 2:
         T["g"]["_b0"], T["g"]["_b1"] = T["members"]["base"][0], T["members"]["base"][1]
@@ -388,7 +388,7 @@ def cmd_control_old(a) -> int:
     sub = {c: load(G.OUT / "score", locs, {g: G.GROUPS[g] for g in ("base", "m1", "eh", "m0l")}, lambda c: f"{c}/{P}.npy",
                    np.array([x.startswith(c + "|") for x in locs])) for c in ("ssl4eos12", "majortom")}
     tx = sentences(S, sub, bc)["text"]                 # the read's path runs on real scores (its words on the 256 are not printed)
-    out["the read's path runs"] = {"equal": len(tx) == 4 and tx[1].startswith("The 256 had the loss within SSL4EO-S12 only")
+    out["the read's path runs"] = {"equal": len(tx) == 4 and tx[1].startswith("On the 256, by corpus: ")
                                    and "not explained here" in tx[2]}
     S[P]["g"]["m1"] = S[P]["g"]["m1"] * 1.01      # the control: a 1% change in M1''s errors must be seen
     c = G.compare(S, "m1", "base", [P])["tasks"][P]
@@ -445,7 +445,7 @@ def cmd_selftest(a) -> int:
     low = lambda: planted({"m1": -0.15, "eh": -0.15, "m0l": -0.07}, sd=0.1)  # noqa: E731
     def follows(tx):
         i = next(k for k, t in enumerate(tx) if "does not repeat on new locations" in t)
-        return (tx[i + 1].startswith("The 256 had the loss within SSL4EO-S12 only (M1′ -0.161 [-0.273, -0.060] there against +0.009")
+        return (tx[i + 1].startswith("On the 256, by corpus: M1′ -0.161 [-0.273, -0.060] within SSL4EO-S12 and +0.009")
                 and "new SSL4EO-S12 locations M1′ is behind" in tx[i + 1] and "new SSL4EO-S12 locations E-half is behind" in tx[i + 1]
                 and tx[i + 1].count("Of that, longer training") == 2 and "does not repeat on the 2,048" in tx[i + 2]
                 and "not explained here" in tx[i + 2] and "Of that" not in tx[i + 2])
