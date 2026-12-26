@@ -862,8 +862,8 @@ def t12():
     """What `train` uses is the accepted version's, but for the lines that replace the rule; and short runs of both end on the same weights."""
     old, new, fold, fnew = OLD.read_text(), Path(__file__).read_text(), (OLD.parent / "terramind_four.py").read_text(), Path(F.__file__).read_text()
     a, b = (F.reached(s, "cmd_train") for s in (old, new))
-    changed = sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
-    was, now = (set(x["when loaded"].splitlines()) for x in (a, b))
+    changed, added, gone = sorted(k for k in a.keys() & b.keys() if a[k] != b[k]), sorted(b.keys() - a.keys()), sorted(a.keys() - b.keys())
+    was, now = (set(x["when loaded"].splitlines()) for x in (a, b))            # the new lines reach the new choice and TA's folder, a line both files have
     trainer = [F.reached(s, "cmd_train") for s in (fold, fnew)]
     files = None
     sums = [Path(p).resolve().parents[3] / "SHA256SUM" for p in (OLD, __file__)]
@@ -876,9 +876,9 @@ def t12():
     same = {k: x == y for k, (x, y) in runs.items()}
     seed = {k: tiny("t12_other", "ben", seed=43)[k] for k in what}
     broken = new.replace("F.Data, F.standard, F.build = TokData, standard_tk, build_tk", "F.Data, F.standard, F.build = TokData, standard0, build_tk"), new.replace("return 8 * row + k\n", "return 8 * row\n"), new.replace('e.tokenizer = torch.nn.ModuleDict()', 'e.tokenizer = None')
-    return {"ok": F.sha(OLD) == ACCEPTED and changed == ["FROZEN", "decide", "when loaded"] and now - was == {"F.ACCEPTED = {}", 'F.LEAD = TA_OUT / "BEN_SCORE"', "F.decide = decide"} and not was - now and trainer[0] == trainer[1]
+    return {"ok": F.sha(OLD) == ACCEPTED and changed == ["FROZEN", "when loaded"] and added == ["TA_OUT", "decide"] and not gone and F.reached(old, "TA_OUT")["TA_OUT"] == b["TA_OUT"] and now - was == {"F.ACCEPTED = {}", 'F.LEAD = TA_OUT / "BEN_SCORE"', "F.decide = decide"} and not was - now and trainer[0] == trainer[1]
             and not {"decide", "LEAD", "ACCEPTED", "rule"} & set(trainer[1]) and all(same.values()) and files in (None, ["./eo/experiments/paper_c/terramind_four.py", "./eo/experiments/paper_c/terramind_four_tok.py"]),
-            "ctrl": all(x != new and F.reached(x, "cmd_train") != b for x in broken) and seed != runs["ben mean"][1], "changed": changed, "new_lines_when_loaded": sorted(now - was), "gone_lines_when_loaded": sorted(was - now),
+            "ctrl": all(x != new and F.reached(x, "cmd_train") != b for x in broken) and seed != runs["ben mean"][1], "changed": changed, "only_in_the_new": added, "only_in_the_old": gone, "new_lines_when_loaded": sorted(now - was), "gone_lines_when_loaded": sorted(was - now),
             "compared": sorted(b), "trainer_the_same": trainer[0] == trainer[1], "same_weights": same, "files_that_differ": files}
 
 
