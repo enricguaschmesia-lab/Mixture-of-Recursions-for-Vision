@@ -229,6 +229,8 @@ UPER_NETS = {k: "With UPerNet decoders, " + v[0].lower() + v[1:] for k, v in S.N
 DEPENDS = {True: "How the two compare depends on what reads the classes, UPerNet decoders or linear layers: {}",
            False: "That how the two compare depends on what reads the classes, UPerNet decoders or linear layers, is not shown: {}"}
 SKIPPED = "TerraMind-B's rate was not held against our linear layers, which had not finished when it was chosen"
+# model/base_model/modeling_llama.py: norm, then lm_head. terratorch's terramind.py: encoder_norm, decoder_proj_context, 12 decoder blocks
+READER = "our last layer was pretrained under a linear layer, TerraMind-B's was not; whether the lead comes from that is not tested"
 RATED = {(False, False): "the rates of the two arms with linear layers were not searched", (True, False): "the rate of our arm with linear layers was not searched",
          (False, True): "the rate of TerraMind-B's arm with linear layers was not searched", (True, True): ""}           # (TerraMind-B's searched, ours searched)
 PAIRS = {"with linear layers, TerraMind-B minus ours": ("nlin", "olin"), "TerraMind-B, UPerNet minus linear layers": ("n", "nlin"),
@@ -239,9 +241,10 @@ HEADS = {"fewer": _H + "less than our network's", "more": _H + "more than our ne
          L.OFF: f"With linear layers, TerraMind-B's three levels against our network's, contradictions: {L.OFF}"}
 
 
-def rated(searched: tuple, held: bool) -> str:
-    """The note on the two rates. held: TerraMind-B's was held against our linear layers on the selection crops."""
-    return L.aside(RATED[searched], "" if searched[0] or held else SKIPPED)
+def rated(searched: tuple, held: bool, ours_leads: bool = False) -> str:
+    """The note on the two rates. held: TerraMind-B's was held against our linear layers on the selection crops. ours_leads: and on what each last layer
+    was pretrained under."""
+    return L.aside(RATED[searched], "" if searched[0] or held else SKIPPED, READER if ours_leads else "")
 
 
 def one_save(m: dict, RD, searched: tuple, held: bool = True) -> dict:
@@ -251,7 +254,7 @@ def one_save(m: dict, RD, searched: tuple, held: bool = True) -> dict:
     gap = lambda x: {"point": m[x[0]]["miou3"]["point"] - m[x[1]]["miou3"]["point"], "reps": m[x[0]]["miou3"]["reps"] - m[x[1]]["miou3"]["reps"], "gap": max(RD.seed_gap(m[q]["miou3"]["seeds"]) for q in x)}
     turn = S.twice(gap(PAIRS[a]), gap(PAIRS[c]))
     two, one = rated(searched, held), rated((searched[0], True), True)
-    w = {"the two networks with linear layers": S.say(NETS, D[a]["miou3"]) + two, "the two networks with UPerNet decoders (stored)": S.say(UPER_NETS, D[c]["miou3"])}
+    w = {"the two networks with linear layers": S.say(NETS, D[a]["miou3"]) + rated(searched, held, S.size(D[a]["miou3"]) == "lower"), "the two networks with UPerNet decoders (stored)": S.say(UPER_NETS, D[c]["miou3"])}
     if S.size(D[a]["miou3"]) in ("higher", "lower"):
         w["does what reads the classes change how the two compare"] = DEPENDS[not turn["ci"][0] <= 0 <= turn["ci"][1] and turn["over_gaps"]].format(L.points(turn)) + two
     w |= {"UPerNet or a linear layer, TerraMind-B": S.say(UPERNET, D[b]["miou3"]) + one, "levels fit the tree with linear layers, TerraMind-B against ours": S.fits_tree(D[a]["agree"], RD) + two,
@@ -322,7 +325,7 @@ def cmd_read(a) -> int:
     below = lambda x: " and ".join(f"{v:.1f} points ({n})" for n, v in x.items())
     rate = {"TerraMind-B": (q, below(q["below_N_on_selection"]) + (f", and below our linear layers by {below(q['below_O_lin_on_selection'])}" if held else f"; {SKIPPED}")), "ours": (qo, below(qo["below_O_on_selection"]))}
     md += [f"- *rate, {k}:* {r['choice']:g}, seeds {r['seeds']}, tried {sorted(r['tried'])}, " + ("searched" if r["searched"] else "not searched") + f"; on the selection crops the first two seeds read below UPerNet by {x}" for k, (r, x) in rate.items()]
-    md += ["- *what this is:* a second way to compare the two networks, not a cleaner one. A linear layer reads one layer only, and neither network's last layer was pretrained to be read alone"]
+    md += ["- *what this is:* a second way to compare the two networks, not a cleaner one. A linear layer reads one layer only, and the two last layers were pretrained under different readers: ours under one linear layer that names the next token, TerraMind-B's under a decoder of 12 layers. Neither was pretrained to name classes. A lead of ours with linear layers could come from that"]
     title = {"n": "N, TerraMind-B, three UPerNet decoders", "nlin": "N_lin, TerraMind-B, three linear layers", "o": "O, ours, three UPerNet decoders", "olin": "O_lin, ours, three linear layers"}
     row = lambda s: " | ".join(" / ".join(f"{z:.{3 if k == 'agree' else 1}f}" for z in s[k]) for k in S.KEYS)
     for sv, r in out.items():
@@ -439,19 +442,23 @@ def t5() -> dict:
     note = {k: f" ({v})" if v else "" for k, v in RATED.items()}
     got = {"level": play(33.8, 33.3), "TerraMind-B leads": play(33.0, 27.0), "ours leads": play(26.0, 32.0), "leads, but the decoder is not shown to matter": play(33.0, 29.6, nn=36.0, oo=33.5), "wide": play(32.0, 31.0, wide=5.0),
            "within a seed gap": play(33.0, 28.0, gap=6.0), "under 3 points": play(33.0, 30.8), "searched": play(33.0, 27.0, searched=(True, True)), "one searched": play(33.0, 27.0, searched=(True, False)), "less consistent": play(32.0, 31.5, agree=0.90),
-           "not held": play(26.0, 32.0, held=False), "not held, but searched": play(26.0, 32.0, searched=(True, False), held=False)}
+           "not held": play(26.0, 32.0, held=False), "not held, but searched": play(26.0, 32.0, searched=(True, False), held=False),
+           "ours ahead under 3 points": play(30.8, 33.0), "ours ahead within a seed gap": play(28.0, 33.0, gap=6.0), "ours leads, both searched": play(26.0, 32.0, searched=(True, True))}
     want = {"level": ("within the bar", None, "within the bar"), "TerraMind-B leads": ("higher", True, "within the bar"), "ours leads": ("lower", True, "higher"), "leads, but the decoder is not shown to matter": ("higher", False, None),
             "wide": ("not found", None, "not found"), "searched": ("higher", True, "within the bar"), "one searched": ("higher", True, "within the bar")}
     ok = {}
     for k, (x, turn, up) in want.items():
         s = {"searched": (True, True), "one searched": (True, False)}.get(k, (False, False))
-        ok[k] = got[k][a] == NETS[x] + note[s] and got[k][b] == UPER_NETS["within the bar" if k != "leads, but the decoder is not shown to matter" else "higher"] + (", but under 3 points: not a finding" if k == "leads, but the decoder is not shown to matter" else "") \
+        ok[k] = got[k][a] == NETS[x] + (f" ({RATED[s]}; {READER})" if x == "lower" else note[s]) and got[k][b] == UPER_NETS["within the bar" if k != "leads, but the decoder is not shown to matter" else "higher"] + (", but under 3 points: not a finding" if k == "leads, but the decoder is not shown to matter" else "") \
             and (d in got[k]) == (turn is not None) and (turn is None or got[k][d].startswith(DEPENDS[turn].split("{")[0]) and got[k][d].endswith(note[s])) and (up is None or got[k][u] == UPERNET[up] + note[s[0], True])
     ok["short of the bar"] = got["within a seed gap"][a] == NETS["higher"] + ", but within a seed gap: not a finding" + note[False, False] and got["under 3 points"][a] == NETS["higher"] + ", but under 3 points: not a finding" + note[False, False] \
         and d not in got["within a seed gap"] and d not in got["under 3 points"]
     ok["the turn's points"] = got["TerraMind-B leads"][d].startswith(DEPENDS[True].format("+5.2 points [")) and got["ours leads"][d].startswith(DEPENDS[True].format("-6.8 points ["))
-    ok["the rate that was not held"] = all(got["not held"][k].endswith(f" ({RATED[False, False]}; {SKIPPED})") for k in (a, d, f)) and got["not held"][u].endswith(f" ({RATED[False, True]})") \
+    ok["the rate that was not held"] = all(got["not held"][k].endswith(f" ({RATED[False, False]}; {SKIPPED}{t_})") for k, t_ in ((a, f"; {READER}"), (d, ""), (f, ""))) and got["not held"][u].endswith(f" ({RATED[False, True]})") \
         and not any(SKIPPED in x for k, g in got.items() for x in g.values() if k != "not held")
+    lead = ("ours leads", "not held", "not held, but searched", "ours leads, both searched")
+    ok["what each last layer was pretrained under, where ours leads and nowhere else"] = all((READER in x) == (k in lead and q == a) for k, g_ in got.items() for q, x in g_.items()) \
+        and got["ours leads, both searched"][a] == f"{NETS['lower']} ({READER})" and all(got[k][a].startswith(NETS["lower"] + ", but ") for k in ("ours ahead under 3 points", "ours ahead within a seed gap"))
     ok["the stored sentence is named"] = all(v.startswith("With UPerNet decoders, from the same tokens and under one recipe, ") for v in UPER_NETS.values()) and all(v.startswith("With one linear layer per level") for v in NETS.values())
     ok["agreement"] = got["level"][f] == "as consistent" + note[False, False] and got["less consistent"][f] == "less consistent" + note[False, False] and got["less consistent"][g] == "more consistent" + note[False, True]
     ok["at two saves"] = (two_saves("", ""), two_saves("a", "a")) == ("", "a") and two_saves("a", "").endswith("(best-scoring save; at the lowest-loss save no network leads by the bar)") and two_saves("", "b").startswith("b (lowest-loss save") \
@@ -479,7 +486,7 @@ def t5() -> dict:
         point = (v["nlin"]["miou3"]["point"] - v["olin"]["miou3"]["point"]) - (v["n"]["miou3"]["point"] - v["o"]["miou3"]["point"])
         leads = abs(c["difference"]) >= 3 and not c["ci"][0] <= 0 <= c["ci"][1] and abs(c["difference"]) > c["largest_seed_gap"]
         shown = not t["ci"][0] <= 0 <= t["ci"][1] and abs(t["difference"]) > t["largest_seed_gap"]
-        fine &= (d in w) == leads and abs(t["difference"] - point) < 1e-9 and (not leads or w[d].startswith("How") == shown)
+        fine &= (d in w) == leads and abs(t["difference"] - point) < 1e-9 and (not leads or w[d].startswith("How") == shown) and [k for k, x in w.items() if READER in x] == ([a] if leads and c["difference"] < 0 else [])
         seen.add((leads, shown))
     ok["1,500 planted sets, the sentence on the decoder"] = fine and len(seen) == 4
     return {"ok": all(ok.values()), "ctrl": got["TerraMind-B leads"][a] != got["ours leads"][a] and got["level"][a] != got["wide"][a], "failed": [k for k, v in ok.items() if not v], "got": got["TerraMind-B leads"]}
