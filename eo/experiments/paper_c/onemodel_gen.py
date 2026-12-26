@@ -16,6 +16,9 @@ TerraMind's tokenizer decoder with 10 steps and seed 0 per batch (tm_compare_eva
     any    python onemodel_gen.py read [--dry]                           CPU: the rule; --dry reads stored conditions only
     any    python onemodel_gen.py selftest                               CPU: planted cases for every outcome and control
 A condition is <model>_k<K> (sample K: seed base 1000 + 100 K; bases 1000/1001/1002 would share batch seeds across samples).
+Beside, deciding nothing (26 Dec): `gen --top-p 1.0` samples at temperature 1 over the whole slot (the project's sampler,
+tm_compare's "t1"), with the same seeds; its conditions are <model>_k<K>_t1, read by `read --sampler t1` and gated by
+`gate-path --sampler t1` against tm_compare's stored t1 tokens. Without --top-p every path is the deciding one, unchanged.
 """
 from __future__ import annotations
 
@@ -163,7 +166,9 @@ def cmd_gen(a) -> int:
     if torch.cuda.device_count() != 1 or GPU not in torch.cuda.get_device_name(0):
         raise SystemExit(f"expected exactly one {GPU}")
     gpu, rows, locs = torch.cuda.get_device_name(0), tmc_rows(), json.loads((OUT / "rows.json").read_text())["location"]
-    cond = f"{a.model}_k{a.sample}" + ("_swap" if a.swap else "")
+    if a.top_p not in (TOP_P, 1.0):
+        raise SystemExit(f"top-p {a.top_p}: only {TOP_P} (deciding) or 1.0 (beside)")
+    cond = f"{a.model}_k{a.sample}" + ("_swap" if a.swap else "") + ("" if a.top_p == TOP_P else "_t1")
     d = OUT / "gen" / cond
     d.mkdir(parents=True, exist_ok=True)
     ds, model, t0 = S3.replay_ds(), load_model(a.model), time.time()
@@ -188,13 +193,13 @@ def cmd_gen(a) -> int:
         tg, toks, mass = time.time(), [], []
         base = SEED0 + 100 * a.sample
         for b, i in enumerate(range(0, len(rr), BATCH)):
-            x, m = sample(model, prompts[i:i + BATCH], T, seed=base + b, temperature=1.0, top_p=TOP_P)
+            x, m = sample(model, prompts[i:i + BATCH], T, seed=base + b, temperature=1.0, top_p=a.top_p)
             toks.append(x.cpu()); mass.append(m.cpu())
         tok = torch.cat(toks).numpy().astype(np.uint16).reshape(-1, 14, 14)
         np.savez(d / f"{p}.tmp.npz", rows=rr, source_rows=src, truth=truth.astype(np.uint16).reshape(-1, 14, 14), tokens=tok)
         os.replace(d / f"{p}.tmp.npz", d / f"{p}.npz")
         dump(d / f"{p}.json", {"cond": cond, "model": a.model, "checkpoint": MODELS[a.model][0], "seed_base": base, "batch": BATCH,
-                               "top_p": TOP_P, "temperature": 1.0, "swap": a.swap, "gpu": gpu, "cache_check": chk, "cache_control": ctl,
+                               "top_p": a.top_p, "temperature": 1.0, "swap": a.swap, "gpu": gpu, "cache_check": chk, "cache_control": ctl,
                                "token_accuracy": float((tok.reshape(len(rr), -1) == truth).mean()), "slot_mass": float(torch.cat(mass).mean()),
                                "seconds": round(time.time() - tg, 1), "code_sha256": sha(HERE)})
         print(f"{now()} {cond} {p}: {time.time() - tg:.0f} s", flush=True)
@@ -204,15 +209,15 @@ def cmd_gen(a) -> int:
 
 def cmd_gate_path(a) -> int:
     """Gate 1: gate149_k0 regenerated S1GRD-S2L2A equals tm_compare's stored b10cltrxnc p08 tokens; gate149_k1 (seed base
-    1100) must differ (the control)."""
-    p = "S1GRD-S2L2A"
-    ref = np.load(TMC / "b10cltrxnc" / f"{p}.npz")["p08|tokens"]
-    k0 = np.load(OUT / "gen/gate149_k0" / f"{p}.npz")["tokens"]
-    k1 = np.load(OUT / "gen/gate149_k1" / f"{p}.npz")["tokens"]
+    1100) must differ (the control). With --sampler t1: gate149_k0_t1 against the stored t1 tokens, gate149_k1_t1 the control."""
+    p, t = "S1GRD-S2L2A", "" if a.sampler == "p08" else "_t1"
+    ref = np.load(TMC / "b10cltrxnc" / f"{p}.npz")[f"{a.sampler}|tokens"]
+    k0 = np.load(OUT / f"gen/gate149_k0{t}" / f"{p}.npz")["tokens"]
+    k1 = np.load(OUT / f"gen/gate149_k1{t}" / f"{p}.npz")["tokens"]
     res = {"equal": bool(np.array_equal(k0, ref)), "control_differs": float((k1 != ref).mean()) > 0.5,
            "k1_disagreement": float((k1 != ref).mean())}
     res["ok"] = res["equal"] and res["control_differs"]
-    dump(OUT / "gate_path.json", res); print(res)
+    dump(OUT / f"gate_path{t}.json", res); print(res)
     return 0 if res["ok"] else 1
 
 
@@ -482,6 +487,31 @@ def sentence_vs_tm(c: dict, who: str) -> str:
     return s
 
 
+LOWER = ("behind", "lower, by an amount not resolved against the margin", "lower, by less than the margin")
+LEVEL = ("level", "lower, by less than the margin", "higher, by less than the margin")
+DEM = "S2L2A-DEM"
+
+
+def sentence_t1(c: dict, who: str, counting: list) -> str:
+    """Beside, deciding nothing: does top-p 0.8's reading ("level with its base on average, elevation from optical lower")
+    hold at temperature 1? Each outcome's wording fixed on 26 Dec before any temperature-1 number."""
+    m, lo, hi = c["mean"]["verdict"], *c["mean"]["ci95"]
+    avg = f"mean Δ {c['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}] over the {len(counting)} tasks the base can do at temperature 1"
+    end = " Beside, deciding nothing: the deciding sampler is top-p 0.8."
+    if DEM not in counting:
+        return (f"At temperature 1, {who} is {m} against its base on average ({avg}). The base cannot do elevation from optical at "
+                f"temperature 1 (its skill does not clear {FLOOR}), so that half of top-p 0.8's reading cannot be read here.{end}")
+    d = c["tasks"][DEM]
+    dem = f"elevation from optical Δ {d['delta']:+.3f} [{d['ci95'][0]:+.3f}, {d['ci95'][1]:+.3f}], {d['verdict']}"
+    if m in LEVEL and d["verdict"] in LOWER:
+        return f"At temperature 1, top-p 0.8's reading holds for {who}: level with its base on average ({avg}), and {dem}.{end}"
+    if m in LEVEL:
+        return f"At temperature 1, {who} is level with its base on average ({avg}), but elevation from optical is not lower: {dem}.{end}"
+    if d["verdict"] in LOWER:
+        return f"At temperature 1, {who}'s elevation from optical is lower again ({dem}), but the average is not level: {m} ({avg}).{end}"
+    return f"For {who} at temperature 1, neither half of top-p 0.8's reading holds: on average {m} ({avg}); {dem}.{end}"
+
+
 def load_scores(conds: list, dry_groups: dict = None) -> dict:
     """{pair: {'g': {group: per-location}, 'members': {group: [per-location]}, 'ceil', 'wrong', 'W', ...}}"""
     locs = json.loads((OUT / "rows.json").read_text())["location"]
@@ -535,6 +565,13 @@ def cmd_read(a) -> int:
         S = load_scores([], dry)
         res = read_core(S, recipes=("t360", "b10c", "base_t1", "tmtok"))
         name = "read_dry.json"
+    elif a.sampler == "t1":   # beside, deciding nothing: the same rule on the temperature-1 samples
+        S = load_scores([], {g: [f"{c}_t1" for c in GROUPS[g]] for g in ("base", "m1", "eh")})
+        res = read_core(S, tm="none")
+        for r in ("m1", "eh"):
+            if f"{r}_vs_base" in res:
+                res[f"{r}_vs_base"]["sentence"] = sentence_t1(res[f"{r}_vs_base"], LABEL[r], res["counting"])
+        res["sampler"], name = {"temperature": 1.0, "top_p": 1.0, "role": "beside, deciding nothing"}, "read_t1.json"
     else:
         S = load_scores([])
         res = read_core(S)
@@ -603,6 +640,23 @@ def cmd_selftest(a) -> int:
         fails.append(f"floor: {r['not_counting']}")
     if any(w in c["sentence"] for c in cases for w in ("no loss", "better than its base")):
         fails.append("a sentence stronger than its reading")
+    # the temperature-1 sentences: every outcome planted, and the counting floor (beside, deciding nothing)
+    def t1(name, S, must, must_not=()):
+        r = read_core(S, recipes=("m1",), tm="none")
+        s = sentence_t1(r["m1_vs_base"], "M1′", r["counting"])
+        ok = all(x in s for x in must) and not any(x in s for x in must_not)
+        cases.append({"case": f"t1: {name}", "ok": ok, "sentence": s})
+        if not ok:
+            fails.append(f"t1: {name}")
+    dem_low = {p: (-0.15 if p == DEM else 0.017) for p in PAIRS}
+    t1("holds", planted({"m1": dem_low}, sd=0.05), ["reading holds for M1′", "level with its base", "elevation from optical Δ -0.1"],
+       ["not lower", "not level", "neither"])
+    t1("level, elevation not lower", planted({"m1": 0.0}, sd=0.05), ["level with its base on average", "is not lower"], ["holds", "neither"])
+    t1("elevation lower, average not level", planted({"m1": {p: (-0.3 if p == DEM else -0.1) for p in PAIRS}}, sd=0.05),
+       ["lower again", "the average is not level: behind"], ["holds", "neither"])
+    t1("neither", planted({"m1": 0.15}, sd=0.05), ["neither half", "ahead"], ["reading holds for"])
+    t1("elevation not counting", planted({"m1": 0.0}, {p: (0.0 if p == DEM else 0.5) for p in PAIRS}, sd=0.05),
+       ["cannot do elevation from optical"], ["holds", "neither"])
     res = {"ok": not fails, "fails": fails, "cases": cases, "code_sha256": sha(HERE), "made": now()}
     dump(OUT / "selftest.json", res)
     for c in cases:
@@ -617,12 +671,14 @@ def main() -> int:
     sp.add_parser("rows")
     g = sp.add_parser("gen"); g.add_argument("--model", required=True, choices=list(MODELS)); g.add_argument("--sample", type=int, default=0)
     g.add_argument("--pairs", nargs="*"); g.add_argument("--swap", action="store_true")
+    g.add_argument("--top-p", type=float, default=TOP_P, help=f"{TOP_P} decides; 1.0 (temperature 1 alone) stands beside, as <cond>_t1")
     t = sp.add_parser("tmgen"); t.add_argument("--sample", type=int, required=True)
     d = sp.add_parser("decode"); d.add_argument("--cond", required=True); d.add_argument("--pairs", nargs="*")
     s = sp.add_parser("score"); s.add_argument("--conds", nargs="*"); s.add_argument("--pairs", nargs="*"); s.add_argument("--ssim", action="store_true")
-    for x in ("gate-path", "gate-scorer", "gate-source", "selftest"):
+    for x in ("gate-scorer", "gate-source", "selftest"):
         sp.add_parser(x)
-    r = sp.add_parser("read"); r.add_argument("--dry", action="store_true")
+    gp = sp.add_parser("gate-path"); gp.add_argument("--sampler", choices=("p08", "t1"), default="p08")
+    r = sp.add_parser("read"); r.add_argument("--dry", action="store_true"); r.add_argument("--sampler", choices=("p08", "t1"), default="p08")
     a = ap.parse_args()
     return {"rows": cmd_rows, "gen": cmd_gen, "tmgen": cmd_tmgen, "decode": cmd_decode, "score": cmd_score,
             "gate-path": cmd_gate_path, "gate-scorer": cmd_gate_scorer, "gate-source": cmd_gate_source, "read": cmd_read, "selftest": cmd_selftest}[a.cmd](a)
