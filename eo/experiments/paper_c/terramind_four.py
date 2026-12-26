@@ -1260,10 +1260,10 @@ def reached(src: str, start: str) -> dict:
     """{name: its source} for every function, class, constant and import of a file that `start` reaches, plus what the file does when it is loaded."""
     import ast
     tree, top = ast.parse(src), {}
-    for n in tree.body:
+    for n in tree.body[1:-1]:                                                 # without the docstring and the call of main()
         names = ([n.name] if isinstance(n, (ast.FunctionDef, ast.ClassDef)) else [x.id for g in n.targets for x in ast.walk(g) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)] if isinstance(n, ast.Assign)
                  else [(x.asname or x.name).split(".")[0] for x in n.names] if isinstance(n, (ast.Import, ast.ImportFrom)) else [])
-        for q in names or ([] if isinstance(n, ast.Expr) and isinstance(n.value, ast.Constant) else ["when loaded"]):      # the docstring apart
+        for q in names or ["when loaded"]:
             top.setdefault(q, []).append(n)
     out, todo = {}, [start, "when loaded"]
     while todo:
@@ -1277,19 +1277,18 @@ def reached(src: str, start: str) -> dict:
 def g11():
     """What `train` uses is the accepted version's, character for character, and short runs of both end on the same weights."""
     old, new = OLD.read_text(), Path(__file__).read_text()
-    a, b = reached(old, "cmd_train"), reached(new, "cmd_train")
-    seg = lambda s: reached(s, "main")["main"]                                 # the command line itself
-    changed = {k for k in reached(old, "main").keys() | reached(new, "main").keys() if reached(old, "main").get(k) != reached(new, "main").get(k)}
+    a, b, wa, wb = (reached(s, k) for k in ("cmd_train", "main") for s in (old, new))
+    changed = {k for k in wa.keys() | wb.keys() if wa.get(k) != wb.get(k)}
     broken = new.replace("WD, CLIP = 0.05, 1.0", "WD, CLIP = 0.05, 1.5"), new.replace('return u / w if u < w', 'return u / w if u <= w'), new.replace('import numpy as np', 'import numpy as np\nnp.seterr(all="ignore")', 1)
     folder = lambda p: dict(reversed(l.split(None, 1)) for l in (Path(p).resolve().parents[3] / "SHA256SUM").read_text().splitlines()) if (Path(p).resolve().parents[3] / "SHA256SUM").exists() else None
     fa, fb = folder(OLD), folder(__file__)                                     # in its own frozen folder: every other file is the accepted folder's
     files = None if fb is None else sorted(k for k in fa.keys() | fb.keys() if fa.get(k) != fb.get(k))
     what = ("final_sha256", "init_sha256", "seen", "train_loss", "val_loss", "val_score", "parts", "moved")
     runs = {f"{t} {f}": [{k: r[k] for k in what} for r in (tiny(f"g11_{t}_{f}_{i}", tasks=t, form=f, script=s) for i, s in enumerate((OLD, __file__)))] for t, f in
-            (("all", "mean"), ("ben", "mean"), ("cloudsen12", "mean"), ("pastis", "mean"), ("kurosiwo", "mean"), ("kurosiwo", "concat"))}
+            (("ben", "mean"), ("cloudsen12", "mean"), ("pastis", "mean"), ("kurosiwo", "mean"), ("kurosiwo", "concat"), ("all", "mean"))}
     other = {k: tiny("g11_other", tasks="cloudsen12", form="mean", seed=43)[k] for k in what}
     same = {k: x == y for k, (x, y) in runs.items()}
-    return {"ok": sha(OLD) in ACCEPTED and a == b and seg(old) == seg(new) and all(same.values()) and files in (None, ["./eo/experiments/paper_c/terramind_four.py"]),
+    return {"ok": sha(OLD) in ACCEPTED and a == b and wa["main"] == wb["main"] and len(a) < 60 and all(same.values()) and files in (None, ["./eo/experiments/paper_c/terramind_four.py"]),
             "ctrl": all(reached(x, "cmd_train") != a for x in broken) and "decide" in changed and other != runs["cloudsen12 mean"][1], "compared": sorted(a), "changed_elsewhere": sorted(changed), "same_weights": same, "files_that_differ": files}
 
 
