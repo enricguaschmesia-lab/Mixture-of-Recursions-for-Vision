@@ -726,36 +726,41 @@ def s_avg(c, who, n):
                 "(5-km groups); seed 42's own three samples averaged stand beside." + by_cell(c, c["mean"]["tasks"]))
 
 
+Q1_X = ("copying the nearest date", "a cloud-free average of the other dates")
+
+
+def q1_part(c: dict, x: str) -> str:
+    """One side of Q1's headline: higher -> "beats"; level or lower -> "does not beat"; not resolved or seed-dependent ->
+    "is not shown to beat"; always with its Δ, interval and verdict word."""
+    v, (lo, hi) = c["mean"]["verdict"], c["mean"]["ci95"]
+    word = "beats" if v in HIGHER else "does not beat" if (v == "level" or v in LOWER) else "is not shown to beat"
+    return f"{word} {x} (Δ {c['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {v})"
+
+
 def s_q1(one, avg, who) -> str:
-    """The headline: "beats both simple rules" only if both comparisons are higher on the mean; otherwise each side in
-    its own words (a level or lower side as the plain negative; an unresolved side as unresolved)."""
-    a, b = one["mean"]["verdict"], avg["mean"]["verdict"]
-    if a in HIGHER and b in HIGHER:
-        return (f"Scored as images, {who} beats both simple rules on average: copying the nearest date and a cloud-free "
-                f"average of the other dates." + SMOOTH)
-    neg = lambda v: v == "level" or v in LOWER  # noqa: E731
-    if neg(a) and neg(b):
-        return f"Scored as images, {who} beats neither simple rule: against the nearest date {a}, against the average {b}."
-    p1 = (f"its sample beats copying the nearest date ({a})" if a in HIGHER else
-          f"copying the nearest date is as good as its sample, or better ({a})" if neg(a) else
-          f"whether its sample beats copying the nearest date is {a}")
-    p2 = (f"the mean of its three networks' images beats a cloud-free average of the other dates ({b})" if b in HIGHER else
-          f"a cloud-free average of the other dates is as good as its image, or better ({b})" if neg(b) else
-          f"whether its image beats a cloud-free average of the other dates is {b}")
-    return f"Scored as images, {who} does not beat both simple rules: {p1}; {p2}."
+    """The headline from two parts: one image against the nearest date, the three networks' mean against a cloud-free
+    average of the other dates. "Beats both simple rules" only when both are higher, still with both sizes."""
+    p1, p2 = q1_part(one, Q1_X[0]), q1_part(avg, Q1_X[1])
+    if one["mean"]["verdict"] in HIGHER and avg["mean"]["verdict"] in HIGHER:
+        return f"Scored as images, {who} beats both simple rules: it {p1}, and {p2}." + SMOOTH
+    return f"Scored as images, {who} {p1}, and {p2}."
 
 
 def s_q2(c, who):
     """Q2, the gap fill only: what the location's other dates add over that day's radar alone, for the same model."""
     v, sp = c["mean"]["verdict"], span(c, "the gap-fill cells")
     if v in HIGHER:
-        h = f"For the optical gap, the location's other dates improve {who}'s image over that day's radar alone ({sp}, {v})."
+        h = (f"For the optical gap, the location's other dates, with its elevation and land cover, improve {who}'s image "
+             f"over that day's radar alone ({sp}, {v}).")
     elif v == "level":
-        h = f"For the optical gap, the location's other dates add nothing measurable over that day's radar alone ({sp})."
+        h = (f"For the optical gap, the location's other dates, with its elevation and land cover, add nothing measurable "
+             f"over that day's radar alone ({sp}).")
     elif v in LOWER:
-        h = f"For the optical gap, {who} does worse with the location's other dates than from that day's radar alone ({sp}, {v})."
+        h = (f"For the optical gap, {who} does worse with the location's other dates, with its elevation and land cover, "
+             f"than from that day's radar alone ({sp}, {v}).")
     else:
-        h = f"Whether the location's other dates improve {who}'s optical fill over that day's radar alone is {v} ({sp})."
+        h = (f"Whether the location's other dates, with its elevation and land cover, improve {who}'s optical fill over "
+             f"that day's radar alone is {v} ({sp}).")
     return seeded(h, c) + by_cell(c, c["mean"]["tasks"])
 
 
@@ -794,7 +799,8 @@ def s_q3(c, model, dates, who):
               f"{model['mean']['verdict']} (the model).")
     if dates is not None:
         lo, hi = dates["mean"]["ci95"]
-        h += f" What the other dates add to {who}: {dates['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {dates['mean']['verdict']} (the dates)."
+        h += (f" What the location's other dates, with its elevation and land cover, add to {who}: "
+              f"{dates['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {dates['mean']['verdict']} (the dates).")
     if v in HIGHER:
         h += SMOOTH
     return h + " The optical fill only; TerraMind-B reads no other date."
@@ -1004,30 +1010,24 @@ def cmd_selftest(a) -> int:
         return r
 
     both = {"m1": 0.2, "m1_avg3": 0.2}
-    case("Q1 both higher", both, "Q1", ["beats both simple rules", "is not called better images"])
-    NB = ["beats both simple rules", "Better than simple rules", "better than simple rules"]
-    case("Q1 only the first higher: the plain negative", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
-         ["does not beat both simple rules: its sample beats copying the nearest date", "a cloud-free average of the other dates is as good as its image, or better (level)"], NB)
+    case("Q1 both higher", both, "Q1", ["beats both simple rules: it beats copying the nearest date (Δ +0.2",
+                                        "and beats a cloud-free average", "is not called better images"])
+    NB = ["beats both simple rules"]
+    case("Q1 only the first higher", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
+         ["M1′ beats copying the nearest date (Δ +0.2", "and does not beat a cloud-free average of the other dates (Δ"], NB)
     case("Q1 only the second higher", {"m1": 0.0, "m1_avg3": 0.2}, "Q1",
-         ["copying the nearest date is as good as its sample, or better (level); the mean of its three networks' images beats"], NB)
+         ["M1′ does not beat copying the nearest date (Δ", "and beats a cloud-free average of the other dates (Δ +0.2"], NB)
     case("Q1 the first not resolved, the second higher", {"m1": 0.0, "m1_avg3": 0.2}, "Q1",
-         ["whether its sample beats copying the nearest date is not resolved; the mean of its three"], NB + ["as good as its sample"], noise={"m1": 3.0})
-    case("Q1 the second not resolved, the first higher", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
-         ["whether its image beats a cloud-free average of the other dates is not resolved"], NB + ["as good as its image"], noise={"m1_avg3": 3.0})
-    case("Q1_avg level: the negative sentence", {"m1_avg3": 0.0}, "Q1_avg", ["A cloud-free average of the other dates is as good as"])
-    case("Q1_avg lower: the negative sentence", {"m1_avg3": -0.2}, "Q1_avg", ["is as good as M1′'s image, or better", "is behind"])
-    case("Q1_avg higher", {"m1_avg3": 0.2}, "Q1_avg", ["beats a cloud-free average of the other dates", "no seed check"])
-    case("Q1_one higher", {"m1": 0.2}, "Q1_one", ["sample beats copying the nearest date"])
-    case("Q1_one lower", {"m1": -0.2}, "Q1_one", ["copying the nearest date does better than M1′'s sample"])
-    case("Q1 neither", {"m1": -0.2, "m1_avg3": -0.2}, "Q1", ["beats neither simple rule"], NB)
+         ["M1′ is not shown to beat copying the nearest date (Δ", "not resolved)"], NB, noise={"m1": 3.0})
+    case("Q1 neither", {"m1": -0.2, "m1_avg3": -0.2}, "Q1", ["does not beat copying", "and does not beat a cloud-free"], NB)
     case("Q1_avg says it has no seed check", {"m1_avg3": 0.2}, "Q1_avg", ["the interval covers locations only"])
     case("Q1_one seed-dependent", {"m1": 0.04}, "Q1_one", ["depends on the training seed (seeds -0.0"], sd=0.06)
     case("control: no spread, no seed dependence", {"m1": 0.04}, "Q1_one", [], ["depends on the training seed"])
-    case("Q2 higher (gap only)", {"m1": 0.2}, "Q2", ["improve M1′'s image over that day's radar alone", "over the gap-fill cells"])
+    case("Q2 higher (gap only)", {"m1": 0.2}, "Q2", ["with its elevation and land cover, improve M1′'s image over that day's radar alone", "over the gap-fill cells"])
     case("Q2 level", {}, "Q2", ["add nothing measurable over that day's radar alone"])
     case("reads the dates", {"m1": 0.2}, "Q2_reads", ["reads the location's other dates", "One network (seed 42)"])
     case("does not read the dates", {}, "Q2_reads", ["make no measurable difference"])
-    case("Q3 split", {"m1": 0.3, "m1_alone": 0.1}, "Q3", ["better than TerraMind-B does", "(the model)", "(the dates)",
+    case("Q3 split", {"m1": 0.3, "m1_alone": 0.1}, "Q3", ["better than TerraMind-B does", "(the model)", "with its elevation and land cover, add to M1′", "(the dates)",
                                                            "TerraMind-B reads no other date"], ["better in time"])
     case("Q3 lower", {"m1": -0.2, "m1_alone": -0.2}, "Q3", ["TerraMind-B from that day's radar fills an optical date better"])
     case("Q4 level", {}, "Q4", ["leaves M1′'s images in time level", "The base is one sample"])
@@ -1039,6 +1039,26 @@ def cmd_selftest(a) -> int:
     r = case("floor", {"base": {"left_out:S1GRD": -0.45}}, "Q1_one", ["over the 7 cells the base can do"])
     if "left_out:S1GRD" not in r["not_counting"]:
         fails.append("floor: not_counting")
+    # Q1's headline for all 81 pairs of verdicts, against a table of its own (not the script's HIGHER/LOWER)
+    WORD = {"ahead": "beats", "higher, by an amount not resolved against the margin": "beats",
+            "higher, by less than the margin": "beats", "level": "does not beat", "lower, by less than the margin": "does not beat",
+            "lower, by an amount not resolved against the margin": "does not beat", "behind": "does not beat",
+            "not resolved": "is not shown to beat", "seed-dependent": "is not shown to beat"}
+    bad81 = []
+    for i, va in enumerate(WORD):
+        for j, vb in enumerate(WORD):
+            mk = lambda v, d: {"mean": {"verdict": v, "delta": d, "ci95": [d - 0.01, d + 0.01]}}  # noqa: E731
+            h = s_q1(mk(va, 0.011 * (i + 1)), mk(vb, -0.007 * (j + 1)), "M1′")
+            both_hi = WORD[va] == "beats" and WORD[vb] == "beats"
+            want = [f"{WORD[va]} copying the nearest date (Δ {0.011 * (i + 1):+.3f} ", f", {va})",
+                    f"and {WORD[vb]} a cloud-free average of the other dates (Δ {-0.007 * (j + 1):+.3f} ", f", {vb})."]
+            ok = all(w in h for w in want) and (("beats both simple rules" in h) == both_hi) and "neither" not in h \
+                and "as good as" not in h
+            if not ok:
+                bad81.append((va, vb, h))
+    cases.append({"case": "Q1's headline on all 81 pairs of verdicts", "ok": not bad81, "sentence": str(bad81[:2])})
+    if bad81:
+        fails.append(f"81 pairs: {len(bad81)} wrong")
     r1 = read_all(GROUPS_T, score=planted_scores({}, sd=0.0), R=R)
     ok = bool(r1["part2_runs"])
     cases.append({"case": "part 2 runs on a level (resolved) reading", "ok": ok})
