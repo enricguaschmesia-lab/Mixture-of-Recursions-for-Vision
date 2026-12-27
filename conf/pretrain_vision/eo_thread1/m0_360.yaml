@@ -1,0 +1,11 @@
+# @package _global_
+#
+# Paper C Thread 1, C16.4 (written 2026-12-27): arm M0 at the 393M shape, M1_360's stage with replay only. Differs from
+# m1_360 in exactly thread1.train_tasks, as m0 differs from m1; and from m0 exactly as m1_360 differs from m1 (the shape
+# and the init). Guard: /data/enric/rcp_n6/c16/c164/check_configs.py.
+defaults:
+  - m1_360
+  - _self_
+
+thread1:
+  train_tasks: false

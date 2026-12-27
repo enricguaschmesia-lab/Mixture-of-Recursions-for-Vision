@@ -1,0 +1,29 @@
+# @package _global_
+#
+# Paper C Thread 1, C16.4 (docs/plans/paper_c_c16_scaling.md, C16.4; written 2026-12-27): arm M1 at the 393M shape.
+# M1 (eo_thread1/m1) from N6-360's stable save, checkpoint-20720, extended to the compact map layout (85,680 ids,
+# extend_checkpoint.py --layout map_c), with BEN's 21 rows reset. M1''s recipe (C1.3's R: 6 task slots, 3,067 updates at
+# seed 42, ...) is passed on the command line by the kit's job script, as at 152M.
+#
+# ┌── THE DIFF FROM ITS 152M PARENT (eo_thread1/m1), IN FULL ───────────────────────────────────────────────────┐
+# │   model_config (but vocab_size)   576/29/9/3/1536 -> 960/32/15/5/2560 (T360's; N6-360's)                    │
+# │   pretrain_init.conversion        .../b10cltrxnct_n6_ext_map_c_ckpt20720                                    │
+# │                                   -> .../b360trxnct_n6_ext_map_c_ckpt20720                                  │
+# │ Nothing else: the mixture, the tasks and their exposures, LR, schedule, saves, evals, bf16, loss per        │
+# │ micro-batch, and the replay. N6-360's temporal_data.json is byte-equal to N6's (sha256 c2d640e9..., read on │
+# │ lts4 27 Dec), so thread1.replay.record stays N6's; N6-360's stable save is 28 epochs of 740 steps, as N6's, │
+# │ so replay.first_epoch stays 28.                                                                             │
+# │ Guard: /data/enric/rcp_n6/c16/c164/check_configs.py (composed, against the parent, with controls).          │
+# └─────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - m1
+  - _self_
+
+model_config:
+  hidden_size: 960
+  intermediate_size: 2560
+  num_hidden_layers: 32
+  num_attention_heads: 15
+  num_key_value_heads: 5
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/paper_c/base/b360trxnct_n6_ext_map_c_ckpt20720
