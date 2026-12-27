@@ -31,7 +31,7 @@ Commands:
     mor    tmgen --sample K                   GPU: TerraMind-B from tokens on the gap fill's rows (seed base 1000 + 100 K)
     mor    score [--conds ...]                CPU: per scene errors in physical units
     mor    gate-scorer                        CPU, G5
-    any    gate-source                        CPU, G4: the swapped context must lose
+    any    gate-source                        CPU, G4 (a reading, never a stop): does another location's context lose?
     any    read [--part 1|2]                  CPU: the rule's questions and sentences
     any    selftest                           CPU: every sentence on planted numbers
 G2 (the cache with lattice positions, and its control) runs inside every `gen`, on each cell's first batch.
@@ -72,15 +72,17 @@ DATED = [c for c in CELLS if c not in GAP]
 CLEAR = (0, 1, 2)          # cloud_mask's land, water, snow (the orchestrator's check, time_baselines_256.py)
 # derived conditions: a pixel mean of decoded images (score); "the average of three networks" decides, one network's
 # three samples stand beside
-AVG = {"m1_avg3": ["m1_s42_time_k0", "m1_s43_time_k0", "m1_s44_time_k0"],
+# each network draws its own random numbers: seed 42 at sample 0, 43 at 1, 44 at 2 (c-consistency, 27 Dec: at one
+# index two networks share 29-51% of their tokens)
+AVG = {"m1_avg3": ["m1_s42_time_k0", "m1_s43_time_k1", "m1_s44_time_k2"],
        "m1s42_avg3": ["m1_s42_time_k0", "m1_s42_time_k1", "m1_s42_time_k2"],
-       "eh_avg3": ["eh_s42_time_k0", "eh_s43_time_k0", "eh_s44_time_k0"]}
-PART1 = {"m1": ["m1_s42_time_k0", "m1_s43_time_k0", "m1_s44_time_k0"], "m1_avg3": ["m1_avg3"],
+       "eh_avg3": ["eh_s42_time_k0", "eh_s43_time_k1", "eh_s44_time_k2"]}
+PART1 = {"m1": ["m1_s42_time_k0", "m1_s43_time_k1", "m1_s44_time_k2"], "m1_avg3": ["m1_avg3"],
          "m1s42": ["m1_s42_time_k0", "m1_s42_time_k1", "m1_s42_time_k2"], "m1s42_avg3": ["m1s42_avg3"],
-         "m1s42_k0": ["m1_s42_time_k0"], "m1_alone": ["m1_s42_alone_k0", "m1_s43_alone_k0", "m1_s44_alone_k0"],
+         "m1s42_k0": ["m1_s42_time_k0"], "m1_alone": ["m1_s42_alone_k0", "m1_s43_alone_k1", "m1_s44_alone_k2"],
          "base": ["base_time_k0"], "base_alone": ["base_alone_k0"], "swap": ["m1_s42_swap_k0"],
          "tmb": ["tmb_k0", "tmb_k1", "tmb_k2"]}
-PART2 = {"eh": ["eh_s42_time_k0", "eh_s43_time_k0", "eh_s44_time_k0"], "eh_avg3": ["eh_avg3"]}
+PART2 = {"eh": ["eh_s42_time_k0", "eh_s43_time_k1", "eh_s44_time_k2"], "eh_avg3": ["eh_avg3"]}
 RULES = ("nearest", "meanclr", "nearest_raw", "mean_raw", "meanclr_raw")
 BASELINES = RULES
 LABEL = {"m1": "M1′", "eh": "E-half", "base": "the base"}
@@ -485,6 +487,7 @@ def cmd_clouds(a) -> int:
 
 # ====================================================================================== score (mor, CPU)
 RULE_CONDS = ("top", "wrong") + RULES
+CLEAR2 = ("top", "wrong", "nearest", "m1_s42_time_k0", "m1_s43_time_k1", "m1_s44_time_k2")
 
 
 def raw_all(mod: str):
@@ -589,6 +592,26 @@ def cmd_score(a) -> int:
             f.parent.mkdir(parents=True, exist_ok=True)
             np.save(f.with_suffix(".tmp.npy"), m); os.replace(f.with_suffix(".tmp.npy"), f)
             print(f"{now()} scored {cond} {cell}", flush=True)
+        if T_ == "S1GRD":
+            continue
+        # beside Q1's first comparison: only the pixels clear at t and in the nearest date (CLEAR2)
+        near = np.asarray(rows_doc()["cells"][cell]["nearest"])
+        clear = np.load(OUT / "clouds.npz")["clear"]
+        for cond in CLEAR2:
+            f = OUT / "score_clear2" / cond / f"{cell}.npy"
+            if f.exists():
+                continue
+            pr = predictions(cell, cond)
+            if pr is None:
+                continue
+            def ref(i):
+                r = np.array(raw[i, t[i]], dtype=np.float64)
+                r[:, ~(clear[i, t[i]] & clear[i, near[i]])] = np.nan
+                return r
+            m = np.stack([scene_err(pr(i), ref(i)) for i in range(N_LOC)])
+            f.parent.mkdir(parents=True, exist_ok=True)
+            np.save(f.with_suffix(".tmp.npy"), m); os.replace(f.with_suffix(".tmp.npy"), f)
+            print(f"{now()} scored {cond} {cell} on pixels clear at both dates", flush=True)
     return 0
 
 
@@ -833,8 +856,8 @@ def users(S: dict, who: str = "m1", avg: str = "m1_avg3") -> dict:
         g = T_["g"]
         row = {k: mae(g[k]) for k in (who, avg, "nearest", "meanclr", "nearest_raw", "mean_raw", "meanclr_raw") if k in g}
         row["decoded truth"] = mae(T_["ceil"])
-        row["cannot be won with these tokens"] = [k for k in ("nearest_raw", "mean_raw", "meanclr_raw") if k in row
-                                                  and row["decoded truth"] >= row[k]]
+        rules = ("nearest_raw", "mean_raw") if p.endswith("S1GRD") else ("nearest_raw", "mean_raw", "meanclr_raw")
+        row["cannot be won with these tokens"] = [k for k in rules if k in row and row["decoded truth"] >= row[k]]
         out[p] = row
     return out
 
@@ -875,10 +898,31 @@ def read_core(S: dict, who: str = "m1", base: str = "base", avg: str = "m1_avg3"
     if q2:
         q2["sentence"] = s_q2(q2, lab)
     res["Q2"] = q2 or {"missing": True}
-    rd = cmp(f"{who}s42_k0" if who == "m1" else who, "swap", dated)
+    real = f"{who}s42_k0" if who == "m1" else who
+    rd = cmp(real, "swap", dated)
     if rd:
         rd["sentence"] = s_reads(rd, lab)
     res["Q2_reads"] = rd or {"missing": True}
+    gs = cmp(real, "swap", gap)          # beside Q2 on the gap fill: the elevation the same, the dates and land cover not
+    if gs:
+        lo, hi = gs["mean"]["ci95"]
+        gs["sentence"] = (f"Beside, on the optical gap with its elevation the same: its own dates and land cover against "
+                          f"another location's, Δ {gs['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {gs['mean']['verdict']} "
+                          f"(one network, seed 42, one sample).")
+        if q2:
+            q2["sentence"] += " " + gs["sentence"]
+    res["Q2_gap_swap"] = gs or {"missing": True}
+    g4 = cmp(real, "swap", CELLS)        # G4, a reading (27 Dec): does the model read the location's dates at all?
+    if g4:
+        lo, hi = g4["mean"]["ci95"]
+        g4["reads"] = bool(lo > 0)
+        g4["sentence"] = ("" if g4["reads"] else
+                          f" With another location's dates in place of its own its images are not worse over the eight "
+                          f"cells (Δ {g4['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {g4['mean']['verdict']}; one network, "
+                          f"one sample): it is not shown to read the location's dates.")
+        if "sentence" in res["Q1"]:
+            res["Q1"]["sentence"] += g4["sentence"]
+    res["G4"] = g4 or {"missing": True}
     q3, q3m = cmp(who, "tmb", gap), cmp(f"{who}_alone", "tmb", gap)
     if q3:
         q3["sentence"] = s_q3(q3, q3m, q2, lab)
@@ -895,9 +939,33 @@ def read_core(S: dict, who: str = "m1", base: str = "base", avg: str = "m1_avg3"
 QS = ("Q1_one", "Q1_avg", "Q2", "Q3", "Q4")
 
 
-def read_all(groups: dict, score=None, R=None) -> dict:
+def s_clear2(full, c2, who) -> str:
+    """Beside Q1's first comparison, on the optical cells: the same pairs on the pixels clear at t and in the nearest
+    date. A lead on all pixels that is not there on these is said to be explained by clouds in that date."""
+    lo, hi = c2["mean"]["ci95"]
+    sz = f"Δ {c2['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {c2['mean']['verdict']}"
+    if full["mean"]["verdict"] in HIGHER and c2["mean"]["verdict"] not in HIGHER:
+        return (f"On the pixels clear at both dates the lead over the nearest date is not there ({sz}): clouds in that "
+                f"date explain it.")
+    if full["mean"]["verdict"] in HIGHER:
+        return f"On the pixels clear at both dates the lead of {who}'s sample over the nearest date stays ({sz})."
+    return f"On the pixels clear at both dates, {who}'s sample against the nearest date: {sz}."
+
+
+def read_all(groups: dict, score=None, R=None, score_clear2=None) -> dict:
     S = load(groups, "decides", R=R, score=score)
     res = read_core(S)
+    opt = [p for p in res["counting"] if not p.endswith("S1GRD")]
+    ld2 = score_clear2 or (lambda c, cell: np.load(OUT / ("score" if cell.endswith("S1GRD") else "score_clear2") / c
+                                                   / f"{cell}.npy"))
+    try:
+        S2 = load({"m1": groups["m1"], "nearest": ["nearest"]}, "decides", R=R, score=ld2)
+        if opt and all("m1" in S2[p]["g"] and "nearest" in S2[p]["g"] for p in opt):
+            full, c2 = OG.compare(S, "m1", "nearest", opt), OG.compare(S2, "m1", "nearest", opt)
+            res["Q1_clear2"] = {"all_pixels": full, "clear_at_both": c2, "sentence": s_clear2(full, c2, LABEL["m1"])}
+    except FileNotFoundError:
+        pass
+    res.setdefault("Q1_clear2", {"missing": True})
     res["part2_runs"] = any(res[q].get("mean", {}).get("verdict", "not resolved") != "not resolved" for q in QS)
     bes, cnt = {}, res["counting"]
     have = lambda g: all(g in S[p]["g"] for p in cnt)  # noqa: E731
@@ -947,14 +1015,20 @@ def cmd_read(a) -> int:
 
 
 def cmd_gate_source(a) -> int:
-    """G4: M1' s42 with every other date's images from another location must lose to the real one: the mean skill
-    difference over all eight cells, with its interval wholly below 0."""
+    """G4, a reading since 27 Dec (it no longer stops the queue; G1 proves the path against stored values): M1' s42 with
+    every other date's images from another location, against the real one, over all eight cells. "reads" when the real
+    one's lead has its interval wholly above 0; otherwise the log says so and Q1's headline carries it."""
     groups = {"swap": ["m1_s42_swap_k0"], "real": ["m1_s42_time_k0"]}
     S = load(groups, "decides")
-    c = OG.compare(S, "swap", "real", CELLS)
-    res = {"ok": bool(c["mean"]["ci95"][1] < 0), "mean": c["mean"], "tasks": c["tasks"], "code_sha256": sha(HERE), "made": now()}
-    dump(OUT / "gate_source.json", res); print(res["ok"], res["mean"])
-    return 0 if res["ok"] else 1
+    c = OG.compare(S, "real", "swap", CELLS)
+    reads = bool(c["mean"]["ci95"][0] > 0)
+    res = {"reads": reads, "mean": c["mean"], "tasks": c["tasks"], "code_sha256": sha(HERE), "made": now(),
+           "note": "a reading, not a stop" + ("" if reads else ": another location's dates do as well as its own; "
+                                                               "Q1's headline will say so")}
+    dump(OUT / "gate_source.json", res)
+    print(("G4: reads the location's dates" if reads else "G4: NOT SHOWN TO READ THE LOCATION'S DATES (the queue goes on)"),
+          res["mean"])
+    return 0
 
 
 # ====================================================================================== self-test (CPU)
@@ -974,7 +1048,7 @@ def planted_scores(delta: dict, sd: float = 0.02, top: float = 0.3, noise: dict 
         elif c == "wrong":
             x = 1.6 * e
         else:
-            if c in ("tmb_k0", "tmb_k1", "tmb_k2", "m1_s42_alone_k0", "m1_s43_alone_k0", "m1_s44_alone_k0", "base_alone_k0") \
+            if c in ("tmb_k0", "tmb_k1", "tmb_k2", "m1_s42_alone_k0", "m1_s43_alone_k1", "m1_s44_alone_k2", "base_alone_k0") \
                     and cell not in GAP:
                 raise FileNotFoundError(c)
             g = next((g for g, ms in GROUPS_T.items() if c in ms and g not in ("m1s42", "m1s42_k0")), c)
@@ -1000,8 +1074,9 @@ def cmd_selftest(a) -> int:
     cases, fails = [], []
     R = planted_rows()
 
-    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3, noise=None):
-        r = read_all(GROUPS_T, score=planted_scores(delta, sd=sd, top=top, noise=noise), R=R)
+    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3, noise=None, delta2=None):
+        sc = planted_scores(delta, sd=sd, top=top, noise=noise)
+        r = read_all(GROUPS_T, score=sc, R=R, score_clear2=planted_scores(delta2) if delta2 is not None else sc)
         s = r[key].get("sentence", "") if key != "users" else r["users_sentence"]
         ok = all(x in s for x in must) and not any(x in s for x in must_not)
         cases.append({"case": name, "key": key, "sentence": s, "ok": ok})
@@ -1020,6 +1095,15 @@ def cmd_selftest(a) -> int:
     case("Q1 the first not resolved, the second higher", {"m1": 0.0, "m1_avg3": 0.2}, "Q1",
          ["M1′ is not shown to beat copying the nearest date (Δ", "not resolved)"], NB, noise={"m1": 3.0})
     case("Q1 neither", {"m1": -0.2, "m1_avg3": -0.2}, "Q1", ["does not beat copying", "and does not beat a cloud-free"], NB)
+    case("G4 as a reading: reads the dates, nothing added", {"m1": 0.2, "m1_avg3": 0.2}, "Q1", ["beats both"],
+         ["not shown to read"])
+    case("G4 as a reading: does not read the dates, said in Q1", {"m1": 0.2, "m1_avg3": 0.2, "swap": 0.2}, "Q1",
+         ["it is not shown to read the location's dates", "over the eight cells"])
+    case("Q2 carries the gap swap beside", {"m1": 0.2}, "Q2", ["with its elevation the same", "(one network, seed 42, one sample)"])
+    case("clear pixels: the lead goes, clouds explain it", {"m1": 0.2}, "Q1_clear2",
+         ["is not there", "clouds in that date explain it"], delta2={})
+    case("clear pixels: the lead stays", {"m1": 0.2}, "Q1_clear2", ["stays"], ["clouds"], delta2={"m1": 0.2})
+    case("clear pixels: no lead to explain", {}, "Q1_clear2", ["against the nearest date: Δ"], ["clouds", "stays"], delta2={})
     case("Q1_avg says it has no seed check", {"m1_avg3": 0.2}, "Q1_avg", ["the interval covers locations only"])
     case("Q1_one seed-dependent", {"m1": 0.04}, "Q1_one", ["depends on the training seed (seeds -0.0"], sd=0.06)
     case("control: no spread, no seed dependence", {"m1": 0.04}, "Q1_one", [], ["depends on the training seed"])
