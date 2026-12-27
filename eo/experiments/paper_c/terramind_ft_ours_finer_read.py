@@ -26,7 +26,7 @@ BAR, SAVES, SEEDS = S.BAR, ("score", "loss"), (42, 43)
 SAVE = {"score": "best-scoring", "loss": "lowest-loss"}
 O_AT = S.BASE / "same" / "a100"
 O_RUN, NF_OLD, T_OLD, N_OLD = "ours_pretrained_lr0.0001_s{}", F.NAMES["NF"], "mm5b_rebuilt_all_upernet_lr0.0001_fixed_s{}", S.STORED
-FAIL = "the read is invalid: "
+FAIL, FINER = "the read is invalid: ", "what finer tokens give our network"
 
 
 # -------------------------------------------------------------------------------------------------------- the words
@@ -38,7 +38,8 @@ NETS = {"higher": "With finer tokens TerraMind-B, reading the image rebuilt from
         "lower": "With finer tokens our network, reading the tokens themselves, scores higher at L3 than TerraMind-B reading the image rebuilt from them",
         "within the bar": "With finer tokens the two networks score within 3 points of each other at L3, TerraMind-B reading the image rebuilt from them and our network the tokens themselves",
         "not found": "With finer tokens we did not find a difference between the two networks at L3, TerraMind-B reading the image rebuilt from them and our network the tokens themselves, and one of 3 points or more is not ruled out"}
-IMAGE = "On the normal tokens TerraMind-B read the rebuilt image {:.1f} points lower than the tokens themselves ({:.1f} against {:.1f}), so the image may cost it something here too"
+IMAGE = {True: "On the normal tokens, at the same save and on the TITAN V, TerraMind-B read the rebuilt image {:.1f} points lower than the tokens themselves ({:.1f} against {:.1f}, [{:.1f}, {:.1f}]), so the image may cost it something here too",
+         False: "On the normal tokens, at the same save and on the TITAN V, we did not find that the rebuilt image costs TerraMind-B points against the tokens themselves ({1:.1f} against {2:.1f}, [{3:.1f}, {4:.1f}])"}
 CROSS = " (TerraMind-B on the TITAN V, ours on A100s)"
 E4 = "Our own decoder gained 0.6 points from the same tokens. That test differed in our way of training and writing, in seeing a quarter of the crop, and in the map's scale. The smaller view did not explain it for a U-Net; the other two are not separated"
 OFF = "no finding (the interval is off 0, but within a seed gap)"
@@ -60,22 +61,37 @@ def points(c: dict) -> str:
     return f"{c['difference']:.1f} [{c['ci'][0]:.1f}, {c['ci'][1]:.1f}]"
 
 
+def apart(c: dict) -> bool:
+    """One of the two networks has seeds that lie 3 points or more apart, the largest against the smallest, also with three."""
+    return any(max(x) - min(x) >= BAR for x in c["seeds"])
+
+
+def image_words(c: dict) -> str:
+    """c: TerraMind-B on the normal tokens' rebuilt image minus on the tokens themselves, at one save."""
+    return IMAGE[c["ci"][1] < 0].format(-c["difference"], c["terramind"], c["ours"], *c["ci"])
+
+
 def used(costs: list) -> tuple:
     """costs: per seed, L3 on the selection crops as trained minus with another crop's finer blocks. (Does it use them, the words for it.)"""
-    m = float(np.mean(costs))
-    seeds = "seed by seed " + " and ".join(f"{x:.1f}" for x in costs)
-    return m >= BAR, f"{m:.1f} points lower at L3 on the selection crops ({seeds})"
+    m, each = float(np.mean(costs)), "seed by seed " + " and ".join(f"{x:.1f}" for x in costs)
+    where = "at L3 on the selection crops"
+    return m >= BAR, f"nothing {where} ({m:.1f} points, {each})" if m <= 0 else f"{'' if m >= BAR else 'only '}{m:.1f} points {where} ({each})"
 
 
-def use_words(c: dict, costs: list) -> str:
-    yes, size = used(costs)
+def credit(c: dict, costs: list, finer: dict | None = None) -> str:
+    """Does the network use the finer tokens? This was checked at the best-scoring save alone, so it is said once, beside both saves' sentences.
+    c = OF - O at that save; finer = OF - OR there, once OR has run."""
+    yes, cost = used(costs)
+    cost = f"at the best-scoring save, where this was checked, another crop's in their place cost it {cost}"
     if yes:
-        return f"The network does use the finer tokens: with another crop's in their place it reads {size}"
+        return f"The network does use the finer tokens: {cost}"
     if c["ci"][0] > 0:
-        return f"The gain is not credited to the finer tokens: with another crop's in their place the network reads only {size}"
+        if finer and S.size(finer) == "higher":
+            return f"The arm with finer tokens scores higher than the one of the same length without them, yet {cost}, so we do not credit the gain to what they show of this crop"
+        return f"The gain is not credited to the finer tokens: {cost}"
     if c["ci"][1] < 0:
-        return f"The network hardly uses the finer tokens: with another crop's in their place it reads only {size}"
-    return f"This comes from a network that does not use the finer tokens: with another crop's in their place it reads only {size}"
+        return f"The network hardly uses the finer tokens: {cost}"
+    return f"The network hardly uses the finer tokens, so a missing gain does not say that they hold nothing more: {cost}"
 
 
 def clears(c: dict) -> bool:
@@ -97,25 +113,31 @@ def split(whole: dict, longer: dict, finer: dict) -> str:
     return head + ": " + say[known(a), known(b)]
 
 
-def gain(c: dict, costs: list, longer: dict | None = None, finer: dict | None = None) -> str:
+def gain(c: dict, longer: dict | None = None, finer: dict | None = None) -> str:
     """OF - O at L3, one save. longer = OR - O and finer = OF - OR, once OR has run."""
     (lo, hi), w = c["ci"], S.size(c)
     head, _, short = w.partition(", but ")
     if lo <= 0 <= hi:
-        apart = any(max(x) - min(x) >= BAR for x in c["seeds"])
-        text = GAIN["none"].format("" if hi < BAR and not apart else "not ")
+        text = GAIN["none"].format("" if hi < BAR and not apart(c) else "not ")
     else:
         text = cut(GAIN[head], short)
-    if longer and w == "higher":
-        text += ". " + split(c, longer, finer)
-    else:
-        text += LONGER
-    return text + ". " + use_words(c, costs) + (". " + E4 if w == "higher" else "")
+    return text + (". " + split(c, longer, finer) if longer and w == "higher" else LONGER)
+
+
+def with_or(D: dict) -> dict:
+    return {"longer": D["OR - O"]["miou3"], "finer": D["OF - OR"]["miou3"]} if "OR - O" in D else {}
+
+
+def finer_words(a: dict, b: dict, costs: list) -> str:
+    """OF - O over both saves. a, b: each save's differences, the best-scoring one first."""
+    t = S.both(*(gain(D["OF - O"]["miou3"], **with_or(D)) for D in (a, b))) + ". " + credit(a["OF - O"]["miou3"], costs, with_or(a).get("finer"))
+    return t + (". " + E4 if "higher" in [S.size(D["OF - O"]["miou3"]) for D in (a, b)] else "")
 
 
 def nets(c: dict, image: str, titan: bool = False) -> str:
-    """NF - OF at L3, one save."""
+    """NF - OF at L3, one save. S.size asks the mean gap over a network's pairs of seeds to stay under 3 points; "within 3 points" also asks it of the outer two."""
     head, _, short = S.size(c).partition(", but ")
+    head = "not found" if head == "within the bar" and apart(c) else head
     text = cut(NETS[head], short) + (CROSS if titan else "")
     return text + (". " + image if head == "lower" else "")
 
@@ -132,11 +154,9 @@ def together(pair: str, c3: dict, agree: dict, RD, titan: bool = False) -> str:
     return f"{first} {SCORES[acc].format(other)}, {'and' if up[0] == up[1] else 'while'} {levels} {FITS[fit]}" + (CROSS if titan and pair == "NF - OF" else "")
 
 
-def one_save(D: dict, costs: list, image: str, con: dict, RD, AW, titan: bool = False) -> dict:
+def one_save(D: dict, image: str, con: dict, RD, AW, titan: bool = False) -> dict:
     """D: pair -> measure -> compare's difference; con: pair -> (difference, wrong pixels). The words at one save."""
-    a, b = D["OF - O"], D["NF - OF"]
-    more = {"longer": D["OR - O"]["miou3"], "finer": D["OF - OR"]["miou3"]} if "OR - O" in D else {}
-    w = {"what finer tokens give our network": gain(a["miou3"], costs, **more), "the two networks with finer tokens": nets(b["miou3"], image, titan)}
+    w = {FINER: gain(D["OF - O"]["miou3"], **with_or(D)), "the two networks with finer tokens": nets(D["NF - OF"]["miou3"], image, titan)}
     for p, title in (("OF - O", "finer against normal tokens"), ("NF - OF", "TerraMind-B against ours, both finer")):
         w[f"accuracy and consistency, {title}"] = together(p, D[p]["miou3"], D[p]["agree"], RD, titan)
         w[f"contradictions where L3 is wrong, {title}"] = contradict(p, *con[p], AW, titan)
@@ -228,11 +248,9 @@ def cmd_read(a) -> int:
         return RD.stats(RD.load(f"{n}@{sv}", way), W)
     pairs = {"OF - O": ("OF", "O"), "NF - OF": ("NF", "OF")} | ({"OR - O": ("OR", "O"), "OF - OR": ("OF", "OR")} if a.with_or else {})
     costs, use = costs_of(A["OF"][0], a.stand_in)
-    old = {k: [stats(n.format(s), "score", S.BASE)["miou3"][0] for s in (42, 43, 44)] for k, n in (("T", T_OLD), ("N", N_OLD))}
-    t, n0 = (float(np.mean(old[k])) for k in ("T", "N"))
-    if (round(t, 1), round(n0, 1)) != (32.4, 34.3):
-        raise SystemExit(FAIL + f"TerraMind-B on the normal tokens does not read as stored: {t:.2f}, {n0:.2f}")
-    image, out = IMAGE.format(n0 - t, t, n0), {}
+    image, out = {sv: RD.compare(*(RD.mean([stats(n.format(s), sv, S.BASE) for s in (42, 43, 44)]) for n in (T_OLD, N_OLD)), "miou3") for sv in SAVES}, {}
+    if [round(image[sv][k], 1) for sv in SAVES for k in ("terramind", "ours")] != [32.4, 34.3, 29.9, 30.5]:
+        raise SystemExit(FAIL + f"TerraMind-B on the normal tokens does not read as stored: {image}")
 
     def contradictions(first: str, second: str, sv: str) -> tuple:
         z = {k: [np.load(S.OUT / "among_wrong" / f"{k}__{n}@{sv}.npz") for n in A[k][0] if int(n[-2:]) in SEEDS] for k in (first, second)}
@@ -251,10 +269,11 @@ def cmd_read(a) -> int:
         con = {p: contradictions(*pairs[p], sv) for p in ("OF - O", "NF - OF")}
         old_nf, old_t = (RD.mean([stats(x.format(s), sv, S.BASE) for s in (42, 43, 44)]) for x in (NF_OLD, T_OLD))
         beside = {"NF on the TITAN V, three seeds, minus OF": {q: RD.compare(old_nf, m["OF"], q) for q in S.KEYS}, "TerraMind-B's own gain, finer image minus normal image, TITAN V": {q: RD.compare(old_nf, old_t, q) for q in S.KEYS}}
-        out[sv] = {"words": one_save(D, costs, image, con, RD, AW, a.nf_missing), "differences": D | beside, "contradictions": {p: x[0] for p, x in con.items()}, "another_crop_share": wrong,
+        out[sv] = {"words": one_save(D, image_words(image[sv]), con, RD, AW, a.nf_missing), "the image on normal tokens": image[sv], "differences": D | beside, "contradictions": {p: x[0] for p, x in con.items()}, "another_crop_share": wrong,
                    "seeds": {k: {q: v[q]["seeds"] for q in S.KEYS} for k, v in (m | {"NF, TITAN V": old_nf}).items()},
                    "free": {w: {k: {q: x["seeds"] for q, x in RD.mean([stats(n, sv, f, w) for n in ns]).items() if q in S.KEYS} for k, (ns, f) in A.items()} for w in ("tree", "path")}}
     words = {k: S.both(x, out["loss"]["words"][k]) for k, x in out["score"]["words"].items()}
+    words[FINER] = finer_words(*(out[sv]["differences"] for sv in SAVES), costs)
     if len(A["OF"][0]) > 2:
         words["seeds"] = "The scores of our network with finer tokens use three seeds, the contradictions two (42 and 43)"
     first = S.size(out["score"]["differences"]["OF - O"]["miou3"]) == "higher"
@@ -288,30 +307,37 @@ def cmd_test(a) -> int:
     def c(d, lo, hi, seeds=((30.0, 31.0), (30.0, 31.0))):
         gap = max(RD.seed_gap(list(x)) for x in seeds)
         return {"terramind": 30.0 + d, "ours": 30.0, "seeds": [list(x) for x in seeds], "difference": d, "ci": [lo, hi], "largest_seed_gap": gap, "over_gaps": abs(d) > gap}
-    ok, eps, use, idle = {}, 1e-9, [5.0, 4.0], [1.0, 2.0]
+    ok, eps, use, idle, idler = {}, 1e-9, [5.0, 4.0], [1.0, 2.0], [-0.5, 0.1]
     far, wide = ((30.0, 33.0), (30.0, 31.0)), ((30.0, 34.0), (30.0, 31.0))
     none, up, down = GAIN["none"], GAIN["higher"], GAIN["lower"]
     note = lambda t: t.split(", but ")[1].split(": not a finding")[0] if ", but " in t else None
-    g = lambda x, u=use, **k: gain(x, u, **k)
+    g = gain
     # --- OF - O: every row of the table, both sides of every limit, unrounded
-    ok["gain: clears the bar"] = g(c(5, 3.5, 6)).startswith(up + LONGER) and note(g(c(5, 3.5, 6)).split(".")[0]) is None
+    ok["gain: clears the bar"] = g(c(5, 3.5, 6)) == up + LONGER
     ok["gain: 3 points exactly clears, a hair less does not"] = [S.size(c(3.0, 1, 5)), S.size(c(3 - eps, 1, 5))] == ["higher", "higher, but under 3 points: not a finding"]
     ok["gain: at a seed gap exactly it does not clear"] = [S.size(c(4.0, 1, 5, wide)), S.size(c(4 + eps, 1, 5, wide))] == ["higher, but within a seed gap: not a finding", "higher"]
     ok["gain: short of both"] = note(g(c(1, 0.5, 2, ((30.0, 32.0), (30.0, 31.0))))) == "under 3 points and within a seed gap"
-    ok["none: a gain of 3 ruled out only below 3"] = [g(c(1, -1, x)).startswith(none.format(y) + LONGER) for x, y in ((3 - eps, ""), (3.0, "not "))] == [True, True]
+    ok["none: a gain of 3 ruled out only below 3"] = [g(c(1, -1, x)) == none.format(y) + LONGER for x, y in ((3 - eps, ""), (3.0, "not "))] == [True, True]
     ok["none: seeds 3 points apart leave it open"] = [g(c(1, -1, 2, x)).startswith(none.format(y)) for x, y in ((((30.0, 33 - eps), (30.0, 31.0)), ""), (far, "not "), (((30.0, 31.0), (30.0, 33.0)), "not "))] == [True] * 3
     ok["none: three seeds, the outer two count"] = g(c(1, -1, 2, ((30.0, 31.5, 33.0), (30.0, 31.0)))).startswith(none.format("not "))
     ok["none: an end at 0 is still none"] = g(c(1, 0.0, 2)).startswith(none.format("")) and not g(c(1, eps, 2)).startswith(none.format(""))
     ok["lower: with and without its note"] = g(c(-5, -6, -4)).startswith(down + LONGER) and note(g(c(-1.5, -2, -1))) == "under 3 points"
     texts = [g(x) for x in (c(5, 3.5, 6), c(2, 1, 3), c(1, -1, 2), c(1, -1, 4), c(-5, -6, -4), c(-1.5, -2, -1))]
     ok["every one carries the bracket on the longer input"] = all(LONGER in t for t in texts) and len(set(texts)) == 6
-    ok["our earlier test is named only where the bar is cleared"] = [E4 in t for t in texts] == [True] + [False] * 5
+    F1 = lambda x, y=None, u=use, **k: finer_words(*({"OF - O": {"miou3": z}} | ({"OR - O": {"miou3": k["longer"]}, "OF - OR": {"miou3": k["finer"]}} if k else {}) for z in (x, y or x)), u)
+    clear, null = c(5, 3.5, 6), c(1, -1, 2)
+    ok["our earlier test is named once, and only where a save clears the bar"] = [F1(x, y).count(E4) for x, y in ((clear, clear), (clear, null), (null, clear), (null, null), (c(2, 1, 3), c(-5, -6, -4)))] == [1, 1, 1, 0, 0]
     # --- does it use the finer tokens
     ok["use: 3 points exactly is use, a hair less is not"] = [used([3.0, 3.0])[0], used([3 - eps, 3 - eps])[0], used([5.0, 1.0])[0], used([5.0, 0.9])[0]] == [True, False, True, False]
-    ok["use: no gain is credited, a null is said to come from no use"] = "not credited to the finer tokens" in g(c(5, 3.5, 6), idle) and "comes from a network that does not use" in g(c(1, -1, 2), idle) and "hardly uses" in g(c(-5, -6, -4), idle)
-    ok["use: said in every case, with both seeds"] = all("seed by seed 5.0 and 4.0" in t and "does use the finer tokens" in t for t in texts) and "seed by seed 1.0 and 2.0" in g(c(1, -1, 2), idle)
+    kinds = {"used": credit(clear, use), "no credit": credit(clear, idle), "a null": credit(null, idle), "a loss": credit(c(-5, -6, -4), idle), "same length": credit(clear, idle, c(4, 3.2, 5)), "nothing": credit(clear, idler)}
+    ok["use: every case has its own words"] = [k for k, w in (("used", "does use the finer tokens"), ("no credit", "The gain is not credited to the finer tokens"), ("a null", "so a missing gain does not say that they hold nothing more"), ("a loss", "The network hardly uses the finer tokens: "),
+                                                                ("same length", "so we do not credit the gain to what they show of this crop"), ("nothing", "cost it nothing at L3 on the selection crops (-0.2 points, seed by seed -0.5 and 0.1)")) if w in kinds[k]] == list(kinds) and len(set(kinds.values())) == 6
+    ok["use: once OR has run, the points that come with the finer tokens are not taken back in the next sentence"] = "not credited to the finer tokens" not in kinds["same length"] and [credit(clear, idle, x) == kinds["no credit"] for x in (c(1, -1, 2), c(2, 1, 3), c(-4, -5, -3), None)] == [True] * 4 and credit(clear, use, c(4, 3.2, 5)) == kinds["used"]
+    ok["use: both seeds in every case"] = "cost it 4.5 points at L3 on the selection crops (seed by seed 5.0 and 4.0)" in kinds["used"] and all("cost it only 1.5 points at L3 on the selection crops (seed by seed 1.0 and 2.0)" in kinds[k] for k in ("no credit", "a null", "a loss", "same length"))
+    ok["use: said once over both saves, as checked at the best-scoring one"] = all(F1(x, y, u).count("at the best-scoring save, where this was checked,") == 1 and "where this was checked" not in g(x) for x in (clear, null, c(-5, -6, -4)) for y in (clear, null) for u in (use, idle))
+    ok["use: the credit follows the save where it was checked"] = kinds["a null"] in F1(null, clear, idle) and kinds["no credit"] in F1(clear, null, idle)
     # --- the split, once OR has run
-    s = lambda x, y, t=c(5, 3.5, 6): g(t, longer=x, finer=y)
+    s = lambda x, y, t=c(5, 3.5, 6): g(t, longer=x, finer=y) + ". "
     small, big, cost = c(0.5, -1, 2), c(4.5, 3, 6), c(-4, -5, -3)
     want = {"both clear the bar": (big, big), "only the longer input clears the bar": (big, small), "only the finer tokens clear the bar": (small, big), "neither alone is shown": (small, small),
             "both clear the bar, the longer input as a cost": (cost, c(9, 8, 10)), "both clear the bar, the finer tokens as a cost": (c(9, 8, 10), cost), "only the cost of the longer input clears the bar": (cost, small), "only the cost of the finer tokens clears the bar": (small, cost)}
@@ -321,11 +347,14 @@ def cmd_test(a) -> int:
     ok["split: only where OF - O clears the bar"] = LONGER in s(small, big, c(2, 1, 3)) and "clear the bar" not in s(small, big, c(2, 1, 3))
     ok["split: a lead short of the bar does not clear it"] = ": neither alone is shown. " in s(c(2.5, 1, 4), c(2.5, 1, 4))
     # --- the two networks
-    im = IMAGE.format(1.9, 32.4, 34.3)
+    im = image_words(c(-1.9, -3.4, -0.4))
+    ok["image: a cost only where the interval is below 0"] = "28.1 against 30.0, [-3.4, -0.4]), so the image may cost it" in im and "1.9 points lower" in im and [image_words(x).startswith(IMAGE[False].split(" (")[0]) for x in (c(-0.6, -2.7, 1.4), c(-1, -2, 0.0), c(-1, -2, -eps), c(1, 0.5, 2))] == [True, True, False, True]
     n = lambda x, **k: nets(x, im, **k)
     ok["networks: five cases"] = [n(c(5, 4, 6)), n(c(-5, -6, -4)), n(c(0.5, -1, 2)), n(c(0.5, -1, 4)), n(c(2, 1, 3))] == [NETS["higher"], NETS["lower"] + ". " + im, NETS["within the bar"], NETS["not found"], NETS["higher"] + ", but under 3 points: not a finding"]
     ok["networks: the image is named wherever ours is ahead, nowhere else"] = [im in n(x) for x in (c(-5, -6, -4), c(-2, -3, -1), c(5, 4, 6), c(0.5, -1, 2))] == [True, True, False, False]
     ok["networks: within 3 points only with both ends inside and the seeds close"] = [n(x) == NETS[k] for x, k in ((c(0.5, -1, 3 - eps), "within the bar"), (c(0.5, -1, 3.0), "not found"), (c(-0.5, -3.0, 1), "not found"), (c(0.5, -1, 2, far), "not found"))] == [True] * 4
+    three = c(0.5, -1, 2, ((39.9, 36.4, 38.9), (37.0, 38.0)))
+    ok["networks: three seeds, the outer two count"] = S.size(three) == "within the bar" and n(three) == NETS["not found"] and n(c(0.5, -1, 2, ((39.3, 36.4, 38.9), (37.0, 38.0)))) == NETS["within the bar"]
     ok["networks: the cards are named only where they differ"] = CROSS not in n(c(5, 4, 6)) and n(c(5, 4, 6), titan=True) == NETS["higher"] + CROSS and n(c(-5, -6, -4), titan=True) == NETS["lower"] + CROSS + ". " + im
     # --- accuracy and consistency together
     q = lambda lo, hi, gap=0.001: {"terramind": 0, "ours": 0, "difference": (lo + hi) / 2, "ci": [lo, hi], "largest_seed_gap": gap, "over_gaps": abs(lo + hi) / 2 > gap, "seeds": [[0, 0], [0, 0]]}
@@ -344,11 +373,11 @@ def cmd_test(a) -> int:
     # --- a whole save, and both saves in one sentence
     D = lambda x, y: {"OF - O": {"miou3": x, "agree": fit["as consistent"]}, "NF - OF": {"miou3": y, "agree": fit["more consistent"]}}
     con = {p: (words["no difference found"], (3, 2)) for p in WHO}
-    w1, w2 = (one_save(D(x, c(5, 4, 6)), use, im, con, RD, AW) for x in (c(5, 3.5, 6), c(1, -1, 2)))
-    k0 = "what finer tokens give our network"
+    w1, w2 = (one_save(D(x, c(5, 4, 6)), im, con, RD, AW) for x in (c(5, 3.5, 6), c(1, -1, 2)))
+    k0 = FINER
     ok["a save: six sentences"] = len(w1) == 6 and all(w1.values())
     ok["both saves in one sentence where they differ"] = " At the lowest-loss save: " in S.both(w1[k0], w2[k0]) and S.both(w1["the two networks with finer tokens"], w2["the two networks with finer tokens"]) == NETS["higher"]
-    ok["with the TITAN V's runs the cards are named, but not where only ours are read"] = [CROSS in t for t in one_save(D(c(5, 3.5, 6), c(5, 4, 6)), use, im, con, RD, AW, True).values()] == [False, True, False, False, True, True]
+    ok["with the TITAN V's runs the cards are named, but not where only ours are read"] = [CROSS in t for t in one_save(D(c(5, 3.5, 6), c(5, 4, 6)), im, con, RD, AW, True).values()] == [False, True, False, False, True, True]
 
     def true(x, t):
         """A sentence's own conditions, asked of the numbers it was given."""
@@ -364,7 +393,8 @@ def cmd_test(a) -> int:
     import terramind_ft as TF
     r = {"when": TF.now(), "code_sha256": CODE, "ok": all(ok.values()) and all(ctrl.values()), "checks": ok, "controls": ctrl}
     TF.put(S.OUT / "gate_read.json", r)
-    for k, t in (("clears the bar", g(c(5.2, 3.6, 6.9))), ("clears the bar, OR run", s(c(1.1, -0.4, 2.6), c(4.1, 2.9, 5.3), c(5.2, 3.6, 6.9))), ("none", g(c(0.6, -0.8, 2.1))), ("none, not used", g(c(0.6, -0.8, 2.1), idle)), ("ours ahead", n(c(-4.2, -5.6, -2.9)))):
+    for k, t in (("clears the bar", F1(c(5.2, 3.6, 6.9))), ("clears the bar at one save, OR run", F1(c(5.2, 3.6, 6.9), c(2.0, 0.4, 3.1), longer=c(1.1, -0.4, 2.6), finer=c(4.1, 2.9, 5.3))), ("the same, not used", F1(c(5.2, 3.6, 6.9), None, idle, longer=c(1.1, -0.4, 2.6), finer=c(4.1, 3.1, 5.3))),
+                 ("none, not used", F1(c(0.6, -0.8, 2.1), None, idle)), ("ours ahead", n(c(-4.2, -5.6, -2.9))), ("ours ahead, no cost of the image", nets(c(-4.2, -5.6, -2.9), image_words(c(-0.6, -2.7, 1.4))))):
         print(f"\n## {k}\n{t}.")
     print("\n## together\n" + "\n".join(both_[p, "higher", "as consistent"] + "." for p in WHO))
     print(f"\nF8: {len(ok)} checks and {len(ctrl)} controls,", "ALL PASS" if r["ok"] else f"FAILED: {[k for k, v in (ok | ctrl).items() if not v]}")
