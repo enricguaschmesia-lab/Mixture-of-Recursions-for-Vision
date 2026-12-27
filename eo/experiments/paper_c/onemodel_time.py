@@ -741,7 +741,7 @@ def s_avg(c, who, n):
              f"cloud-free average of the other dates ({sp}, {v}).")
     elif v == "level" or v in LOWER:
         h = (f"A cloud-free average of the other dates is as good as {who}'s image, or better: averaged over its three "
-             f"networks, {who} is {v} against it ({sp}).")
+             f"networks, {who} against it: {v} ({sp}).")
     else:
         h = (f"Whether the mean of {who}'s three networks' images beats a cloud-free average of the other dates is {v} "
              f"({sp}).")
@@ -941,12 +941,17 @@ QS = ("Q1_one", "Q1_avg", "Q2", "Q3", "Q4")
 
 def s_clear2(full, c2, who) -> str:
     """Beside Q1's first comparison, on the optical cells: the same pairs on the pixels clear at t and in the nearest
-    date. A lead on all pixels that is not there on these is said to be explained by clouds in that date."""
+    date. A lead on all pixels that is level or lower on these "may come from clouds in that date"; one not resolved or
+    seed-dependent there leaves it open (fewer pixels can only widen the interval)."""
     lo, hi = c2["mean"]["ci95"]
     sz = f"Δ {c2['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {c2['mean']['verdict']}"
-    if full["mean"]["verdict"] in HIGHER and c2["mean"]["verdict"] not in HIGHER:
-        return (f"On the pixels clear at both dates the lead over the nearest date is not there ({sz}): clouds in that "
-                f"date explain it.")
+    v2 = c2["mean"]["verdict"]
+    if full["mean"]["verdict"] in HIGHER and (v2 == "level" or v2 in LOWER):
+        return (f"On the pixels clear at both dates the lead over the nearest date is not found ({sz}), so it may come "
+                f"from clouds in that date.")
+    if full["mean"]["verdict"] in HIGHER and v2 not in HIGHER:
+        return (f"On the pixels clear at both dates the lead over the nearest date is {v2} ({sz}), so whether it comes "
+                f"from clouds in that date is open.")
     if full["mean"]["verdict"] in HIGHER:
         return f"On the pixels clear at both dates the lead of {who}'s sample over the nearest date stays ({sz})."
     return f"On the pixels clear at both dates, {who}'s sample against the nearest date: {sz}."
@@ -1074,9 +1079,10 @@ def cmd_selftest(a) -> int:
     cases, fails = [], []
     R = planted_rows()
 
-    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3, noise=None, delta2=None):
+    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3, noise=None, delta2=None, noise2=None, sd2=0.0):
         sc = planted_scores(delta, sd=sd, top=top, noise=noise)
-        r = read_all(GROUPS_T, score=sc, R=R, score_clear2=planted_scores(delta2) if delta2 is not None else sc)
+        sc2 = planted_scores(delta2, sd=sd2, noise=noise2) if delta2 is not None else sc
+        r = read_all(GROUPS_T, score=sc, R=R, score_clear2=sc2)
         s = r[key].get("sentence", "") if key != "users" else r["users_sentence"]
         ok = all(x in s for x in must) and not any(x in s for x in must_not)
         cases.append({"case": name, "key": key, "sentence": s, "ok": ok})
@@ -1100,10 +1106,24 @@ def cmd_selftest(a) -> int:
     case("G4 as a reading: does not read the dates, said in Q1", {"m1": 0.2, "m1_avg3": 0.2, "swap": 0.2}, "Q1",
          ["it is not shown to read the location's dates", "over the eight cells"])
     case("Q2 carries the gap swap beside", {"m1": 0.2}, "Q2", ["with its elevation the same", "(one network, seed 42, one sample)"])
-    case("clear pixels: the lead goes, clouds explain it", {"m1": 0.2}, "Q1_clear2",
-         ["is not there", "clouds in that date explain it"], delta2={})
+    case("clear pixels: the lead goes, it may come from clouds", {"m1": 0.2}, "Q1_clear2",
+         ["is not found", "so it may come from clouds in that date"], ["explain"], delta2={})
+    case("clear pixels: the lead lower", {"m1": 0.2}, "Q1_clear2", ["is not found", "may come from clouds"], delta2={"m1": -0.2})
+    case("clear pixels: not resolved leaves it open", {"m1": 0.2}, "Q1_clear2",
+         ["is not resolved", "whether it comes from clouds in that date is open"], ["may come", "explain"], delta2={"m1": 0.0},
+         noise2={"m1": 3.0})
+    case("clear pixels: seed-dependent leaves it open", {"m1": 0.2}, "Q1_clear2",
+         ["is seed-dependent", "whether it comes from clouds in that date is open"], ["may come", "explain"],
+         delta2={"m1": 0.04}, sd2=0.06)
     case("clear pixels: the lead stays", {"m1": 0.2}, "Q1_clear2", ["stays"], ["clouds"], delta2={"m1": 0.2})
     case("clear pixels: no lead to explain", {}, "Q1_clear2", ["against the nearest date: Δ"], ["clouds", "stays"], delta2={})
+    case("Q1_avg level: the plain negative", {"m1_avg3": 0.0}, "Q1_avg",
+         ["A cloud-free average of the other dates is as good as M1′'s image, or better", "M1′ against it: level"])
+    case("Q1_avg lower: the plain negative", {"m1_avg3": -0.2}, "Q1_avg", ["is as good as M1′'s image, or better", "against it: behind"])
+    case("Q1_avg higher", {"m1_avg3": 0.2}, "Q1_avg", ["beats a cloud-free average of the other dates", "no seed check"],
+         ["as good as"])
+    case("Q1_one higher", {"m1": 0.2}, "Q1_one", ["sample beats copying the nearest date"])
+    case("Q1_one lower", {"m1": -0.2}, "Q1_one", ["copying the nearest date does better than M1′'s sample"])
     case("Q1_avg says it has no seed check", {"m1_avg3": 0.2}, "Q1_avg", ["the interval covers locations only"])
     case("Q1_one seed-dependent", {"m1": 0.04}, "Q1_one", ["depends on the training seed (seeds -0.0"], sd=0.06)
     case("control: no spread, no seed dependence", {"m1": 0.04}, "Q1_one", [], ["depends on the training seed"])
