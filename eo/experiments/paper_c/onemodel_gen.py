@@ -19,6 +19,11 @@ A condition is <model>_k<K> (sample K: seed base 1000 + 100 K; bases 1000/1001/1
 Beside, deciding nothing (26 Dec): `gen --top-p 1.0` samples at temperature 1 over the whole slot (the project's sampler,
 tm_compare's "t1"), with the same seeds; its conditions are <model>_k<K>_t1, read by `read --sampler t1` and gated by
 `gate-path --sampler t1` against tm_compare's stored t1 tokens. Without --top-p every path is the deciding one, unchanged.
+Beside, deciding nothing (26 Dec, C16.G's size read): the 393M base (b360ext: B360-tr-x10-NC's checkpoint-8250 extended to the
+temporal nc table, a fresh init) against the 153M base of the same recipe and init (b153: B10c-tr-x10-NC's checkpoint-33000),
+three samples each at the deciding sampler; `gate-repeat --model TAG` (GPU) checks that a first batch repeats itself bit for bit
+and that another sample's does not; `read --size` reads them, with wording fixed before any number. A model's architecture is its
+ARCH entry (N6's, ARM_CONFIG, when it has none). Every other path is unchanged.
 """
 from __future__ import annotations
 
@@ -57,7 +62,11 @@ MODELS = {   # tag -> (checkpoint, vocab size, role)
     "eh_s43": (f"{R}/paper_c/t1c162_ehalf_s43_20261223_1043/checkpoint-6136", 85_680, "eh"),
     "eh_s44": (f"{R}/paper_c/t1c162_ehalf_s44_20261223_1257/checkpoint-6135", 85_680, "eh"),
     "m0l": (f"{R}/paper_c/t1c16_m0l_s42_20261220_1343/checkpoint-6134", 85_680, "beside"),
+    "b360ext": (f"{R}/paper_c/base/b360trxnc_ext_temporal_nc_ckpt8250", 81_296, "size"),
+    "b153": (f"{R}/phase3/vanilla10ctrxnc_20261114_181026/checkpoint-33000", 81_188, "size"),
 }
+ARCH = {"b360ext": "eo_terramesh/arm_b360trxnct_vanilla"}   # T360's shape (960/32/15/5/2560); b153 has N6's shape
+N_PARAMS = {"b360ext": 392_679_360}                          # checked at load: built at its own shape, not N6's
 SEED0, BATCH, TOP_P = 1000, 32, 0.8
 CACHE_TOL, CONTROL_MIN = 1e-3, 1.0
 # ---- the rule (docs/plans/paper_c_c16_scaling.md, C16.G, revised 25 Dec): fixed before any number
@@ -65,7 +74,8 @@ M_TASK, M_MEAN, FLOOR, SOURCE_DROP = 0.05, 0.025, 0.10, 0.20
 BOOT, BOOT_SEED = 4000, 0
 GROUPS = {"base": ["base_k0", "base_k1", "base_k2"], "m1": ["m1_s42_k0", "m1_s43_k0", "m1_s44_k0"],
           "eh": ["eh_s42_k0", "eh_s43_k0", "eh_s44_k0"], "tmtok": ["tm_base_tok", "tmtok_k1", "tmtok_k2"],
-          "n6final": ["n6final_k0"], "m0l": ["m0l_k0"], "tm_base": ["tm_base"], "tm_large": ["tm_large"]}
+          "n6final": ["n6final_k0"], "m0l": ["m0l_k0"], "tm_base": ["tm_base"], "tm_large": ["tm_large"],
+          "b360": ["b360ext_k0", "b360ext_k1", "b360ext_k2"], "b153": ["b153_k0", "b153_k1", "b153_k2"]}
 LABEL = {"m1": "M1′", "eh": "E-half", "base": "the base (N6 at save 20,720)", "tmtok": "TerraMind-B from tokens"}
 FORGET = {"m1": "+0.0259 nats (M1′'s five seeds against C1.2's M0)", "eh": "+0.0189 nats (E-half's three seeds against M0-long)"}
 
@@ -141,18 +151,20 @@ def prompt(ds, row: int, S: str, T: str) -> np.ndarray:
 
 
 # ====================================================================================== generation (.venv, GPU)
-def load_model(tag: str):
+def load_model(tag: str, device: str = "cuda"):
     import torch
     from eo.finetune.init import strict_load
     from eo.generate import conditional as G
     ck, v, _ = MODELS[tag]
     if json.loads((Path(ck) / "config.json").read_text())["vocab_size"] != v:
         raise SystemExit(f"{ck}: not {v} ids")
-    model, _ = G.build_model(ARM_CONFIG, None, device="cpu", overrides=[f"model_config.vocab_size={v}"])
+    model, _ = G.build_model(ARCH.get(tag, ARM_CONFIG), None, device="cpu", overrides=[f"model_config.vocab_size={v}"])
     strict_load(model, Path(ck))
     if {p.dtype for p in model.parameters()} != {torch.float32}:
         raise SystemExit("not fp32")
-    return model.cuda().eval()
+    if tag in N_PARAMS and sum(p.numel() for p in model.parameters()) != N_PARAMS[tag]:
+        raise SystemExit(f"{tag}: {sum(p.numel() for p in model.parameters()):,} parameters, not {N_PARAMS[tag]:,}")
+    return model.to(device).eval()
 
 
 def cmd_gen(a) -> int:
@@ -232,6 +244,46 @@ def cmd_gate_source(a) -> int:
         res["pairs"][p] = {"skill": float(a0), "skill_swapped": float(a1), "drop": float(a0 - a1), "ok": bool(a0 - a1 >= SOURCE_DROP)}
     res["ok"] = all(x["ok"] for x in res["pairs"].values())
     dump(OUT / "gate_source.json", res); print(res)
+    return 0 if res["ok"] else 1
+
+
+def cmd_gate_repeat(a) -> int:
+    """The size read's gate (26 Dec), per model: gen's first S1GRD-S2L2A batch of sample 0 (seed 1000), sampled again in this
+    process, must equal the stored one bit for bit; sample 1's first batch (seed 1100) must differ on more than half the tokens
+    (the control). gen's own cache check ran on this model before its tokens were kept; it runs here again on the batch, with
+    its shifted control, and the card's peak memory is recorded."""
+    import torch
+    import consistency_step3b as S3
+    from eo.eval import ben_chain as BC
+    from eo.generate.cached import sample
+    torch.set_float32_matmul_precision("highest")
+    if torch.cuda.device_count() != 1 or GPU not in torch.cuda.get_device_name(0):
+        raise SystemExit(f"expected exactly one {GPU}")
+    p = "S1GRD-S2L2A"; S, T = p.split("-")
+    z = np.load(OUT / "gen" / f"{a.model}_k0" / f"{p}.npz")
+    rr = tmc_rows()[p][:BATCH]
+    if not np.array_equal(z["rows"][:BATCH], rr):
+        raise SystemExit("rows differ")
+    ds = S3.replay_ds()
+    P = torch.from_numpy(np.stack([prompt(ds, int(r), S, T) for r in rr])).cuda()
+    truth = torch.from_numpy(np.stack([ds._load_chunk(T, int(r)).numpy()[1:-1] for r in rr]) - BC.slot(T)[0])
+    model = load_model(a.model)
+    torch.cuda.reset_peak_memory_stats()
+    chk = BC.gen_cache_check(model, P[:8], truth[:8], T, n_steps=4)
+    ctl = BC.gen_cache_check(model, P[:8], truth[:8], T, n_steps=4, shift=1)
+    t0 = time.time()
+    x0, _ = sample(model, P, T, seed=SEED0, temperature=1.0, top_p=TOP_P)
+    sec = time.time() - t0
+    x1, _ = sample(model, P, T, seed=SEED0 + 100, temperature=1.0, top_p=TOP_P)
+    stored = z["tokens"][:BATCH].reshape(BATCH, -1)
+    x0, x1 = x0.cpu().numpy().astype(np.uint16), x1.cpu().numpy().astype(np.uint16)
+    res = {"model": a.model, "checkpoint": MODELS[a.model][0], "pair": p, "rows": BATCH,
+           "repeats_bit_for_bit": bool(np.array_equal(x0, stored)), "control_disagreement": float((x1 != stored).mean()),
+           "cache_check": chk, "cache_control": ctl, "seconds_per_batch": round(sec, 1),
+           "peak_gib": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2), "gpu": torch.cuda.get_device_name(0),
+           "code_sha256": sha(HERE), "made": now()}
+    res["ok"] = res["repeats_bit_for_bit"] and res["control_disagreement"] > 0.5 and chk < CACHE_TOL and ctl > CONTROL_MIN
+    dump(OUT / f"gate_repeat_{a.model}.json", res); print(res)
     return 0 if res["ok"] else 1
 
 
@@ -512,6 +564,48 @@ def sentence_t1(c: dict, who: str, counting: list) -> str:
     return f"For {who} at temperature 1, neither half of top-p 0.8's reading holds: on average {m} ({avg}); {dem}.{end}"
 
 
+SIZE_TAIL = (" One training seed a size: the intervals are over locations, and each model's three values are three samples of "
+             "it, not seeds. The two bases differ in size (393M against 153M) and in stage 2's batch (1,024 against 256); both "
+             "start fresh and saw the same 8,448,000 scenes. Beside, deciding nothing.")
+
+
+def sentence_size(c: dict, counting: list, not_counting: list, skill360: dict) -> str:
+    """The size read's sentence (26 Dec, fixed before any number): the verdict's own words, the tasks by verdict, the tasks
+    the 153M base cannot do with the 393M base's skill there, and the caveat. A seed check across samples says
+    'sample-dependent'. Never "better": a sampler that spreads less lowers MAE without knowing more."""
+    w = lambda v: "sample-dependent" if v == "seed-dependent" else v  # noqa: E731
+    lo, hi = c["mean"]["ci95"]
+    t = c["tasks"]
+    s = (f"Against the 153M base, the 393M base's generation is {w(c['mean']['verdict'])} on average (mean Δ "
+         f"{c['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}] in skill over the {len(counting)} tasks the 153M base can do).")
+    by = {}
+    for p in counting:
+        by.setdefault(w(t[p]["verdict"]), []).append(f"{p} {t[p]['delta']:+.3f} [{t[p]['ci95'][0]:+.3f}, {t[p]['ci95'][1]:+.3f}]")
+    order = ["ahead", "higher, by an amount not resolved against the margin", "higher, by less than the margin", "level",
+             "lower, by less than the margin", "lower, by an amount not resolved against the margin", "behind", "not resolved",
+             "sample-dependent"]
+    s += " By task: " + "; ".join(f"{v} on {', '.join(by[v])}" for v in order if v in by) + "."
+    if not_counting:
+        s += (" The 153M base cannot do " + ", ".join(not_counting) + f" (its skill does not clear {FLOOR}); the 393M base's skill "
+              "there, beside: " + ", ".join(f"{p} {skill360[p]['skill']:+.3f} [{skill360[p]['ci95'][0]:+.3f}, "
+                                            f"{skill360[p]['ci95'][1]:+.3f}]" for p in not_counting) + ".")
+    if c["mean"]["verdict"].startswith(("ahead", "higher")):
+        s += " Lower MAE is not called better generation: a sampler that spreads less lowers MAE without knowing more."
+    return s + SIZE_TAIL
+
+
+def read_size(S: dict) -> dict:
+    """C16.G's size read (beside): the 393M base against the 153M base, the floor on the 153M base, the 153M base's own noise."""
+    res = read_core(S, recipes=("b360",), base="b153", tm="none")
+    sk = {p: {"skill": float(skill(S[p]["g"]["b360"], S[p]["ceil"], S[p]["wrong"])),
+              "ci95": ci(skill(S[p]["g"]["b360"], S[p]["ceil"], S[p]["wrong"], S[p]["W"]))} for p in PAIRS}
+    res["b360_skill"] = sk
+    res["b360_vs_b153"] = res.pop("b360_vs_base")
+    res["b360_vs_b153"]["sentence"] = sentence_size(res["b360_vs_b153"], res["counting"], res["not_counting"], sk)
+    res["role"] = "beside, deciding nothing (C16.G's size read, 26 Dec)"
+    return res
+
+
 def load_scores(conds: list, dry_groups: dict = None) -> dict:
     """{pair: {'g': {group: per-location}, 'members': {group: [per-location]}, 'ceil', 'wrong', 'W', ...}}"""
     locs = json.loads((OUT / "rows.json").read_text())["location"]
@@ -572,6 +666,9 @@ def cmd_read(a) -> int:
             if f"{r}_vs_base" in res:
                 res[f"{r}_vs_base"]["sentence"] = sentence_t1(res[f"{r}_vs_base"], LABEL[r], res["counting"])
         res["sampler"], name = {"temperature": 1.0, "top_p": 1.0, "role": "beside, deciding nothing"}, "read_t1.json"
+    elif a.size:     # beside, deciding nothing: the 393M base against the 153M base (26 Dec)
+        S = load_scores([], {g: GROUPS[g] for g in ("b360", "b153")})
+        res, name = read_size(S), "read_size.json"
     else:
         S = load_scores([])
         res = read_core(S)
@@ -657,6 +754,32 @@ def cmd_selftest(a) -> int:
     t1("neither", planted({"m1": 0.15}, sd=0.05), ["neither half", "ahead"], ["reading holds for"])
     t1("elevation not counting", planted({"m1": 0.0}, {p: (0.0 if p == DEM else 0.5) for p in PAIRS}, sd=0.05),
        ["cannot do elevation from optical"], ["holds", "neither"])
+    # the size read (26 Dec): every outcome planted, the floor on the 153M base, and the sample (not seed) wording
+    def size(name, S, must, must_not=()):
+        for p in PAIRS:
+            S[p]["members"]["b153"] = S[p]["members"].pop("base"); S[p]["members"]["b360"] = S[p]["members"].pop("m1")
+            S[p]["g"] = {g: np.mean(v, axis=0) for g, v in S[p]["members"].items()}
+        sn = read_size(S)["b360_vs_b153"]["sentence"]
+        ok = all(x in sn for x in must + ["One training seed a size", "Beside, deciding nothing"]) and not any(x in sn for x in must_not)
+        cases.append({"case": f"size: {name}", "ok": ok, "sentence": sn})
+        if not ok:
+            fails.append(f"size: {name}")
+    size("ahead", planted({"m1": 0.15}, sd=0.05), ["is ahead on average", "By task: ahead on", "not called better"],
+         ["is level", "behind", "seed-dependent"])
+    size("level", planted({"m1": 0.0}, sd=0.05), ["is level on average", "level on S1GRD-S2L2A"], ["ahead", "behind", "not called"])
+    size("behind", planted({"m1": -0.15}, sd=0.05), ["is behind on average", "behind on S1GRD-S2L2A"], ["is level", "ahead", "not called"])
+    nr = {"mean": {"verdict": "not resolved", "delta": -0.01, "ci95": [-0.06, 0.04]},
+          "tasks": {p: {"verdict": "not resolved", "delta": -0.01, "ci95": [-0.09, 0.07]} for p in PAIRS}}
+    sn = sentence_size(nr, PAIRS, [], {})      # the verdict's words pass through unchanged
+    ok = "is not resolved on average" in sn and "not resolved on S1GRD-S2L2A -0.010" in sn and "level" not in sn
+    cases.append({"case": "size: not resolved (stated reading)", "ok": ok, "sentence": sn})
+    if not ok:
+        fails.append("size: not resolved")
+    size("sample-dependent", planted({"m1": 0.0}, seeds_sd={"m1": [-0.2, 0.0, 0.2]}), ["sample-dependent"], ["seed-dependent", "is level"])
+    size("floor on the 153M base", planted({"m1": 0.0}, weak, sd=0.05),
+         ["over the 8 tasks", "cannot do S1GRD-DEM", "the 393M base's skill there, beside: S1GRD-DEM"], ["over the 9 tasks"])
+    size("control: the floor follows the 153M base, not the 393M", planted({"m1": {p: (0.5 if p == "S1GRD-DEM" else 0.0) for p in PAIRS}}, weak, sd=0.05),
+         ["cannot do S1GRD-DEM"], ["over the 9 tasks"])
     res = {"ok": not fails, "fails": fails, "cases": cases, "code_sha256": sha(HERE), "made": now()}
     dump(OUT / "selftest.json", res)
     for c in cases:
@@ -679,9 +802,11 @@ def main() -> int:
         sp.add_parser(x)
     gp = sp.add_parser("gate-path"); gp.add_argument("--sampler", choices=("p08", "t1"), default="p08")
     r = sp.add_parser("read"); r.add_argument("--dry", action="store_true"); r.add_argument("--sampler", choices=("p08", "t1"), default="p08")
+    r.add_argument("--size", action="store_true", help="beside: the 393M base against the 153M base (read_size.json)")
+    gr = sp.add_parser("gate-repeat"); gr.add_argument("--model", required=True, choices=["b360ext", "b153"])
     a = ap.parse_args()
     return {"rows": cmd_rows, "gen": cmd_gen, "tmgen": cmd_tmgen, "decode": cmd_decode, "score": cmd_score,
-            "gate-path": cmd_gate_path, "gate-scorer": cmd_gate_scorer, "gate-source": cmd_gate_source, "read": cmd_read, "selftest": cmd_selftest}[a.cmd](a)
+            "gate-path": cmd_gate_path, "gate-scorer": cmd_gate_scorer, "gate-source": cmd_gate_source, "gate-repeat": cmd_gate_repeat, "read": cmd_read, "selftest": cmd_selftest}[a.cmd](a)
 
 
 if __name__ == "__main__":
