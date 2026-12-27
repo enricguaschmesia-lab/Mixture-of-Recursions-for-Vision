@@ -125,7 +125,8 @@ def parts_text(g, x, z, c) -> str:
     """g = TOF - TO, x = TOR - TO (the longer input alone), z = TOF - TOR (the finer tokens), c = another picture's cost."""
     a = f"{full(x)} with the longer input alone and {full(z)} with the finer tokens"
     head = f"Of the {num(g[0])} points, {a.replace(' with the longer', ' come with the longer')}" if min(x[0], z[0]) >= 0 else f"The {num(g[0])} points are the sum of {a}"
-    but = "" if use_class(c) == "used" or sign(z) <= 0 else ", though it is not settled that it uses this picture's" if use_class(c) == "not settled" else ", though another picture's finer tokens do almost as well"
+    but = "" if use_class(c) == "used" or sign(z) <= 0 else ", though it is not settled that it uses this picture's" if use_class(c) == "not settled" else ", though another picture's finer tokens cost it under 1 point" if use_class(c) == "under 1 point" \
+        else ", though another picture's finer tokens do almost as well"
     say = lambda c, w: f"{w} is clear" if sign(c) > 0 else f"{w} is a clear cost" if sign(c) < 0 else f"{w} is not clear"
     return head + ("; neither part alone is shown" if sign(x) == sign(z) == 0 else "; " + say(x, "the longer input's part") + ", " + say(z, "the finer tokens' part")) + but
 
@@ -251,6 +252,7 @@ def cmd_test(a) -> int:
         "parts, both": (plant(3, tor=1), {0: ("scores higher",), 3: ("Of the 3.0 points, 1.0 points [", "come with the longer input alone", "2.0 points [", "the longer input's part is clear, the finer tokens' part is clear")}, (LONGER, "sum of", "though"), True),
         "parts, only finer": (plant(3, tor=.05), {3: ("the longer input's part is not clear, the finer tokens' part is clear",)}, (LONGER,), True),
         "parts, finer clear but not used": (plant(3, tor=1, cost=.2), {3: ("the finer tokens' part is clear, though another picture's finer tokens do almost as well",)}, (LONGER, "settled"), True),
+        "parts, finer clear, cost clear but under 1": (plant(3, tor=1, cost=.5), {3: ("the finer tokens' part is clear, though another picture's finer tokens cost it under 1 point",)}, (LONGER, "almost as well", "settled"), True),
         "parts, finer clear, use not settled": (plant(3, tor=1, cost=2, csd=1.5), {3: ("the finer tokens' part is clear, though it is not settled that it uses this picture's",)}, (LONGER, "almost as well"), True),
         "parts, only longer": (plant(3, tor=2.95), {3: ("the longer input's part is clear, the finer tokens' part is not clear",)}, (LONGER,), True),
         "parts, neither": (plant(1.2, tor=.6, sd=.28), {3: ("neither part alone is shown",)}, ("part is",), True),
