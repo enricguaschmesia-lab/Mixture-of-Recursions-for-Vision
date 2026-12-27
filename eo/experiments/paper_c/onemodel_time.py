@@ -917,7 +917,7 @@ def read_core(S: dict, who: str = "m1", base: str = "base", avg: str = "m1_avg3"
         lo, hi = g4["mean"]["ci95"]
         g4["reads"] = bool(lo > 0)
         g4["sentence"] = ("" if g4["reads"] else
-                          f" With another location's dates in place of its own its images are not worse over the eight "
+                          f" With another location's dates in place of its own its images are not shown to be worse over the eight "
                           f"cells (Δ {g4['mean']['delta']:+.3f} [{lo:+.3f}, {hi:+.3f}], {g4['mean']['verdict']}; one network, "
                           f"one sample): it is not shown to read the location's dates.")
         if "sentence" in res["Q1"]:
@@ -1104,7 +1104,10 @@ def cmd_selftest(a) -> int:
     case("G4 as a reading: reads the dates, nothing added", {"m1": 0.2, "m1_avg3": 0.2}, "Q1", ["beats both"],
          ["not shown to read"])
     case("G4 as a reading: does not read the dates, said in Q1", {"m1": 0.2, "m1_avg3": 0.2, "swap": 0.2}, "Q1",
-         ["it is not shown to read the location's dates", "over the eight cells"])
+         ["are not shown to be worse over the eight cells", "it is not shown to read the location's dates"], ["are not worse"])
+    case("G4 as a reading: the lead not resolved, said in Q1", {"m1": 0.2, "m1_avg3": 0.2, "swap": 0.17}, "Q1",
+         ["are not shown to be worse", "not resolved;", "it is not shown to read the location's dates"], ["are not worse"],
+         noise={"swap": 3.0})
     case("Q2 carries the gap swap beside", {"m1": 0.2}, "Q2", ["with its elevation the same", "(one network, seed 42, one sample)"])
     case("clear pixels: the lead goes, it may come from clouds", {"m1": 0.2}, "Q1_clear2",
          ["is not found", "so it may come from clouds in that date"], ["explain"], delta2={})
