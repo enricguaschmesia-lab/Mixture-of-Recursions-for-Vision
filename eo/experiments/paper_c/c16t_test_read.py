@@ -53,9 +53,12 @@ check (opens test labels only for C1.5's models, whose test numbers were read on
   E7  the four-task mean equals C16.T's over_tasks (terramind_four.py) on planted numbers, and gives M1' - S = -0.82 on
       C1.5's stored values with C16.T's interval; control: the two sides swapped flip the sign.
   E8  the read's comparisons and text end to end on stored M1' values standing in for E-half, without and with a micro
-      read: the caveat, the sentence on chance and the four-task mean are written, no share is.
-read refuses unless check.json passes for this very script, unless GO_read names this script's SHA-256, and if read.json
-exists. It writes c16t/read/read.{json,md}.
+      read: the caveat, the sentence on chance and the four-task mean are written, no share is; BEN's leading average,
+      planted micro, macro and open: the headline section and its heading follow it; GO_read's "BEN_LEADS:" line parsed,
+      and refused when missing, repeated or another word; micro refused without C1.5's micro read.
+read refuses unless check.json passes for this very script, unless GO_read names this script's SHA-256 and holds one line
+"BEN_LEADS: micro | macro | open" (the headline section is written in that average; macro while open; micro needs C1.5's
+micro read), and if read.json exists. It writes c16t/read/read.{json,md}.
 """
 from __future__ import annotations
 
@@ -468,17 +471,49 @@ def cmd_check(a) -> int:
             fake[c] = {"macro": r_, "micro": r_}
     fmicro = {"cells": {c: {"micro": {"m": c15s["cells"][c]["rows"]["m"], "s": c15s["cells"][c]["rows"]["s"]}}
                         for c in ("ben_S2", "ben_S1S2")}}
-    texts = []
-    for mi in (None, fmicro):
+    texts = {}
+    for lead, mi in (("open", None), ("open", fmicro), ("macro", None), ("macro", fmicro), ("micro", fmicro)):
         cp = comparisons(fake, c15s, mi)
         rs = {"rule": RULE, "caveat": CAVEAT, "chance": CHANCE, "script_sha256": "0" * 64, "e_rows": fake, "comparisons": cp,
-              "val_beside": val_beside(c162, cp), "written": "planted"}
-        texts.append(render(rs, c15s, mi))
-    t0, t1_ = texts
+              "val_beside": val_beside(c162, cp), "written": "planted", "ben_leads": {"average": lead}}
+        texts[(lead, mi is not None)] = render(rs, c15s, mi)
+    t0, t1_ = texts[("open", False)], texts[("open", True)]
+
+    def first_section(t):
+        return t.split("## ")[1]
+    hm, hM, hO = texts[("micro", True)], texts[("macro", True)], texts[("open", True)]
+    case("E8 planted leads: micro heads the text in micro, macro in macro, open says open",
+         "BEN in micro F1, the leading average" in hm and "BEN in micro F1" in first_section(hm).split("\n")[0]
+         and "BEN S2 in micro F1" in first_section(hm) and "BEN S2 in macro F1" not in first_section(hm)
+         and "BEN in macro F1, the leading average" in hM and "BEN S2 in macro F1" in first_section(hM)
+         and "BEN S2 in micro F1" not in first_section(hM)
+         and "which average leads is open" in hO and "Enric's answer" not in hO and "item 118" in first_section(hO).split("\n")[0]
+         and "which average leads is open" not in hm + hM,
+         "micro / macro / open headings as planted")
+    case("E8 planted leads: the other average follows (micro read present), and macro alone without it",
+         "## BEN in macro F1, the other average" in hm and "## BEN in micro F1, the other average" in hM
+         and "the other average" not in texts[("macro", False)], "")
+    parsed, refused = [], []
+    for txt in ("go 1a2b\nBEN_LEADS: micro\n", "BEN_LEADS: macro", "x\nBEN_LEADS:\topen  \ny"):
+        parsed.append(ben_leads_from_go(txt))
+    for txt in ("go 1a2b, no line", "BEN_LEADS: maybe", "BEN_LEADS: micro\nBEN_LEADS: macro", "ben_leads: micro"):
+        try:
+            ben_leads_from_go(txt)
+            refused.append(False)
+        except SystemExit:
+            refused.append(True)
+    try:
+        leads_check("micro", None)
+        mref = False
+    except SystemExit:
+        mref = True
+    leads_check("micro", fmicro); leads_check("open", None); leads_check("macro", None)
+    case("E8 GO_read's line: micro, macro, open parsed; missing, another word, two lines, lower case refused; micro without the micro read refused",
+         parsed == ["micro", "macro", "open"] and all(refused) and mref, f"parsed {parsed}, refused {refused}, micro alone {mref}")
     case("E8 the read's text end to end (stand-in values): caveat, chance, the four-task mean, no share",
-         all(CAVEAT in t and CHANCE in t and "Of the mean" not in t and "share" not in t for t in texts)
+         all(CAVEAT in t and CHANCE in t and "Of the mean" not in t and "share" not in t for t in texts.values())
          and t0.count("the mean over the four tasks") >= 1 and "pending C1.5's micro read" in t0
-         and "micro F1 (all test samples)" in t1_ and "pending" not in t1_,
+         and "## BEN in micro F1, the other average" in t1_ and "pending" not in t1_,
          f"{len(t0)} and {len(t1_)} characters")
 
     # E5: the sentences on planted numbers
@@ -645,6 +680,7 @@ def cmd_read(a) -> int:
         raise SystemExit("check.json does not pass for this script: the read stays closed")
     if not GO.exists() or me not in GO.read_text():
         raise SystemExit(f"{GO} does not name this script's SHA-256: no go for E-half's test read")
+    leads = ben_leads_from_go(GO.read_text())
     if (out / "read.json").exists():
         raise SystemExit(f"{out / 'read.json'} exists: the test is read once")
     fi = inputs_faults()
@@ -658,6 +694,7 @@ def cmd_read(a) -> int:
         micro = json.loads(MICRO.read_text())
         if micro.get("stored_read_sha256") != C15READ_SHA:
             raise SystemExit(f"{MICRO} was not made from C1.5's read.json {C15READ_SHA[:12]}")
+    leads_check(leads, micro)
     c15 = json.loads(C15READ.read_text())
     c162 = json.loads(C162.read_text())
     alpha = json.loads(R.ALPHA_JSON.read_text())["alpha"]
@@ -695,7 +732,8 @@ def cmd_read(a) -> int:
         res["e_values"][f"ben_{cond}"] = {k: res["e_rows"][f"ben_{cond}"][k]["all"]["values"] for k in ("macro", "micro")}
     res["comparisons"] = comparisons(res["e_rows"], c15, micro)
     res["val_beside"] = val_beside(c162, res["comparisons"])
-    res["ben_leads"] = "open: worklog §4 item 118 (macro and micro both stored)"
+    res["ben_leads"] = {"average": leads, "from": str(GO), "go_sha256": sha_file(GO),
+                        "note": "macro and micro both stored; the headline section is in the leading average (macro while open)"}
     res["written"] = time.strftime("%Y-%m-%d %H:%M:%S")
     out.mkdir(parents=True, exist_ok=True)
     (out / "read.json").write_text(json.dumps(res, indent=1, default=str) + "\n")
@@ -733,6 +771,33 @@ def cmd_micro(a) -> int:
     return 0
 
 
+LEADS_RX = re.compile(r"^BEN_LEADS:[ \t]*(\S+)[ \t]*$", re.M)
+
+
+def ben_leads_from_go(text: str) -> str:
+    """BEN's leading average, from GO_read's one line "BEN_LEADS: micro | macro | open" (the orchestrator, 27 Dec: the text on
+    BEN's average must be true on the day of the read). Refused if the line is missing, repeated or another word."""
+    found = LEADS_RX.findall(text)
+    if len(found) != 1 or found[0] not in ("micro", "macro", "open"):
+        raise SystemExit(f"GO_read must hold exactly one line 'BEN_LEADS: micro', 'BEN_LEADS: macro' or 'BEN_LEADS: open'; it holds {found}")
+    return found[0]
+
+
+def leads_check(leads: str, micro) -> None:
+    """A micro headline needs S's and M1''s micro F1 (C1.5's micro read)."""
+    if leads == "micro" and micro is None:
+        raise SystemExit(f"BEN_LEADS: micro, but {MICRO} does not exist: S's and M1''s micro F1 are needed for the headline")
+
+
+def lead_heading(leads: str) -> tuple:
+    """(the average the headline section uses, its heading)."""
+    if leads == "micro":
+        return "micro", "## On all test samples, the headline measure (BEN in micro F1, the leading average: Enric's answer to item 118)"
+    if leads == "macro":
+        return "macro", "## On all test samples, the headline measure (BEN in macro F1, the leading average: Enric's answer to item 118)"
+    return "macro", "## On all test samples, the headline measure (BEN in macro F1 here; which average leads is open, item 118)"
+
+
 def row_values(c15: dict, micro: dict, cell: str, n: str, row: str, setn: str) -> list:
     """S's or M1''s per-seed values of one cell, measure and set: C1.5's read, or its micro read for BEN in micro."""
     if n == "micro":
@@ -742,17 +807,20 @@ def row_values(c15: dict, micro: dict, cell: str, n: str, row: str, setn: str) -
 
 def render(res: dict, c15: dict, micro: dict = None) -> str:
     L = ["# C16.2T: E-half's test read", "", f"_{res['caveat']}_", "", f"_{res['chance']}_", "",
-         f"Rule: {res['rule']}. Script {res['script_sha256'][:12]}, written {res.get('written', '')}.", "",
-         "## On all test samples, the headline measure (BEN in macro F1 here; which average leads is open, item 118)", ""]
-    for cell in ("four_macro",) + CELLS:
-        k = "headline/all" if cell in R.MAPS or cell.startswith("four") else "macro/all"
-        c = res["comparisons"][cell][k]
-        L += [f"- {c['e_minus_m']['text']}", f"- {c['e_minus_s']['text']}", f"- {c['cost']['text']}"]
-    if micro is not None:
-        L += ["", "## BEN in micro F1 (all test samples)", ""]
-        for cell in ("four_micro", "ben_S2", "ben_S1S2"):
-            c = res["comparisons"][cell]["headline/all" if cell.startswith("four") else "micro/all"]
-            L += [f"- {c['e_minus_m']['text']}", f"- {c['e_minus_s']['text']}", f"- {c['cost']['text']}"]
+         f"Rule: {res['rule']}. Script {res['script_sha256'][:12]}, written {res.get('written', '')}.", ""]
+    lead, head = lead_heading(res["ben_leads"]["average"])
+    other = "macro" if lead == "micro" else "micro"
+
+    def section(avg):
+        out = []
+        for cell in (f"four_{avg}",) + CELLS:
+            k = "headline/all" if cell in R.MAPS or cell.startswith("four") else f"{avg}/all"
+            c = res["comparisons"][cell][k]
+            out += [f"- {c['e_minus_m']['text']}", f"- {c['e_minus_s']['text']}", f"- {c['cost']['text']}"]
+        return out
+    L += [head, ""] + section(lead)
+    if other == "macro" or micro is not None:
+        L += ["", f"## BEN in {other} F1, the other average (all test samples; the maps as above)", ""] + section(other)
     L += ["", "## Beside, deciding nothing", "",
           "| Cell | measure | set | E-half (values) | mean [bootstrap 95%] | M1′ mean | S mean | E-half − M1′ [Welch] | E-half − S [Welch] |",
           "|---|---|---|---|---|---|---|---|---|"]
