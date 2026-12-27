@@ -6,7 +6,7 @@
     both                    CPU  the sentence on both datasets, once MM-5B's arm (Section 28) is read as well
     gate    [--only R9]     CPU  R9, R10, R13, each with a control that must fail
 One sequence minus the other side, always. Contradictions are read where L3 is wrong: of those pixels, the share whose three levels do not fit the tree.
-R9  every sentence from planted numbers on both sides of every limit, and true for thousands of random ones (control: another case's sentence)
+R9  every sentence from planted numbers on both sides of every limit, and true for thousands of random ones, on one dataset and on both (control: another case's sentence)
 R10 "at equal accuracy" on planted curves: two arms that differ only in accuracy show no lead, a planted lead stands, one that falls short is not settled (control: the planted lead)
 R13 the counts give the stored numbers of three UPerNet decoders and of our own way, and our own way's sequences follow their L1 map (control: its levels written apart)
 """
@@ -17,6 +17,7 @@ import inspect
 import itertools
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -195,12 +196,13 @@ def apart(x: list, y: list) -> tuple:
 def level(seq: list, side: list, noise: list) -> dict:
     """seq, side: a curve per seed. The arm with more pixels wrong, by the mean over its seeds, stays at the epoch that is read; every seed of the other is read where it was as inaccurate. The mean of
     the four differences, one sequence minus the side. Where one pair alone has it the other way round, its two epochs are compared as they are, if they lie at most 1 point apart. noise: pairs of
-    runs of one arm. A side of single epochs has no earlier ones: then only the sequence can be read early, and a side that is more accurate by more than 1 point in any pair cannot be read."""
+    runs of one arm. A side of single epochs has no earlier ones: then only the sequence can be read early, and a side that is more accurate by more than 1 point in any pair cannot be read.
+    "as read": in how many of the four pairs both stayed at the epochs that are read."""
     last, lone = (lambda q: float(np.mean([c[-1][0] for c in q]))), all(len(c) == 1 for c in side)
     early, fixed, sign = (seq, side, 1) if lone or last(seq) <= last(side) else (side, seq, -1)
     d = [(c - f[-1][1], short, e[-1][0] >= f[-1][0]) for f in fixed for e in early for c, short in (at_error(e, f[-1][0]),)]
     return {"early": "seq" if sign == 1 else "side", "epochs kept": not (lone and any(back and short > SHORT for _, short, back in d)), "difference": sign * float(np.mean([q[0] for q in d])), "four": [sign * q[0] for q in d],
-            "short": max(q[1] for q in d), "noise": max(abs(apart(x, y)[0]) for x, y in noise), "wrong at L3, %": [last(seq), last(side)]}
+            "short": max(q[1] for q in d), "as read": int(sum(q[2] for q in d)), "noise": max(abs(apart(x, y)[0]) for x, y in noise), "wrong at L3, %": [last(seq), last(side)]}
 
 
 def stands(l: dict, lead: float) -> str:
@@ -229,12 +231,14 @@ def moved(c: dict) -> str:
     return "" if not c["over_gaps"] or lo <= 0 <= hi else "higher" if lo > 0 else "lower"
 
 
+listed = lambda q: ", ".join(q[:-1]) + " and " + q[-1] if len(q) > 1 else q[0]
+
+
 def accuracy(a: dict) -> tuple:
     """a: L1 to L3's mIoU and the pixels right at L3, one sequence minus the side -> (its kind, the words). More accurate only if L3 says so and nothing at L3 speaks against it."""
     m, p = {k: moved(a[f"miou{k}"]) for k in LV}, moved(a["right3"])
     up, down = ([k for k in LV[::-1] if m[k] == w] for w in ("higher", "lower"))
     pts = lambda k: f"{near(a[f'miou{k}']['difference'])}{' points' if k == (up + down)[0] else ''}"
-    listed = lambda q: ", ".join(q[:-1]) + " and " + q[-1] if len(q) > 1 else q[0]
     named = lambda ks, w: listed([f"{pts(k)} {w + ' ' if i == 0 else ''}at L{k}{' (under our bar of 3 points)' if k == 3 and abs(a['miou3']['difference']) < BAR else ''}" for i, k in enumerate(ks)])
     x, y = (a["right3"][q] for q in ("terramind", "ours"))
     pixels = f"L3 is right in {x:.1f}% of the pixels against {y:.1f}%"
@@ -252,6 +256,13 @@ def accuracy(a: dict) -> tuple:
         return ("more", f"it is more accurate: {pixels}") if p == "higher" else ("less", f"it is less accurate: {pixels}")
     lo, hi = a["miou3"]["ci"]
     return "none", f"we found no difference in accuracy (L3 {a['miou3']['difference']:+.1f} points [{lo:.1f}, {hi:.1f}]; {pixels})"
+
+
+def mixed(a: dict) -> str:
+    """Where `accuracy` says "both": which levels are higher and which lower, and the pixels at L3 where they do not go with its mIoU. For the sentence on both datasets."""
+    m, p = {k: moved(a[f"miou{k}"]) for k in LV}, moved(a["right3"])
+    out = [f"{w} at {listed(q)}" for w in ("higher", "lower") for q in ([f"L{k}" for k in LV if m[k] == w],) if q]
+    return ", ".join(out + ([f"with {'more' if p == 'higher' else 'fewer'} pixels right at L3"] if p and p != m[3] else []))
 
 
 def rates(side: str, r: dict) -> str:
@@ -307,6 +318,9 @@ def sentence(f: dict, side: str) -> tuple:
         c, l = f["C"][side]["best"]["difference"], f["level"][side]
         helps = l is not None and (l["early"] == "side") == (c < 0)                   # the early arm is the one with more contradictions, and less training alone may add some
         same = f"selection patches; there {EARLY[l['early'], side]} is the more accurate and was read at an earlier epoch for this, {'and less training alone may add contradictions' if helps else 'so less trained'}" if l else ""
+        if l and side == "lin" and (far := l["wrong at L3, %"][0] - l["wrong at L3, %"][1]) > 0:      # single epochs cannot be read earlier: the sequence, a little less accurate, is taken as it is read
+            same = (f"selection patches; there the linear layers are the more accurate by {f'{far:.1f} points' if far >= 0.05 else 'less than 0.1 points'} of the pixels, and both are compared as they are"
+                    + (f", except in {4 - l['as read']} of the 4 pairs of runs, where the sequence is the more accurate and was read at an earlier epoch" if l["as read"] < 4 else ""))
         if v["small"]:
             only = "" if len(v["small"]) == 2 else f"{Q.WITH[v['small'][0]]}, "
             after.append(cap(only + "the difference is no larger than accuracy alone can make"))
@@ -350,31 +364,34 @@ def free_way(right: dict) -> str:
 
 
 def both(mm: dict, re: dict, side: str, times: tuple) -> str:
-    """One sentence on the two datasets. mm, re: clear, why (if not), less (whether one sequence is the less accurate side there), hardly (its finer levels hardly follow the coarse map),
-    level (whether the lead stood a check at equal accuracy). times: how many times the linear layers' learning rate the arms with codes had, on each."""
+    """One sentence on the two datasets. mm, re: clear, why (if not), less (whether one sequence is the less accurate side there), mixed (what is higher and what lower, if both are), hardly (its finer
+    levels hardly follow the coarse map), level (whether the lead stood a check at equal accuracy). A loss of accuracy is never left out. times: how many times the linear layers' learning rate the arms with codes had, on each."""
     name, x = ("MM-5B", "reBEN"), (mm, re)
     clear = [q["clear"] for q in x]
     when = ["when it names each code on its own" if side == "code" else SIDE["lin"][1].format(HOW[t]) for t in times]
     lead = "with the same codes and the same training, " if side == "code" else ""
     less = [n for n, q in zip(name, x) if q["clear"] and q["less"]]
-    says = lambda n: f", but it is less accurate that way{f' on {n}' if n else ''}"
+    mix = {n: q["mixed"] for n, q in zip(name, x) if q["clear"] and q["mixed"]}
+    where = lambda ns: "" if sum(clear) < 2 else " on both" if len(ns) == 2 else f" on {ns[0]}"
+    price = ([f"it is less accurate that way{where(less)}"] if less else []) + ([f"its accuracy is mixed{where([*mix])}: " + (next(iter(mix.values())) if len({*mix.values()}) == 1 else "; ".join(f"on {n} {q}" for n, q in mix.items()))] if mix else [])
+    price = ", but " + ", and ".join(price) if price else ""
     hard = [f" On {n} its finer levels hardly follow the L1 map it wrote, so it is not shown that the lead there comes from reading that map." for n, q in zip(name, x) if q["clear"] and q["hardly"]]
     if all(clear):
         at = "checked at equal accuracy on " + ("both" if mm["level"] else "reBEN only")
         what = when[0] if when[0] == when[1] else f"when three linear layers name the classes (on MM-5B {HOW[times[0]]}, on reBEN {HOW[times[1]]})"
         return (f"On MM-5B and on reBEN, {lead}our decoder's three levels contradict each other less where L3 is wrong when it writes them one after another than {what}"
-                + (says("both" if len(less) == 2 else less[0]) if less else "") + f" (two seeds on each, not confirmed by a third; {at})." + "".join(hard))
+                + price + f" (two seeds on each, not confirmed by a third; {at})." + "".join(hard))
     if any(clear):
         i = clear.index(True)
-        return (f"On {name[i]}, {lead}our decoder's three levels contradict each other less where L3 is wrong when it writes them one after another than {when[i]}" + (says("") if less else "") + " (two seeds, not confirmed by a third). "
+        return (f"On {name[i]}, {lead}our decoder's three levels contradict each other less where L3 is wrong when it writes them one after another than {when[i]}{price} (two seeds, not confirmed by a third). "
                 f"On {name[1 - i]} we have no clear lead: {x[1 - i]['why']}. So this holds for one dataset and is not a general statement." + "".join(hard))
     return f"We have no clear lead on either dataset for writing the three levels one after another over {'naming each code on its own' if side == 'code' else 'three linear layers that name classes'}. On MM-5B: {mm['why']}. On reBEN: {re['why']}."
 
 
 def summary(f: dict, side: str) -> dict:
     """What `both` asks of one dataset."""
-    v = verdict(f, side)
-    return {"clear": v["clear"], "why": None if v["clear"] else v["why"], "less": accuracy(f["acc"][side])[0] == "less", "hardly": f["kept"] == "no", "level": v["checked"]}
+    v, kind = verdict(f, side), accuracy(f["acc"][side])[0]
+    return {"clear": v["clear"], "why": None if v["clear"] else v["why"], "less": kind == "less", "mixed": mixed(f["acc"][side]) if kind == "both" else "", "hardly": f["kept"] == "no", "level": v["checked"]}
 
 
 # ---------------------------------------------------------------------------------------------------------- the read
@@ -482,6 +499,10 @@ def cmd_read(a) -> int:
         raise SystemExit(f"the read is invalid: other patches, another card or another version: {bad}")
     if wild := {n: round(jumps(d), 1) for n, d in done.items() if not jumps(d) <= JUMP}:
         raise SystemExit(f"the read is invalid: these runs did not train normally, their held-out loss stood this many times above its lowest one so far: {wild}")
+    tried = [A.NAME.format(arm, q, 42) for arm in A.PAIR for q, top in st["tops"][arm].items() if q != st["rate"] and top is not None]      # not read, but they helped to choose the rate, and the noise uses them
+    odd, judged = {n: round(jumps(json.loads((OUT / "runs" / n / "done.json").read_text())), 1) for n in tried}, OUT / "OTHER_RATE_JUDGED"
+    if (odd := {n: x for n, x in odd.items() if not x <= JUMP}) and not judged.exists():
+        raise SystemExit(f"not read yet: at the rate that was not chosen these runs did not train normally, their held-out loss stood this many times above its lowest one so far: {odd}. Whether the choice of the rate stands is for a person to say: the decision goes into {judged}, and the read prints it")
 
     @functools.lru_cache(None)
     def z(*key) -> dict:
@@ -511,6 +532,8 @@ def cmd_read(a) -> int:
         res[sv] = {"m": m, "f": f, "words": words(f, m, RD), "another patch's share": off, "halves": {arm: RD.compare(q[1], q[0], "x") for arm, q in half.items()}, "classes": few}
     text = {n: {SAVE[sv]: res[sv]["words"][n] for sv in SAVES} for n in res["score"]["words"]}
     lv = lambda q: ", ".join(f"{k} {x[0]:.2f} and {x[1]:.2f}" for k, x in q.items())
+    if odd:
+        text["the rate that was not chosen"] = {SAVE["score"]: f"{', '.join(f'{n} (held-out loss up to {x} times above its lowest one so far)' for n, x in odd.items())} did not train normally. {judged.read_text().strip()}"}
     text["its own coarse map"] = {SAVE["score"]: "On reBEN: " + {**Q.KEEPS, "broken": "The measure does not read 0 on codes named apart, so it is not used"}[kept] + f" (1 if always, 0 if never: {lv(keep['seq'])}; codes named apart {lv(keep['code'])})."}
     P = lambda c: f"{c['terramind']:.1f} against {c['ours']:.1f}, {c['difference']:+.1f} [{c['ci'][0]:.1f}, {c['ci'][1]:.1f}], largest seed gap {c['largest_seed_gap']:.1f}"
     who, md = {"code": "codes named apart", "lin": "linear layers"}, [f"# The same map codes one after another on reBEN, trained like the heads ({TF_.now()}; the 4,000 test patches, a further look at them)", "",
@@ -581,17 +604,17 @@ CASE = {"fewer": lambda: cmp(-6.0), "more": lambda: cmp(6.0), "ruled out": lambd
 def facts(b: str = "fewer", d: str = "fewer", acc: tuple = (0, 0, 0, 0), side: str = "code", lv: dict = None, **kw) -> dict:
     """Planted facts. acc: L1, L2, L3 and the pixels right at L3, points; 0 is no difference found."""
     a = {k: cmp(q or 0.2, 1.0, 0.5, 40.0) for k, q in zip(("miou1", "miou2", "miou3", "right3"), acc)}
-    l = {"early": "seq", "epochs kept": True, "difference": -5.0, "four": [], "short": 0.2, "noise": 1.0, "wrong at L3, %": [60, 62]} if lv is None else lv
+    l = {"early": "seq", "epochs kept": True, "difference": -5.0, "four": [], "short": 0.2, "as read": 0, "noise": 1.0, "wrong at L3, %": [60, 62]} if lv is None else lv
     f = {"data": "reBEN", "times": 1, "rate": {"rate": 2e-5, "tops": {q: {2e-5: 40.0, 1e-4: 40.1} for q in A.PAIR}}, "kept": "", "level": {side: l}, "C": {side: {"best": CASE[b](), "draw": CASE[d](), "vote": CASE["fewer"]()}}, "acc": {side: a},
          "wrong": {(s, w): 40.0 for s in ("seq", side) for w in ("best", "draw", "vote")}, "wrong3": {(s, w): 61.0 - (s == "seq") for s in ("seq", side) for w in ("best", "draw", "vote")}, "other rate": {"rate": 1e-4, "difference": -4.0}}
     return f | kw
 
 
-def mm_file(side: str, lead: float = 5.0, acc: float = 0.0, keeps: str = "yes", at: float = 65.0, wrong: float = 40.0, curves: bool = True, ways: tuple = WAYS) -> dict:
+def mm_file(side: str, lead: float = 5.0, acc: float = 0.0, at1: float = 0.0, keeps: str = "yes", at: float = 65.0, wrong: float = 40.0, curves: bool = True, ways: tuple = WAYS) -> dict:
     """A planted facts32.json: two arms on one law of contradictions against wrong pixels, one sequence `lead` points under it; `at`: the share of wrong pixels at which the other arm is read."""
     law = lambda w: 8 + 0.35 * (w - 55)
     c = {"seq": [[(w, law(w) - lead) for w in ws] for ws in ([80, 70, 64, 61.0], [81, 71, 65, 61.4])], "side": [[(at, law(at))], [(at + 0.4, law(at + 0.4))]]} if curves else None
-    x = {"C": {w: cmp(-6.0) for w in ways}, "acc": {k: cmp(acc if k == "miou3" and acc else 0.2, 1.0, 0.5, 40.0) for k in ("miou1", "miou2", "miou3", "right3")}, "wrong": {f"{s} | {w}": wrong for s in ("seq", side) for w in ways},
+    x = {"C": {w: cmp(-6.0) for w in ways}, "acc": {k: cmp({"miou1": at1, "miou3": acc}.get(k) or 0.2, 1.0, 0.5, 40.0) for k in ("miou1", "miou2", "miou3", "right3")}, "wrong": {f"{s} | {w}": wrong for s in ("seq", side) for w in ways},
          "wrong3": {f"{s} | {w}": 61.0 for s in ("seq", side) for w in ways}, "curves": c}
     return json.loads(json.dumps({"keeps": keeps, "saves": {sv: {side: x} for sv in SAVES}}))
 
@@ -637,6 +660,10 @@ def planted() -> dict:
            "never as inaccurate": (S_(lv=lv(short=1.3)), ["Whether it stands at equal accuracy is not settled: the more accurate arm was never within 1 point of the other's share of wrong pixels (1.3 points short)"], ["still"]), "just near enough": (S_(lv=lv(short=1.0)), [clear], ["not settled"]),
            "linear layers more accurate": (S_(side="lin", lv=lv(**{"epochs kept": False, "short": 1.4})), ["not settled: the linear layers are the more accurate side, and their earlier epochs were not kept"], ["still"]),
            "against linear layers": (S_(side="lin"), ["On reBEN, our decoder contradicts itself less where it gets L3 wrong when it writes its three levels in one sequence, coarse to fine, than when three linear layers name the classes, with the same training, and we found", "there one sequence is the more accurate and"], ["same codes"]),
+           "linear layers a little more accurate": (S_(side="lin", lv=lv(**{"wrong at L3, %": [58.35, 58.18], "as read": 4, "short": 0.7})), ["it is still 5.0 points (selection patches; there the linear layers are the more accurate by 0.2 points of the pixels, and both are compared as they are)."], ["earlier epoch", "one sequence is the more accurate"]),
+           "the same, in three of the four pairs": (S_(side="lin", lv=lv(**{"wrong at L3, %": [58.35, 58.33], "as read": 3})), ["the linear layers are the more accurate by less than 0.1 points of the pixels, and both are compared as they are, except in 1 of the 4 pairs of runs, where the sequence is the more accurate and was read at an earlier epoch)."], ["for this"]),
+           "the same, and it does not stand": (S_(side="lin", lv=lv(**{"wrong at L3, %": [58.9, 58.1], "as read": 4, "difference": -1.9})), ["so accuracy may explain it (selection patches; there the linear layers are the more accurate by 0.8 points of the pixels, and both are compared as they are)."], ["earlier epoch"]),
+           "codes named apart a little more accurate": (S_(lv=lv(**{"early": "side", "wrong at L3, %": [58.35, 58.18], "as read": 1})), ["naming each code on its own is the more accurate and was read at an earlier epoch for this"], ["as they are"]),
            "at five times the rate": (S_(side="lin", times=5), ["with the same training but at a fifth of the learning rate"], []),
            "another rate suits one arm": (S_(rate={"rate": 2e-5, "tops": {"seq": {2e-5: 40.0, 1e-4: 39.0}, "code": {2e-5: 40.0, 1e-4: 40.6}}}), ["; at the other rate, 1e-4, naming each code on its own would have scored 0.6 points higher on the selection patches" + no3], ["writing one after another would"]),
            "a rate is lost": (S_(rate={"rate": 2e-5, "tops": {"seq": {2e-5: 40.0, 1e-4: None}, "code": {2e-5: 40.0, 1e-4: 45.0}}}, **{"other rate": None}), ["; the rate 1e-4 is out because writing one after another came apart there; at the other rate, 1e-4, naming each code on its own would have scored 5.0 points higher"], []),
@@ -644,16 +671,20 @@ def planted() -> dict:
            "the other rate turns it round": (S_(**{"other rate": {"rate": 1e-4, "difference": 3.0}}), ["At the other rate (1e-4, one seed, selection patches) the difference goes the other way, by 3.0 points"], []),
            "does not follow its map": (S_(kept="no"), ["But its finer levels hardly follow the L1 map it wrote (at most 0.1, where 1 is always), so it is not shown that its lead comes from reading that map."], []), "follows its map": (S_(kept="yes"), [clear], ["follow"]),
            "ruled out, follows": (S_("ruled out", "ruled out", kept="yes"), ["naming each code on its own, although its finer levels follow the coarse map it wrote (two seeds)"], []), "open, does not follow": (S_("open", "open", kept="no"), ["Its finer levels do not follow the coarse map it wrote, so this training did not bring that into use."], ["But"])}
-    x = lambda clear=True, why="WHY", less=False, hardly=False, level=False: {"clear": clear, "why": None if clear else why, "less": less, "hardly": hardly, "level": level}
+    x = lambda clear=True, why="WHY", less=False, hardly=False, level=False, mixed="": {"clear": clear, "why": None if clear else why, "less": less, "mixed": mixed, "hardly": hardly, "level": level}
     B = lambda p, q, side="code", times=(1, 1): both(p, q, side, times)
     V = lambda *q, **kw: summary(facts(*q, **{k: v for k, v in kw.items() if k != "lv" or v}) | ({"level": {"code": None}} if kw.get("lv") == 0 else {}), "code")
     pixels = lambda b, d: {(s, w): v for s in ("seq", "code") for w, v in (("best", b), ("draw", d), ("vote", 25.0))}
     two, one = "On MM-5B and on reBEN, with the same codes and the same training, our decoder's three levels contradict each other less where L3 is wrong when it writes them one after another than when it names each code on its own", "So this holds for one dataset and is not a general statement."
     out |= {"both clear": (B(x(), x()), [two + " (two seeds on each, not confirmed by a third; checked at equal accuracy on reBEN only)."], ["accurate that way"]), "both clear, both checked": (B(x(level=True), x()), ["checked at equal accuracy on both"], []),
             "both clear, less accurate on one": (B(x(), x(less=True)), [two + ", but it is less accurate that way on reBEN (two seeds"], ["on MM-5B (", "on both ("]), "both clear, less accurate on both": (B(x(less=True), x(less=True)), ["less accurate that way on both ("], []),
+            "both clear, mixed on one": (B(x(), x(mixed="higher at L2, lower at L3")), [two + ", but its accuracy is mixed on reBEN: higher at L2, lower at L3 (two seeds on each"], ["less accurate", "on MM-5B ", "on both:"]),
+            "both clear, mixed alike on both": (B(x(mixed="higher at L2, lower at L3"), x(mixed="higher at L2, lower at L3")), [two + ", but its accuracy is mixed on both: higher at L2, lower at L3 (two seeds on each"], ["on reBEN higher"]),
+            "both clear, mixed on both": (B(x(mixed="higher at L2, lower at L3"), x(mixed="lower at L1, with more pixels right at L3")), [", but its accuracy is mixed on both: on MM-5B higher at L2, lower at L3; on reBEN lower at L1, with more pixels right at L3 (two seeds on each"], []),
+            "less accurate on one, mixed on the other": (B(x(less=True), x(mixed="higher at L2, lower at L3")), [", but it is less accurate that way on MM-5B, and its accuracy is mixed on reBEN: higher at L2, lower at L3 (two seeds on each"], ["on both ("]),
             "both clear, one hardly follows": (B(x(hardly=True), x()), ["On MM-5B its finer levels hardly follow the L1 map it wrote"], ["On reBEN its finer"]),
             "reBEN alone": (B(x(False), x()), ["On reBEN, with the same codes", "(two seeds, not confirmed by a third). On MM-5B we have no clear lead: WHY. " + one], ["On MM-5B and on reBEN"]), "MM-5B alone": (B(x(), x(False), "code"), ["On MM-5B, with the same codes", "On reBEN we have no clear lead: WHY. " + one], []),
-            "reBEN alone, less accurate": (B(x(False, less=True), x(less=True)), ["on its own, but it is less accurate that way (two seeds"], []), "neither": (B(x(False, "A"), x(False, "B")), ["We have no clear lead on either dataset for writing the three levels one after another over naming each code on its own. On MM-5B: A. On reBEN: B."], ["less where"]),
+            "reBEN alone, less accurate": (B(x(False, less=True), x(less=True)), ["on its own, but it is less accurate that way (two seeds"], []), "reBEN alone, mixed": (B(x(False, mixed="lower at L1"), x(mixed="higher at L2, lower at L3")), ["on its own, but its accuracy is mixed: higher at L2, lower at L3 (two seeds, not"], ["lower at L1", "mixed on"]), "neither": (B(x(False, "A"), x(False, "B")), ["We have no clear lead on either dataset for writing the three levels one after another over naming each code on its own. On MM-5B: A. On reBEN: B."], ["less where"]),
             # from the numbers to that sentence: MM-5B's rule for a clear lead, and every reason why there is none
             **{f"MM-5B, {n}": (B(V(data="MM-5B", **kw), V()), [("On MM-5B and on reBEN, with the same" if why is None else f"On MM-5B we have no clear lead: {why}. {one}"), *more], []) for n, (kw, why, more) in {
                 "inside the control, no check": ({"lv": 0, "wrong": pixels(32.4, 32.4)}, None, ["checked at equal accuracy on reBEN only"]), "just outside, no check": ({"lv": 0, "wrong": pixels(32.6, 30.0)}, WHY["outside"], []),
@@ -665,9 +696,15 @@ def planted() -> dict:
                 "more": (("more", "more"), {"lv": lv(difference=5.0)}, WHY["more"]), "ruled out": (("ruled out", "ruled out"), {}, WHY["ruled out"]), "open": (("open", "open"), {}, WHY["open"]), "two words": (("fewer", "open"), {}, WHY["split"]),
                 "small": ((), {"C": {"code": {"best": cmp(-1.4), "draw": cmp(-1.4)}}}, WHY["small"]), "small in one way": ((), {"C": {"code": {"best": cmp(-4.0), "draw": cmp(-1.4)}}}, WHY["small"] + " in one of the two ways of reading"),
                 "does not stand": ((), {"lv": lv(difference=-2.0)}, WHY["does not"]), "not settled": ((), {"lv": lv(short=1.4)}, WHY["not settled"])}.items()},
+            **{f"accuracy on both, {n}": (B(V(data="MM-5B"), V("fewer", "fewer", q)), [f"on its own, but {want} (two seeds on each"], never) for n, (q, want, never) in {
+                "a loss at L3 beside a gain at L2": ((0, 1.6, -4.8, 0), "its accuracy is mixed on reBEN: higher at L2, lower at L3", ["pixels right"]), "the same, fewer pixels": ((0, 1.6, -4.8, -1.5), "its accuracy is mixed on reBEN: higher at L2, lower at L3", ["pixels right"]),
+                "a loss at L1, fewer pixels": ((-2.0, 1.6, 0, -1.5), "its accuracy is mixed on reBEN: higher at L2, lower at L1, with fewer pixels right at L3", []), "lower, more pixels": ((-2.0, -1.6, -3.5, 1.5), "its accuracy is mixed on reBEN: lower at L1, L2 and L3, with more pixels right at L3", []),
+                "higher, fewer pixels": ((2.0, 0, 3.5, -1.5), "its accuracy is mixed on reBEN: higher at L1 and L3, with fewer pixels right at L3", []), "fewer pixels alone": ((0, 0, 0, -1.5), "it is less accurate that way on reBEN", ["mixed"])}.items()},
+            "accuracy on both, no loss": (B(V(data="MM-5B", acc=(0, 0, 0, 0)), V("fewer", "fewer", (2.0, 0, 3.5, 1.5))), [two + " (two seeds on each"], ["accurate that way", "mixed"]),
             **{f"MM-5B's file, {n}": (joined(mm_file(*q, **kw), {sv: {s: V() for s in ("code", "lin")} for sv in SAVES}, sv, side, (1, 1)), want, never) for n, (q, kw, sv, side, want, never) in {
                 "a lead that stands": (("code",), {}, "score", "code", ["On MM-5B and on reBEN, with the same codes", "checked at equal accuracy on both"], ["less accurate"]),
                 "less accurate, does not follow": (("code",), {"acc": -4.0, "keeps": "no"}, "score", "code", ["but it is less accurate that way on MM-5B (two seeds", "On MM-5B its finer levels hardly follow"], []),
+                "higher at L1, lower at L3": (("code",), {"acc": -4.0, "at1": 2.0}, "score", "code", ["but its accuracy is mixed on MM-5B: higher at L1, lower at L3 (two seeds on each"], ["less accurate"]),
                 "the other save says nothing on the map it follows": (("code",), {"keeps": "no"}, "loss", "code", ["On MM-5B and on reBEN"], ["hardly follow"]),
                 "accuracy alone": (("code",), {"lead": 0.0}, "score", "code", [f"On MM-5B we have no clear lead: {WHY['does not']}. {one}"], []),
                 "the other arm more accurate by 4 points": (("code",), {"at": 57.0, "wrong": 31.0}, "score", "code", ["checked at equal accuracy on reBEN only"], []), "the same, outside the control": (("code",), {"at": 57.0}, "score", "code", [f"On MM-5B we have no clear lead: {WHY['outside']}."], []),
@@ -692,6 +729,7 @@ def true(t: str, f: dict, side: str) -> list:
     lead = b == d == -1
     size = [abs(C[k]["difference"]) > (2.1 if (w3["seq", k] - w3[side, k]) * -np.sign(C[k]["difference"]) > 0 else 1.4) for k in WAYS]
     near_ = l["epochs kept"] and l["short"] <= 1
+    plain = side == "lin" and l["wrong at L3, %"][0] > l["wrong at L3, %"][1]         # the linear layers are the more accurate side: nothing of theirs can be read earlier
     same = near_ and l["difference"] * C["best"]["difference"] > 0 and abs(l["difference"]) > max(2.1, l["noise"])
     says = {"less, both ways": ("contradicts itself less where" in t, lead), "more, both ways": ("contradicts itself more where" in t, b == d == 1), "ruled out": ("does not make our decoder contradict itself less by more" in t, all(not_more)),
             "open": ("we did not find that writing" in t, not any(not_more) and b == d == 0), "two words": ("one sequence against" in t, (b, not_more[0]) != (d, not_more[1])),
@@ -700,7 +738,8 @@ def true(t: str, f: dict, side: str) -> list:
             "each level named": (sorted({k for k in LV if f"at L{k}" in t.replace("right at L3", "").replace("; at L3 we found", "").replace("wrong at L3", "")}), sorted(k for k in LV if lv[k])),
             "under the bar": ("under our bar" in t, lv[3] != 0 and abs(a["miou3"]["difference"]) < 3), "still": ("it is still" in t, whole and all(size) and same), "no larger": ("no larger than accuracy alone can make" in t, whole and not all(size)),
             "not settled": ("not settled" in t, whole and all(size) and not near_), "accuracy may explain it": ("accuracy may explain it" in t, whole and all(size) and near_ and not same),
-            "which way the early arm pushes": ("less training alone may add" in t, whole and all(size) and near_ and (l["early"] == "side") == (C["best"]["difference"] < 0)),
+            "which way the early arm pushes": ("less training alone may add" in t, whole and all(size) and near_ and not plain and (l["early"] == "side") == (C["best"]["difference"] < 0)),
+            "read earlier": ("was read at an earlier epoch for this" in t, whole and all(size) and near_ and not plain), "as they are": ("the linear layers are the more accurate by" in t and "both are compared as they are" in t, whole and all(size) and near_ and plain),
             "third seed": ("not confirmed by a third" in t, b != 0 or d != 0), "chance": ("by chance alone" in t, side == "code" and d == -1 and b != d)}
     v = verdict(f, side)
     says["clear"] = (v["clear"], lead and all(size) and same)
@@ -708,16 +747,39 @@ def true(t: str, f: dict, side: str) -> list:
     return [k for k, (x, y) in says.items() if x != y]
 
 
+def true_of_both(t: str, x: list, side: str) -> list:
+    """The same for the sentence on both datasets. x: (dataset, its facts, whether its lead is clear), MM-5B first. A loss at any level or in the pixels right at L3 must be named with its dataset."""
+    sign = lambda c: int(np.sign(c["difference"])) if abs(c["difference"]) > c["largest_seed_gap"] and c["ci"][0] * c["ci"][1] > 0 else 0
+    names, wrong = [n for n, _, clear in x if clear], []
+    on = lambda m: [] if not m else names if m[1] == "both" or not m[1] else [m[1]]
+    less, mix = re.search(r"it is less accurate that way(?: on (both|MM-5B|reBEN))?", t), re.search(r"its accuracy is mixed(?: on (both|MM-5B|reBEN))?: (.*?) \(two seeds", t)
+    if (less or mix) and len(names) == 2 and not all(m[1] for m in (less, mix) if m):
+        wrong.append("a loss without its dataset")
+    for n, f, clear in x:
+        s, p = [sign(f["acc"][side][f"miou{k}"]) for k in LV], sign(f["acc"][side]["right3"])
+        down, up = min(s) < 0 or p < 0, max(s) > 0 or p > 0
+        if (n in on(less)) != (clear and down and not up) or (n in on(mix)) != (clear and down and up):
+            wrong.append(f"{n}: the loss")
+        elif n in on(mix):
+            own = mix[2] if f"on {n} " not in mix[2] else mix[2].split(f"on {n} ")[1].split("; on ")[0]
+            said = {w: sorted(map(int, re.findall(r"L(\d)", q[1]))) if (q := re.search(rf"{w} at ((?:L\d(?:, | and )?)+)", own)) else [] for w in ("higher", "lower")}
+            if said != {"higher": [k for k, v in zip(LV, s) if v > 0], "lower": [k for k, v in zip(LV, s) if v < 0]} or ("more pixels right" in own) != (p > 0 and s[2] <= 0) or ("fewer pixels right" in own) != (p < 0 and s[2] >= 0):
+                wrong.append(f"{n}: the levels")
+    if t.startswith("On MM-5B and on reBEN") != (len(names) == 2) or ("not a general statement" in t) != (len(names) == 1) or t.startswith("We have no clear lead on either") != (not names):
+        wrong.append("which case")
+    return wrong
+
+
 def r9() -> dict:
     P = planted()
     miss = {k: [q for q in want if q not in t] + [f"NOT: {q}" for q in never if q in t] for k, (t, want, never) in P.items()}
     names = list(P)
     other = [k for k, n in zip(names, names[1:] + names[:1]) if all(q in P[n][0] for q in P[k][1])]      # every sentence held against the next case's
-    g, wrong, seen = np.random.default_rng(0), {}, {}
+    g, wrong, seen, pair, joint, blind = np.random.default_rng(0), {}, {}, {}, {}, 0
     for i in range(20_000):
         side = ("code", "lin")[i % 2]
         draw = lambda s, first: cmp(float(g.normal(0, s)), float(g.uniform(0.2, 3.0)), float(g.uniform(0, 2.6)), first)
-        l = {"early": ("seq", "side")[int(g.integers(2))], "epochs kept": True, "difference": float(g.normal(-2, 3)), "four": [], "short": float(max(0, g.normal(0, 1))), "noise": float(g.uniform(0, 4)), "wrong at L3, %": [60, 60]}
+        l = {"early": ("seq", "side")[int(g.integers(2))], "epochs kept": True, "difference": float(g.normal(-2, 3)), "four": [], "short": float(max(0, g.normal(0, 1))), "noise": float(g.uniform(0, 4)), "as read": int(g.integers(5)), "wrong at L3, %": [float(g.uniform(58, 60)), float(g.uniform(58, 60))]}
         if side == "lin":
             l |= {"early": "seq", "epochs kept": l["short"] <= 1 or i % 4 == 1}
         f = facts(side=side, lv=l, C={side: {k: draw(3.0, 12.0) for k in ("best", "draw", "vote")}}, wrong3={(s, w): float(g.uniform(55, 65)) for s in ("seq", side) for w in ("best", "draw", "vote")},
@@ -726,10 +788,23 @@ def r9() -> dict:
         seen[kind[0]] = seen.get(kind[0], 0) + 1
         for q in true(t, f, side):
             wrong.setdefault(q, []).append(t)
+        if i % 4 > 1:                                                                 # with the last facts of this side, as the two datasets; more often than not with a planted lead that is clear
+            f = f | ({"C": {side: {k: cmp(-9.0) for k in ("best", "draw", "vote")}}, "level": {side: l | {"difference": -9.0, "noise": 1.0, "short": 0.2, "epochs kept": True}}} if g.random() < 0.6 else {})
+            if side in pair:
+                q = pair.pop(side) | {"data": "MM-5B"}
+                x = [("MM-5B", q, verdict(q, side)["clear"]), ("reBEN", f, verdict(f, side)["clear"])]
+                t = both(summary(q, side), summary(f, side), side, (1, 1))
+                n = f"{sum(c for *_, c in x)} clear"
+                joint[n] = joint.get(n, 0) + 1
+                for w in true_of_both(t, x, side):
+                    wrong.setdefault(f"both: {w}", []).append(t)
+                blind += bool(true_of_both(both(*(summary(z, side) | {"mixed": ""} for _, z, _ in x), side, (1, 1)), x, side))      # the control: the sentence without its word on a mixed accuracy
+            else:
+                pair[side] = f
     whole = [k for k, (t, *_) in P.items() if "  " in t or ".." in t or not t.endswith(".") or " None" in t or "nan" in t]
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "planted.md").write_text("# Planted answers (no result stands in here)\n\n" + "\n".join(f"- **{k}:** {t}" for k, (t, *_) in P.items()) + "\n")
-    return {"ok": not any(miss.values()) and not wrong and not whole and len(seen) == 5, "ctrl": len(other) <= 0.1 * len(P), "missed": {k: v for k, v in miss.items() if v}, "false": {k: (len(v), v[0]) for k, v in wrong.items()}, "badly written": whole, "cases": len(P), "random": seen,
+    return {"ok": not any(miss.values()) and not wrong and not whole and len(seen) == 5 and len(joint) == 3, "ctrl": len(other) <= 0.1 * len(P) and blind > 100, "missed": {k: v for k, v in miss.items() if v}, "false": {k: (len(v), v[0]) for k, v in wrong.items()}, "badly written": whole, "cases": len(P), "random": seen, "on both datasets": joint, "a mixed accuracy left out, noticed": blind,
             "another case's sentence would do": other}
 
 
@@ -746,14 +821,21 @@ def r10() -> dict:
     lone = level([run(b, 5), run(b2, 5)], [run([59.0]), run([59.4])], quiet()[:1])
     close = level([run(b, 5), run(b2, 5)], [run([64.7]), run([64.9])], quiet()[:1])   # more accurate by at most 1 point in every pair: the epochs that are read, as they are
     point = level([run(a, 5), run(a2, 5)], [run([65.0]), run([65.6])], quiet()[:1])   # the linear layers: single epochs, read late, against early sequences
-    mixed = level([run([80, 65.0], 5), run([80, 63.0], 5)], [run([82, 64.6]), run([82, 65.4])], quiet())
+    split = level([run([80, 65.0], 5), run([80, 63.0], 5)], [run([82, 64.6]), run([82, 65.4])], quiet())
     back = at_error([(70, 1.0), (60, 2.0), (66, 3.0), (58, 4.0)], 64)                 # an epoch that went back: the last crossing counts
     naive = float(np.mean([run(a)[-1][1], run(a2)[-1][1]]) - np.mean([run(b)[-1][1], run(b2)[-1][1]]))      # without the check, accuracy alone looks like a lead
     raw = 100 * np.array([4, 6]) / np.array([10, 24])
-    ok = {"accuracy alone shows nothing": abs(none["difference"]) < 1e-9 and stands(none, -1) == "does not" and naive < -LOW, "a planted lead stands": abs(lead["difference"] + 5) < 1e-9 and stands(lead, -1) == "stands" and lead["early"] == "seq",
+
+    def storable(x) -> bool:                                                          # the counts give numpy's numbers, and the read stores what it makes of them
+        try:
+            return bool(json.dumps(x))
+        except TypeError:
+            return False
+    counted = lambda q: [(np.float64(w), np.float64(c)) for w, c in q]
+    ok = {"what the read stores": storable(level([counted(run(b, 5)), counted(run(b2, 5))], [counted(run([64.7])), counted(run([64.9]))], quiet()[:1])) and not storable(np.int64(1)), "accuracy alone shows nothing": abs(none["difference"]) < 1e-9 and stands(none, -1) == "does not" and naive < -LOW, "a planted lead stands": abs(lead["difference"] + 5) < 1e-9 and stands(lead, -1) == "stands" and lead["early"] == "seq",
           "read the other way round": abs(turned["difference"] + 5) < 1e-9 and stands(turned, -1) == "stands" and turned["early"] == "side", "falls short": abs(short["short"] - 3.6) < 1e-9 and stands(short, -1) == "not settled",
-          "no epochs kept": not lone["epochs kept"] and stands(lone, -1) == "not settled", "a little more accurate, no epochs kept": close["epochs kept"] and abs(close["short"] - 0.9) < 1e-9 and stands(close, -1) == "stands" and abs(
-              close["difference"] - np.mean([law(x) - 5 - law(y) for x in (65.0, 65.6) for y in (64.7, 64.9)])) < 1e-9, "one pair the other way round": abs(mixed["short"] - 0.4) < 1e-9 and mixed["early"] == "seq", "single epochs beside": abs(point["difference"] + 5) < 1e-9 and stands(point, -1) == "stands", "the last crossing": abs(back[0] - 3.25) < 1e-9 and back[1] == 0,
+          "no epochs kept": not lone["epochs kept"] and stands(lone, -1) == "not settled", "a little more accurate, no epochs kept": close["as read"] == 4 and point["as read"] == lead["as read"] == 0 and close["epochs kept"] and abs(close["short"] - 0.9) < 1e-9 and stands(close, -1) == "stands" and abs(
+              close["difference"] - np.mean([law(x) - 5 - law(y) for x in (65.0, 65.6) for y in (64.7, 64.9)])) < 1e-9, "one pair the other way round": abs(split["short"] - 0.4) < 1e-9 and split["early"] == "seq" and split["as read"] == 1, "single epochs beside": abs(point["difference"] + 5) < 1e-9 and stands(point, -1) == "stands", "the last crossing": abs(back[0] - 3.25) < 1e-9 and back[1] == 0,
           "one arm's runs": abs(none["noise"]) < 1e-9, "counts": np.allclose([wrong_of([100, 0, 0, 24, 6]), contra_of([100, 0, 0, 24, 6])], [24, raw[1]]), "the lead's sign": stands(lead, 1) == "does not"}
     return {"ok": all(ok.values()), "ctrl": stands(lead, -1) != stands(none, -1), "failed": [k for k, v in ok.items() if not v], "naive difference": naive}
 
