@@ -68,20 +68,22 @@ def s3(N, W, R) -> tuple:
         return "R not clear", "On the same tokens TerraMind-B and our specialist are not told apart, so there is nothing to split."
     n, w, R = (x if r == 1 else neg(x) for x in (N, W, R))
     lead = "TerraMind-B" if r == 1 else "our specialist"
-    d, p = f"the {R[0]:.2f} points by which {lead} is ahead on the same tokens", lambda x: f"{x[0]:.2f}"
+    p, ahead = lambda x: f"{x[0]:.2f}", f"by which {lead} is ahead on the same tokens"
+    d = f"the {p(R)} points {ahead}"
+    whole = lambda x: f"{p(x)} points, {'more than ' if p(x) != p(R) else ''}the whole distance of {p(R)} {ahead}"      # the case is decided unrounded, the words are not to contradict the digits
     a, b = side(n), side(w)
     if a == 1 and b == 1:
         return "both", f"Of {d}, {p(n)} lie between the networks and {p(w)} go with our own way."
     if b == 1 and a == 0:
         rest = f"between the networks no difference was found, and up to {n[2]:.2f} is not ruled out."
-        return ("our way", f"Of {d}, {p(w)} go with our own way; {rest}") if w[0] <= R[0] else ("our way, more than all", f"Our own way accounts for {p(w)} points, more than the whole distance of {p(R)}; {rest}")
+        return ("our way", f"Of {d}, {p(w)} go with our own way; {rest}") if w[0] <= R[0] else ("our way, more than all", f"Our own way accounts for {whole(w)}; {rest}")
     if a == 1 and b == 0:
         rest = f"for our own way no difference was found, and up to {w[2]:.2f} is not ruled out."
-        return ("networks", f"Of {d}, {p(n)} lie between the networks; {rest}") if n[0] <= R[0] else ("networks, more than all", f"The networks account for {p(n)} points, more than the whole distance of {p(R)}; {rest}")
+        return ("networks", f"Of {d}, {p(n)} lie between the networks; {rest}") if n[0] <= R[0] else ("networks, more than all", f"The networks account for {whole(n)}; {rest}")
     if b == 1 and a == -1:
-        return "our way, networks take back", f"Our own way accounts for {p(w)} points, more than the whole distance of {p(R)}; the other part takes {-n[0]:.2f} of it back."
+        return "our way, networks take back", f"Our own way accounts for {whole(w)}; the other part takes {-n[0]:.2f} of it back."
     if a == 1 and b == -1:
-        return "networks, our way takes back", f"The networks account for {p(n)} points, more than the whole distance of {p(R)}; the other part takes {-w[0]:.2f} of it back."
+        return "networks, our way takes back", f"The networks account for {whole(n)}; the other part takes {-w[0]:.2f} of it back."
     return "not split", f"The seeds do not split {d}."
 
 
@@ -121,7 +123,7 @@ def reading(TK: dict, TO: dict, S: dict, form_tk: str = "mean", form_to: str = "
         two, (case, three), (case2, three2) = s2(W, name), s3(N, W, R), s3(N2, W2, R2)
         if side(W2) != side(W):
             two = two[:-1] + f"; at the last save the words are others: {fmt(W2)}, {WAYS[side(W2)]}."
-        if case2 != case:
+        if (case2, side(R2)) != (case, side(R)):                              # another kind of split, or the same kind with the other one ahead
             three = three[:-1] + f"; at the last save it would read: \"{three2}\""
         alt = {}
         for dec, label in K.DECODES[1:]:
@@ -138,7 +140,7 @@ def reading(TK: dict, TO: dict, S: dict, form_tk: str = "mean", form_to: str = "
                 Wb, Rb = w([(1, ben["TO"][MAIN]), (-1, ben["S"])]), w([(1, ben["TK"][MAIN]), (-1, ben["S"])])
                 cb, tb = s3(Nb, Wb, Rb)
                 beside |= {"W": Wb, "R": Rb, "case": cb}
-                add += f"; TerraMind's way minus our own way reads {fmt(Wb)}, {'other words' if side(Wb) != side(W) else 'the same words'}; the split would {'read: ' + chr(34) + tb + chr(34) if cb != case else 'be of the same kind'}"
+                add += f"; TerraMind's way minus our own way reads {fmt(Wb)}, {'other words' if side(Wb) != side(W) else 'the same words'}; the split would {'read: ' + chr(34) + tb + chr(34) if (cb, side(Rb)) != (case, side(R)) else 'be of the same kind, with the same one ahead' if side(R) else 'have nothing to split either'}"
             else:
                 add += f"; our stored test answers have not been scored in {o} F1, so our own way does not stand in it"
             three += f" Beside, {add}."
@@ -157,9 +159,17 @@ def reading(TK: dict, TO: dict, S: dict, form_tk: str = "mean", form_to: str = "
         line = s4(mean[q], q, {t: per[t][q] for t in TASKS})
         text.append(line if q == "N" or not off else f"No claim, because of {listed([NAME[t] for t in off])}: {line}")
     if ben:
-        x = F.over_tasks([[(1, (ben["TK"] if t == "ben" else TK[t])[MAIN]), (-1, (ben["TO"] if t == "ben" else TO[t])[MAIN])] for t in TASKS])
+        o, at, words = other(avg), lambda who, x, t: (ben[who] if t == "ben" else x[t])[MAIN], lambda x, q: "the same words" if side(x) == side(mean[q]) else "other words"
+        x = F.over_tasks([[(1, at("TK", TK, t)), (-1, at("TO", TO, t))] for t in TASKS])
+        line = f"These means have BEN in {avg} F1. With BEN in {o} F1 TerraMind-B minus our network reads {fmt(x)} on average, {words(x, 'N')}"
         mean["N with BEN in the other average"] = x
-        text.append(f"These means have BEN in {avg} F1. With BEN in {other(avg)} F1 TerraMind-B minus our network reads {fmt(x)} on average, {'other words' if side(x) != side(mean['N']) else 'the same words'}.")
+        if ben["S"]:
+            y = F.over_tasks([[(1, at("TO", TO, t)), (-1, ben["S"] if t == "ben" else S[t]["headline"])] for t in TASKS])
+            line += f"; TerraMind's way minus our own way reads {fmt(y)}, {words(y, 'W')}{', again without a claim' if off else ''}"
+            mean["W with BEN in the other average"] = y
+        else:
+            line += f"; our stored test answers have not been scored in {o} F1, so the mean of our own way stands in {avg} F1 alone"
+        text.append(line + ".")
     text += [CANNOT, "Intervals are 95% over the seeds (Welch), both networks at their lowest-loss saves; the last saves and the test samples' intervals stand beside in the record."]
     return {"per_task": per, "means": mean, "ben_score": avg, "no_claim_on_W": list(off), "text": text}
 
@@ -274,7 +284,7 @@ def cmd_test(a) -> int:
     want = {"both": go(3, 5), "our way": go(.1, 5), "our way, more than all": go(-.1, 5), "networks": go(5, .1), "networks, more than all": go(5, -.1), "our way, networks take back": go(-3, 7), "networks, our way takes back": go(7, -3),
             "R not clear": go(3, -3), "not split": go(.7, .7, noise=1.6)}
     turned = {"both": go(-3, -5), "our way": go(-.1, -5), "our way, more than all": go(.1, -5), "networks": go(-5, -.1), "networks, more than all": go(-5, .1), "our way, networks take back": go(3, -7), "networks, our way takes back": go(-7, 3)}
-    r = {f"case {k}": case(v) == k for k, v in want.items()} | {f"case {k}, our specialist ahead": case(v) == k and ("by which our specialist is ahead" in T(v) or "whole distance" in T(v)) for k, v in turned.items()}
+    r = {f"case {k}": case(v) == k for k, v in want.items()} | {f"case {k}, our specialist ahead": case(v) == k and "by which our specialist is ahead" in T(v) and "by which TerraMind-B is ahead" not in T(v) for k, v in turned.items()}
     both, back = T(want["both"]), T(turned["both"])
     r |= {
         "N above": "TerraMind-B scores higher than our pretrained network on CloudSen12, by +3.00 points" in both, "N below, positive points": "our pretrained network scores higher than TerraMind-B on CloudSen12, by +3.00 points" in back,
@@ -283,8 +293,8 @@ def cmd_test(a) -> int:
         "W open": "the seeds do not tell our own way and TerraMind's way apart on our network: +0.10 points" in T(want["networks"]),
         "both parts add up": "Of the 8.00 points by which TerraMind-B is ahead on the same tokens, 3.00 lie between the networks and 5.00 go with our own way." in both and "Of the 8.00 points by which our specialist is ahead on the same tokens, 3.00 lie between the networks and 5.00 go with our own way." in back,
         "the far end": f"up to {want['our way']['per_task']['cloudsen12']['N'][2]:.2f} is not ruled out" in T(want["our way"]) and f"up to {-turned['our way']['per_task']['cloudsen12']['N'][1]:.2f} is not ruled out" in T(turned["our way"]),
-        "more than all": "Our own way accounts for 5.00 points, more than the whole distance of 4.90" in T(want["our way, more than all"]) and "The networks account for 5.00 points, more than the whole distance of 4.90" in T(want["networks, more than all"]),
-        "takes back": "Our own way accounts for 7.00 points, more than the whole distance of 4.00; the other part takes 3.00 of it back." in T(want["our way, networks take back"]) and "The networks account for 7.00 points" in T(want["networks, our way takes back"]),
+        "more than all": "Our own way accounts for 5.00 points, more than the whole distance of 4.90 by which TerraMind-B is ahead on the same tokens; between" in T(want["our way, more than all"]) and "The networks account for 5.00 points, more than the whole distance of 4.90" in T(want["networks, more than all"]),
+        "takes back": "Our own way accounts for 7.00 points, more than the whole distance of 4.00 by which TerraMind-B is ahead on the same tokens; the other part takes 3.00 of it back." in T(want["our way, networks take back"]) and "The networks account for 7.00 points" in T(want["networks, our way takes back"]),
         "nothing to split": "so there is nothing to split" in T(want["R not clear"]), "not split": "The seeds do not split the 1.40 points" in T(want["not split"]),
         "the worst for us": "TerraMind-B scores higher than our pretrained network" in T(go(12, .0)) and "Of the 12.00 points by which TerraMind-B is ahead on the same tokens, 12.00 lie between the networks" in T(go(12, .0)),
         "W's list beside every task": all("does not say what part of it matters" in q for q in want["both"]["text"][:4]) and "corrected for class frequency" in both and "corrected for class frequency" not in want["both"]["text"][3] and "acquisition" not in both,
@@ -294,9 +304,12 @@ def cmd_test(a) -> int:
         and f"{JOIN}, and how the dates are joined (TerraMind-B's: joined in date order; ours: averaged). On" in T(go(3, 5, form=("concat", "mean")), 3) and "our network higher. This difference also holds" in T(go(3, 5, last=(-3, 5)), 3),
         "last save, the same words": "at the last save" not in both, "last save, N": "at the last save the words are others: -3.00 points" in T(go(3, 5, last=(-3, 5))) and "our network higher" in T(go(3, 5, last=(-3, 5))),
         "last save, W and the split": T(go(3, 5, last=(3, -5))).count("at the last save") == 2 and "at the last save it would read: \"Of the 2.00" not in T(go(3, 5, last=(3, 5.5))) and "TerraMind's way" in T(go(3, 5, last=(3, -5))),
+        "last save, the same kind with the other one ahead": all(f"at the last save it would read: \"{q}" in T(go(*x, last=y)) for x, y, q in (((.1, 5), (-.1, -5), "Of the 5.10 points by which our specialist is ahead"), ((-3, -5), (3, 5), "Of the 8.00 points by which TerraMind-B is ahead"), ((-3, 7), (3, -7), "Our own way accounts for 7.00")))
+        and "at the last save it would read" not in T(go(.1, 5, last=(.2, 5))) and "at the last save it would read" not in T(go(3, -3, last=(-3, 3))),
         "a decode that turns W": "against our own way without the class-frequency correction (66.00) the words are others: -1.00 points" in T(go(3, 5, plain=6)) and "our own way higher" in T(go(3, 5, plain=6)) and "with 8 plain samples" not in T(go(3, 5, plain=6)),
         "a decode that does not": "against our own way" not in T(go(3, 5, plain=1)) and "against our own way" not in T(go(3, 5, plain=6), 0),
-        "BEN in two averages": all(q in T(go(3, 5, two=(-2, 5)), 0) for q in ("on BEN in micro F1, by +3.00", "with BEN in macro F1 TerraMind-B minus our network reads -2.00 points", "other words; TerraMind's way minus our own way reads +5.00 points", "the split would read:")) and "the split would be of the same kind" in T(go(3, 5, two=(3, 4)), 0),
+        "BEN in two averages": all(q in T(go(3, 5, two=(-2, 5)), 0) for q in ("on BEN in micro F1, by +3.00", "with BEN in macro F1 TerraMind-B minus our network reads -2.00 points", "other words; TerraMind's way minus our own way reads +5.00 points", "the split would read:")) and "the split would be of the same kind, with the same one ahead" in T(go(3, 5, two=(3, 4)), 0)
+        and "the split would read: \"Of the 8.00 points by which our specialist is ahead" in T(go(3, 5, two=(-3, -5)), 0) and "the split would have nothing to split either" in T(go(3, -3, two=(-3, 3)), 0),
         "our answers not scored in the other": "have not been scored in micro F1, so our own way does not stand in it" in T(go(3, 5, avg="macro", two=(3, 5), scored=False), 0) and "minus our own way reads" not in T(go(3, 5, avg="macro", two=(3, 5), scored=False), 0),
         "chosen in macro, said": CHOSEN_IN in T(want["both"], 0) and CHOSEN_IN not in T(go(3, 5, avg="macro"), 0) and F.NO_MACRO in T(go(3, 5, avg="macro"), 0) and F.NO_MACRO not in T(want["both"], 0) and CHOSEN_IN not in both,
         "no claim": "No claim: On CloudSen12 our network scores higher" in T(go(3, 5, off=("cloudsen12",))) and "No claim: Of the 8.00" in T(go(3, 5, off=("cloudsen12",))) and "No claim" not in T(go(3, 5, off=("cloudsen12",)), 0)
@@ -307,6 +320,10 @@ def cmd_test(a) -> int:
         and T(turned["both"], 5).startswith("Over the four tasks, our network scores higher trained and read our own way than trained TerraMind's way, by +5.00") and "TerraMind's way is clearly ahead on 0 of the 4 tasks and our own way on 4." in T(turned["both"], 5)
         and "clearly ahead on 1 of the 4 tasks" in T(go(3, 5, task="pastis"), 4) and "do not tell the two networks apart on average" in T(go(.1, .1, noise=4), 4),
         "the mean with BEN in the other": "With BEN in macro F1 TerraMind-B minus our network reads" in T(go(3, 5, two=(-9, 5)), 6) and "other words" in T(go(3, 5, two=(-9.5, 5)), 6) and len(want["both"]["text"]) == 8 and len(go(3, 5, two=(3, 5))["text"]) == 9,
+        "our own way's mean with BEN in the other": [(f"TerraMind's way minus our own way reads {fmt(v['means']['W with BEN in the other average'])}, {q}" in T(v, 6), round(v["means"]["W with BEN in the other average"][0], 9)) for v, q in ((go(3, 5, two=(3, 5)), "the same words."), (go(3, 5, two=(3, -15.5)), "other words."), (go(3, 5, two=(3, 1)), "the same words."))] == [(True, 5.0), (True, -.125), (True, 4.0)]
+        and T(go(3, 5, two=(3, 5), off=("pastis",)), 6).endswith("the same words, again without a claim."),
+        "or it is said to be missing": T(go(3, 5, avg="macro", two=(3, 5), scored=False), 6).endswith("our stored test answers have not been scored in micro F1, so the mean of our own way stands in macro F1 alone.") and "W with BEN in the other average" not in go(3, 5, avg="macro", two=(3, 5), scored=False)["means"],
+        "the words follow the digits": "accounts for 3.01 points, the whole distance of 3.01 by which" in s3((-.0098, -.4, .38), (3.0149, 2, 4), (3.0051, 2, 4))[1] and "accounts for 3.02 points, more than the whole distance of 3.01 by which" in s3((-.0099, -.4, .38), (3.0151, 2, 4), (3.0052, 2, 4))[1],
         "N + W = R": all(abs(v["per_task"][t]["N"][0] + v["per_task"][t]["W"][0] - v["per_task"][t]["R"][0]) < 1e-9 for v in want.values() for t in TASKS),
         "limits, unrounded": side((1, 1e-9, 2)) == 1 and side((1, 0.0, 2)) == 0 and side((1, -1e-9, 2)) == 0 and side((-1, -2, 0.0)) == 0 and side((-1, -2, -1e-9)) == -1,
         "share no larger than R": s3((-.001, -.4, .398), (5.0, 4, 6), (4.999, 4, 6))[0] == "our way, more than all" and s3((0.0, -.4, .4), (5.0, 4, 6), (5.0, 4, 6))[0] == "our way"}
