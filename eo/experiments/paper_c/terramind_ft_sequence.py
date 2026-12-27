@@ -9,12 +9,13 @@ The training loop is O_code's, the very function. Swapped in are the inputs (a c
 is named, and how codes are written: one after another, from the image tokens alone. The rule was written before any run (plan, Section 28).
 
     ref                                       CPU, `.venv`  our repo's own dataset and model on a few crops, for Q1 and Q2
-    gate                                      CPU  Q1-Q12, each with a control that must fail
+    gate                                      CPU  Q1-Q13, each with a control that must fail
     cost    --expect-gpu CARD                 20 steps on training crops, half against full precision, sequences a second; from it the hours and the cuts
     next                                      CPU  the next step for the card, or ALL, or why the arm waits
     train   --lr X --seed S --expect-gpu CARD               (--smoke gpu|cpu)
     foreign --run R --expect-gpu CARD         selection crops: do L2 and L3 follow another crop's L1 map?
     predict --run R --save score|loss --expect-gpu CARD     the test crops, for the chosen runs of the finished arm; needs sequence/GO_TEST
+    write   --job FOLDER                      the writing itself, on a card: a process that the three above start, end when it hangs, and start again
     apart   --run R --save score|loss --expect-gpu CARD     O_code's stored draws as maps, for its single draws and its joint vote
     count, read                               CPU  (JOBS processes)
 Q1 the training sequences are the ones our own dataset writes, coarse to fine: rows, places, targets (control: another order of the levels)
@@ -22,17 +23,22 @@ Q2 the network gives our repo's own hidden states on the whole sequence (control
 Q3 the loss is O_code's: from the states, by hand; a cell without a label changes nothing (control: every cell weighted alike)
 Q4 no code sees itself or a later one (control: an earlier one changes the scores)
 Q5 writing step by step gives the scores of one pass over the written sequence, at every step (control: another crop's stored states)
-Q6 a seed repeats the draws, they follow planted probabilities, the first sequence holds the most probable codes (control: another seed)
+Q6 a seed repeats the draws, they follow planted probabilities, the first sequence holds the most probable codes (control: another seed); a writing whose process
+   stops in the middle and is started again gives the same codes as one that does not (controls: another seed, a batch under another batch's random numbers);
+   every batch has one shape: the last one is filled up with other crops, whose codes are not returned
 Q7 do the finer levels follow L1: both measures read 1 on a writer that keeps to it, 0 on one that ignores it, one half on half of each (control: swapped)
 Q8 the order of the runs, the cuts from the measured hours, test maps only for the finished arm (control: one run short)
 Q9 every sentence from planted numbers, true of thousands of random intervals (control: another case's)
 Q10 a run stopped after an epoch and resumed ends at the same weights (control: the other seed)
-Q11 the maps written for reading give the scores the run itself read (control: another crop's image)
+Q11 the maps written for reading give the scores the run itself read (control: another crop's image). Q10's and Q11's small runs and Q6 use the network's first three layers
 Q12 the counts give Section 21's stored numbers on our own way's maps, scene by scene, and its sequences follow their L1 map (control: its levels drawn apart)
+Q13 the card's check, the same lines in small on the processor: everything but the hours passes (its own controls: one complete pass behind the next crop's codes,
+   and the most probable sequences where drawn ones belong)
 """
 import argparse
 import functools
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -56,7 +62,12 @@ NAME, FILE = "ours_sequence_lr{:g}_s{}", {"score": "top", "loss": "best"}
 BLOCK, S2 = G + 2, 15360 + 2                                                          # a block: start token, 196 codes, end token
 EO, BO = S2 + N, {k: S2 + N + k for k in LV}                                          # our table: the S2 block's rows, the codes', EO_MAP's, each level's BO_MAP
 READ = {k: slice(BLOCK * k, BLOCK * k + G) for k in LV}                               # a code is named from the token before it
-UNCUT, LIMIT, ROWS = 8.0, 10.0, 256                                                   # hours in all: up to the first nothing is cut; sequences written at once
+UNCUT, LIMIT = 8.0, 10.0                                                              # hours in all: up to the first nothing is cut
+FULL, CUT = S.DEPTH, int(os.environ.get("TMFT_LAYERS", 0))                            # CUT: the gate's smoke runs keep the first few layers only
+OTHER, NEAR, FAR, DRAWN = 2.0, 0.25, 0.1, 4                                            # the card's check. % of the codes that need not be one complete pass's best; nats, and the % of them that may lie further
+                                                                                      # behind its best; standard errors for draws. Measured on 27 December, 128 training crops, the card's half precision against
+                                                                                      # full precision: 0.72% and 0.007%. Two half-precision runs may differ somewhat more
+ROWS, MANY = 298, 48 * 9                                                              # sequences written at once: beside the optimizer (a sixth of the selection crops), and without it
 
 
 # ------------------------------------------------------------------------------------------------------- the sequence
@@ -76,7 +87,10 @@ def base_ids() -> list:
 def network(TF, seed: int, target: str = "codes", pretrained: bool = True):
     """O_code's network with its first weights. The table also holds the rows that a map block uses, as the base has them."""
     import torch
+    S.DEPTH = FULL
     m = O_CODE["network"](TF, seed, target, pretrained)
+    if CUT:
+        m.encoder.layers, S.DEPTH = m.encoder.layers[:CUT], CUT
     new = torch.empty(N + 4, S.DIM).normal_(0.0, S.STD)
     if pretrained:
         from safetensors import safe_open
@@ -128,6 +142,7 @@ def swap(*_):
     if TF.Data.__qualname__ == "Data":
         TF.PlainData, TF.Data = TF.Data, with_maps(TF)
     TF.forward = forward
+    TF.SAVE_EVERY = 1                                                                 # an epoch takes 8 minutes here, and this card stops now and then
     return TF
 
 
@@ -139,47 +154,63 @@ def turn(x, cos, sin):
 
 
 class Stored:
-    """Our decoder a few tokens at a time. The keys and values of the tokens before are kept, so a new token costs one token's work."""
+    """Our decoder one token at a time, for many sequences at once. The keys and values of the tokens before are kept, so a token costs one token's work. That is so little for a card
+    that the program sets the speed, and a layer is made of few operations: its norms' weights and the scales 1/8 and 1/64 are multiplied into its matrices once, queries, keys and
+    values come from one product, and a token's place turns the matrices of all layers at once, not each layer's queries and keys."""
 
-    def __init__(self, encoder, rows: int, length: int, dtype, dev):
+    def __init__(self, encoder, rows: int, dtype, dev):
         import torch
-        self.E, self.t = encoder, 0
-        self.k, self.v = (torch.empty(S.DEPTH, rows, S.KV, length, 64, dtype=dtype, device=dev) for _ in range(2))
+        self.E, self.n, self.t, qkv, self.rest = encoder, rows, 0, [], []
         f = torch.outer(torch.arange(4 * BLOCK, device=dev).float(), 1.0 / S.THETA ** (torch.arange(0, 64, 2, device=dev).float() / 64))
         self.cos, self.sin = (g(torch.cat([f, f], -1)) for g in (torch.cos, torch.sin))
+        self.kept = torch.empty(S.DEPTH, rows * S.KV, 4 * BLOCK, 2, 64, dtype=dtype, device=dev)          # of every place its key and its value, side by side
+        for b in encoder.layers:
+            A, M, first, second = b.self_attn, b.mlp, b.input_layernorm.weight, b.post_attention_layernorm.weight
+            q, k, v = ((A[p].weight * first).view(S.KV, -1, 64, S.DIM) for p in ("q_proj", "k_proj", "v_proj"))
+            qkv.append(torch.cat([q / 8, k, v], 1))                                   # three heads share a key and a value: (3, 3 + 1 + 1, 64, DIM)
+            self.rest.append([z.to(dtype).T for z in (A["o_proj"].weight, torch.cat([M["gate_proj"].weight, M["up_proj"].weight / 64]) * second, M["down_proj"].weight)])
+        self.a = torch.stack(qkv)
+        self.b = torch.cat([-self.a[..., 32:, :], self.a[..., :32, :]], -2)           # turn(x) = x cos + (-second half, first half) sin
+        self.b[:, :, 4] = 0                                                           # a value is not turned
+        self.c, self.s = (q[:, None, :, None].repeat(1, 5, 1, 1) for q in (self.cos, self.sin))
+        self.c[:, 4] = 1
+        self.now, self.w, self.h = torch.empty_like(self.a), torch.empty_like(self.a, dtype=dtype), torch.empty(rows, S.DIM, dtype=dtype, device=dev)
+        self.layers = [(w.view(-1, S.DIM).T, z, *r) for w, z, r in zip(self.w, self.kept, self.rest)]
 
-    def spread(self, w: int, length: int) -> None:
-        """What is stored so far, once for each of a crop's w sequences, with room for `length` tokens."""
-        def wide(z):
-            n = z.new_empty(z.shape[0], z.shape[1] * w, z.shape[2], length, z.shape[4])
-            n[:, :, :, :self.t] = z[:, :, :, :self.t].repeat_interleave(w, 1)
-            return n
-        self.k = wide(self.k)
-        self.v = wide(self.v)
+    def start(self, ids, w: int):
+        """(b, j) ids, the first tokens of b crops -> the last one's normed state (b, DIM), by the network's own layers. What is kept of a crop is kept for each of its w sequences."""
+        import torch
+        (b, j), out = ids.shape, []
+        cos, sin, kept = self.cos[:j], self.sin[:j], self.kept.view(S.DEPTH, b, w, S.KV, -1, 2, 64)[:, :, :, :, :j]
+        with torch.autocast("cuda", dtype=torch.float16, enabled=ids.is_cuda):
+            for o in range(0, b, 64):
+                x = self.E.embed_tokens(ids[o:o + 64])
+                for i, layer in enumerate(self.E.layers):
+                    h = layer.input_layernorm(x)
+                    k, v = (layer.self_attn[p](h).view(len(x), j, S.KV, 64).transpose(1, 2) for p in ("k_proj", "v_proj"))
+                    kept[i, o:o + 64, :, :, :, 0], kept[i, o:o + 64, :, :, :, 1] = turn(k, cos, sin)[:, None], v[:, None]
+                    x = layer(x, cos, sin)
+                out.append(self.E.norm(x[:, -1]))
+        self.t = j
+        return torch.cat(out)
 
     def __call__(self, ids):
-        """(n, j) ids, the next j tokens of n sequences (j > 1 only at the start) -> the last one's normed state (n, DIM)."""
+        """(n, 1) ids, the next token of every sequence -> its normed state (n, DIM)."""
+        import torch
         import torch.nn.functional as F
-        (n, j), t = ids.shape, self.t
-        if j > 1 and t:
-            raise ValueError("several tokens at once only at the start")
-        cos, sin, x = self.cos[t:t + j], self.sin[t:t + j], self.E.embed_tokens(ids)
-        for i, b in enumerate(self.E.layers):
-            h, A, M = b.input_layernorm(x), b.self_attn, b.mlp
-            q, k, v = (A[p](h).view(n, j, -1, 64).transpose(1, 2) for p in ("q_proj", "k_proj", "v_proj"))
-            q, k = turn(q, cos, sin).to(v.dtype), turn(k, cos, sin).to(v.dtype)
-            self.k[i, :, :, t:t + j], self.v[i, :, :, t:t + j] = k, v
-            if j > 1:
-                k, v = (z.repeat_interleave(S.HEADS // S.KV, 1) for z in (k, v))
-                y = F.scaled_dot_product_attention(q, k, v, is_causal=True).transpose(1, 2)
-            else:                                                                     # three heads share a key: (n, 3, 3, 64) on (n, 3, t + 1, 64)
-                a = (q.reshape(n, S.KV, -1, 64) / 8) @ self.k[i, :, :, :t + 1].transpose(-1, -2)
-                y = a.float().softmax(-1).to(v.dtype) @ self.v[i, :, :, :t + 1]
-            x = x + A["o_proj"](y.reshape(n, j, S.DIM))
-            h = b.post_attention_layernorm(x)
-            x = x + M["down_proj"](F.silu(M["gate_proj"](h)) * (M["up_proj"](h) / 64)).float() * 64
-        self.t += j
-        return self.E.norm(x[:, -1])
+        n, t, x = self.n, self.t, self.E.embed_tokens(ids[:, 0])
+        unit = lambda x: torch.mul(x, (x * x).mean(-1, keepdim=True).add_(S.EPS).rsqrt_(), out=self.h)      # a layer's norm; its weight is in the matrices
+        self.w.copy_(torch.mul(self.a, self.c[t], out=self.now).addcmul_(self.b, self.s[t]))
+        for qkv, kept, o, wide, down in self.layers:
+            y = torch.mm(unit(x), qkv).view(n * S.KV, 5, 64)
+            kept[:, t] = y[:, 3:]
+            past = kept[:, :t + 1]
+            share = torch.bmm(y[:, :3], past[:, :, 0].transpose(1, 2)).softmax(-1)
+            x = x + torch.mm(torch.bmm(share, past[:, :, 1]).view(n, S.DIM), o)
+            gate, up = torch.mm(unit(x), wide).chunk(2, -1)
+            x = torch.add(x, torch.mm(F.silu(gate) * up, down), alpha=64)
+        self.t += 1
+        return self.E.norm(x)
 
 
 def last_layer(m, k: int, dtype) -> tuple:
@@ -191,32 +222,37 @@ def last_layer(m, k: int, dtype) -> tuple:
     return c[0].weight[:, :, 0, 0].to(dtype), c[0].bias.to(dtype)
 
 
-def write(m, image, draws: int = 0, seed: int = 0, given=None, look=None):
+def draw_one(p, g):
+    """(n, N) probabilities -> (n,) drawn codes: torch.multinomial(p, 1), number for number, without its two checks, which wait for the card at every token."""
+    import torch
+    return (p / torch.empty_like(p).exponential_(1, generator=g)).argmax(-1)
+
+
+def write(m, image, draws: int = 0, seed: int = 0, given=None, look=None, sign=None):
     """image (B, 14, 14) -> (B, 1 + draws, 3, 196) codes, one after another, L1 to L3: first the sequence of most probable codes, then drawn ones.
-    given (B, 196): L1 codes in place of the model's own. look(level, cell, scores, stored) sees every step (Q5)."""
+    given (B, 196): L1 codes in place of the model's own. look(level, cell, scores, stored) sees every step (Q5). sign() is called when a level is written."""
     import torch
     import torch.nn.functional as F
     b, w, dev = len(image), 1 + draws, image.device
     half = dev.type == "cuda"
     dtype = torch.float16 if half else torch.float32
-    with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=half):
+    with torch.no_grad():
         one = lambda v, n=b: torch.full((n, 1), v, device=dev)
         ids = [one(15360), image.reshape(b, G), one(15361), one(BO[1])] + ([S2 + given, one(EO), one(BO[2])] if given is not None else [])
         ids = torch.cat(ids, 1)
-        st = Stored(m.encoder, b, ids.shape[1], dtype, dev)
-        h = st(ids).repeat_interleave(w, 0)
-        st.spread(w, 4 * BLOCK)
+        st = Stored(m.encoder, b * w, dtype, dev)
+        h = st.start(ids, w).repeat_interleave(w, 0)
         g, fine, out = torch.Generator(dev).manual_seed(seed), torch.ones((), dtype=torch.bool, device=dev), []
         for k in LV if given is None else LV[1:]:
             (weight, bias), codes = last_layer(m, k, dtype), []
             for i in range(G):
-                q = F.linear(h, weight, bias).float()
+                q = F.linear(h.to(dtype), weight, bias).float()
                 fine &= torch.isfinite(q).all()
                 if look:
                     look(k, i, q, st)
                 c = q.argmax(-1).view(b, w)
                 if draws:
-                    c[:, 1:] = torch.multinomial(q.view(b, w, N)[:, 1:].reshape(-1, N).softmax(-1), 1, generator=g).view(b, draws)
+                    c[:, 1:] = draw_one(q.view(b, w, N)[:, 1:].reshape(-1, N).softmax(-1), g).view(b, draws)
                 codes.append(c)
                 if k < 3 or i < G - 1:
                     h = st(S2 + c.view(-1, 1))
@@ -224,17 +260,146 @@ def write(m, image, draws: int = 0, seed: int = 0, given=None, look=None):
                 st(one(EO, b * w))
                 h = st(one(BO[k + 1], b * w))
             out.append(torch.stack(codes, -1))
-    if not bool(fine):
-        raise SystemExit("non-finite scores while writing")
+            if not bool(fine):                                                        # waits for the card, so the sign says that the level is there
+                raise SystemExit("non-finite scores while writing")
+            if sign:
+                sign()
     out = torch.stack(out, 2)
     return out if given is None else torch.cat([given.view(b, 1, 1, G).expand(b, w, 1, G), out], 2)
 
 
-def written(m, image, draws: int = 0, seed: int = 0, given=None, rows: int = ROWS):
-    """write() over any number of crops, `rows` sequences at once."""
+def batch_seed(seed: int, first: int) -> int:
+    """All that a batch's random numbers depend on: the seed its writing was given and the number of its first crop. Not the process, the time or the batches before it."""
+    return seed * 100_000 + first
+
+
+def batch(m, image, i: int, n: int, draws: int, seed: int, given=None, sign=None):
+    """The codes of crops i to i + n, one batch of a writing. The last of several is filled up with the first crops, whose codes are thrown away: so every batch has one shape,
+    and the card is asked for no shape that its check has not tried."""
     import torch
+    at = torch.arange(i, i + n if i else min(n, len(image)), device=image.device) % len(image)
+    return write(m, image[at], draws, batch_seed(seed, i), None if given is None else given[at], sign=sign)[:len(image) - i]
+
+
+def written(m, image, draws: int = 0, seed: int = 0, given=None, rows: int = ROWS):
+    """batch() over any number of crops, `rows` sequences at once: on a card by writers(), else here."""
+    import torch
+    if image.is_cuda or os.environ.get("TMFT_WRITERS"):
+        return writers(m, image, draws, seed, given, rows)[0]
     n = max(1, rows // (1 + draws))
-    return torch.cat([write(m, image[i:i + n], draws, seed * 100_000 + i, None if given is None else given[i:i + n]) for i in range(0, len(image), n)])
+    return torch.cat([batch(m, image, i, n, draws, seed, given) for i in range(0, len(image), n)])
+
+
+TAG = [f"{os.getpid()}"]                                                              # the folder of this command's writing; main() names it after the command
+
+
+def writers(m, image, draws: int = 0, seed: int = 0, given=None, rows: int = ROWS, quiet: float = 0, plant=None) -> tuple:
+    """written() in a process of its own -> (codes, how it went). The TITAN V hangs now and then, most often while it writes, and a program that hangs is lost. This one only writes:
+    it gives a sign after every level and leaves a file after every batch. When no sign has come for `quiet` seconds it is ended, and the next one starts the unfinished batch again.
+    The folder's name is made from all that decides the codes, so a command that died finds its finished batches again. `plant`: the first process stops for good inside this batch."""
+    import shutil
+    import signal
+    import subprocess
+    import torch
+    t0, n, card = time.time(), max(1, rows // (1 + draws)), image.is_cuda
+    quiet = quiet or (45 if card else 1800)
+    w = {"encoder": {k: v.cpu() for k, v in m.encoder.state_dict().items()}} | {f"L{k}": [q.detach().cpu() for q in last_layer(m, k, torch.float32)] for k in LV}
+    crops = {"image": image.cpu().numpy()} | ({} if given is None else {"given": given.cpu().numpy()})
+    job = {"device": "cuda" if card else "cpu", "card": torch.cuda.get_device_name(0) if card else "cpu", "n": n, "draws": draws, "seed": seed, "plant": plant, "depth": len(m.encoder.layers),
+           "threads": torch.get_num_threads(), "code_sha256": CODE}
+    h = hashlib.sha256(json.dumps(job).encode())
+    for q in (*w["encoder"].values(), *(q for k in LV for q in w[f"L{k}"])):
+        h.update(q.contiguous().numpy())
+    for q in crops.values():
+        h.update(np.ascontiguousarray(q))
+    d = OUT / "writing" / TAG[0] / h.hexdigest()[:16]
+    d.mkdir(parents=True, exist_ok=True)
+    want, sign = [d / f"{i}.npz" for i in range(0, len(image), n)], d / "sign"
+    left = lambda: sum(not f.exists() for f in want)
+    how, bad, told = {"batches": len(want), "found": len(want) - left(), "starts": 0, "hung": 0}, 0, time.time()
+    if left():
+        torch.save(w, d / "weights.pt")
+        np.savez(d / "crops.npz", **crops)
+        (d / "job.json").write_text(json.dumps(job | {"parent": os.getpid()}))
+    del w
+    while had := left():
+        sign.unlink(missing_ok=True)
+        how["starts"] += 1
+        with open(d / "says", "w") as says:
+            p = subprocess.Popen([sys.executable, "-X", "faulthandler", "-u", str(Path(__file__).resolve()), "write", "--job", str(d)], stdout=says, stderr=says)
+        t = time.time()
+        while p.poll() is None:
+            time.sleep(0.1)
+            seen = sign.stat().st_mtime if sign.exists() else None                    # none before it has its weights in main memory: up to 3 minutes
+            if time.time() - (seen or t) > (quiet if seen else max(quiet, 180)):
+                how["hung"] += 1
+                p.send_signal(signal.SIGABRT)                                         # it says where it stood, then it is gone
+                try:
+                    p.wait(20)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                stood = [x.split("/")[-1] for x in (d / "says").read_text().splitlines() if x.startswith("  File")][:2]
+                print(f"writing: no sign for {quiet:.0f} s, its process is ended and the next one starts; {len(want) - left()} of {len(want)} batches are there; it stood at {stood}", flush=True)
+                break
+            if time.time() - told > 180:
+                told = time.time()
+                print(f"writing: {len(want) - left()} of {len(want)} batches", flush=True)
+        else:
+            if p.returncode:
+                print(f"writing: rc {p.returncode}, {(d / 'says').read_text()[-1500:]}", flush=True)
+        bad = bad + 1 if left() == had else 0
+        if bad == 8:
+            raise SystemExit("eight writing processes in a row left nothing")
+    z = [np.load(f) for f in want]
+    out = torch.from_numpy(np.concatenate([q["codes"] for q in z]).astype(np.int64)).to(image.device)
+    inside = float(sum(q["seconds"] for q in z))
+    for f in ("weights.pt", "crops.npz"):                                             # the batches stay until the command has ended well
+        (d / f).unlink(missing_ok=True)
+    return out, how | {"seconds_in_batches": inside, "seconds_beside": time.time() - t0 - inside, "GB_on_the_card": float(max(q["GB"] for q in z))}
+
+
+def cmd_write(a) -> int:
+    """The process that writers() starts. It needs our decoder and three matrices only, so it is there in seconds."""
+    import ctypes
+    import torch
+    ctypes.CDLL("libc.so.6").prctl(1, 9)                                              # if the process that asked is ended, this one does not stay on the card
+    d = Path(a.job)
+    job, z = json.loads((d / "job.json").read_text()), np.load(d / "crops.npz")
+    if job["code_sha256"] != CODE or os.getppid() != job["parent"]:
+        raise SystemExit("another version's job, or nobody waits for it")
+    torch.set_num_threads(job["threads"])
+    torch.set_float32_matmul_precision("highest")
+    S.DEPTH = job["depth"]
+    w, sign, m = torch.load(d / "weights.pt", map_location="cpu", weights_only=True), (d / "sign").touch, torch.nn.Module()
+    with torch.device("meta"):
+        m.encoder = S.network()(False)
+        m.encoder.embed_tokens = torch.nn.Embedding(S2 + N + 4, S.DIM)
+        m.levels = torch.nn.ModuleDict({f"L{k}": torch.nn.Conv2d(S.DIM, N, 1) for k in LV})
+    m.encoder.load_state_dict(w["encoder"], assign=True)
+    for k in LV:
+        m.levels[f"L{k}"].load_state_dict({"weight": w[f"L{k}"][0][:, :, None, None], "bias": w[f"L{k}"][1]}, assign=True)
+    sign()
+    if job["device"] == "cuda" and torch.cuda.get_device_name(0) != job["card"]:
+        raise SystemExit("another card")
+    m = m.to(job["device"]).eval()
+    image, given = (torch.from_numpy(z[q]).to(job["device"]) if q in z.files else None for q in ("image", "given"))
+    for i in range(0, len(image), job["n"]):
+        if (d / f"{i}.npz").exists():
+            continue
+        t = time.time()
+
+        def level():
+            sign()
+            if job["plant"] == i and not (d / "planted").exists():
+                (d / "planted").touch()
+                time.sleep(36000)
+        c = batch(m, image, i, job["n"], job["draws"], job["seed"], given, level).cpu().numpy()
+        used = 0.0 if job["device"] == "cpu" else (lambda free, total: (total - free) / 2 ** 30)(*torch.cuda.mem_get_info())      # every process on the card
+        np.savez(d / "part.npz", codes=c.astype(np.uint16), seconds=time.time() - t, GB=used)
+        os.replace(d / "part.npz", d / f"{i}.npz")
+        sign()
+    return 0
 
 
 def plan() -> dict:
@@ -276,7 +441,7 @@ def sweep(TF, m, D, views, images, dev: str, bs: int, seed: int, vote: bool = Fa
 # ---------------------------------------------------------------------------------------------------------- the runs
 def gated() -> None:
     g = json.loads((OUT / "gate.json").read_text())
-    if not (g["ok"] and g["code_sha256"] == CODE):
+    if not (g["ok"] and g["code_sha256"] == CODE) or CUT:
         raise SystemExit("the checks have not passed on this version")
 
 
@@ -466,8 +631,8 @@ def cmd_predict(a) -> int:
     D, t0, seed, n = TF.PlainData("tokens"), time.time(), d["cfg"]["seed"], plan()["draws"][a.save]
     v = views_of(D, split, bool(a.smoke))
     img = torch.from_numpy(np.stack([D.image(x) for x in v])).to(dev)                 # the image tokens alone: no label comes near this step
-    c = written(m, img, n, seed + (50 if a.save == "loss" else 0), rows=18 if a.smoke else 32 * 9)
-    w = written(m, img[R.derangement(len(v), 0)], rows=32 * 9)[:, 0]
+    c = written(m, img, n, seed + (50 if a.save == "loss" else 0), rows=18 if a.smoke else MANY)
+    w = written(m, img[R.derangement(len(v), 0)], rows=MANY)[:, 0]
     t1, draw = time.time(), K.Maps(dev, 2 if dev == "cpu" else 0)
     np.savez(out / "codes.npz", best=c[:, 0].cpu().numpy().astype(np.uint16), drawn=c[:, 1:].cpu().numpy().astype(np.uint16), wrong=w.cpu().numpy().astype(np.uint16), views=v)
     for j, k in enumerate(LV):
@@ -916,15 +1081,15 @@ def cmd_read(a) -> int:
 
 
 # ----------------------------------------------------------------------------------------------------- the card's check
-def seconds(step: float, loss_pass: float, one: float, many: float, maps: float, draws_loss: int = DRAWS, selection_step: int = 1) -> dict:
+def seconds(step: float, loss_pass: float, one: float, many: float, maps: float, start: float, draws_loss: int = DRAWS, selection_step: int = 1) -> dict:
     """What each of a seed's steps takes, from measured speeds: seconds a step and a loss pass over the selection crops, sequences a second (the best one
-    alone; 9 a crop), maps a second. 100 s to start each."""
+    alone; 9 a crop), maps a second, seconds that a writing takes beside its batches. 100 s to start each. What the card's stops cost is not in it."""
     n, t = 1788 / selection_step, 3389
     w, d = n / one, 3 * n / maps
-    out = {"train": 25 * (316 * step + loss_pass + w + d) + 2 * (loss_pass + 2 * w + 3 * d),       # at the end both saves again, and with another crop's image
-           "foreign": 1788 * (5 / 3) / one + 5 * 1788 / maps}
+    out = {"train": 25 * (316 * step + loss_pass + w + d + start) + 2 * (loss_pass + 2 * (w + start) + 3 * d),       # at the end both saves again, and with another crop's image
+           "foreign": 1788 * (5 / 3) / one + 5 * 1788 / maps + 2 * start}
     for s, q in (("score", DRAWS), ("loss", draws_loss)):
-        out[f"predict {s}"] = t * (1 + q) / many + t / one + 3 * t * (2 + q) / maps
+        out[f"predict {s}"] = t * (1 + q) / many + t / one + 3 * t * (2 + q) / maps + 2 * start
         if q == DRAWS:                                                                # O_code's draws, at the saves where all 8 are drawn here
             out[f"apart {s}"] = 3 * t * DRAWS / maps
     return {k: v + 100 for k, v in out.items()}
@@ -943,26 +1108,82 @@ def cuts(*speeds) -> dict:
     return {"cut": name, "hours": round(h, 2), "fits": False}
 
 
-def cmd_cost(a) -> int:
-    """20 steps on training crops; half against full precision; sequences written a second, their codes a second time, and their scores against one pass's; maps a second. Nothing is
-    saved or scored. Writes the cuts."""
-    import subprocess
-    import threading
+def beside_pass(m, x, codes, levels=LV) -> dict:
+    """Codes written one after another, (B, 3, 196), held against one complete pass behind them, as in training: where does the pass name another code, and how close are the two there?"""
     import torch
-    TF = swap()
-    gpu = TF.PX.card(a.expect_gpu)
-    D, C, m = TF.Data("tokens"), stored(TF.PX.TOK), network(TF, 42).cuda().train()
-    v = np.sort(D.v.view[D.v.split == "train"].to_numpy())[::97][:640]
-    opt, sc, t, loss, skipped = torch.optim.AdamW(m.parameters(), lr=2e-5, weight_decay=TF.WD), torch.amp.GradScaler("cuda"), [], [], 0
-    clock = lambda: (torch.cuda.synchronize(), time.time())[1]
-    half = lambda: torch.autocast("cuda", dtype=torch.float16)
-    target = lambda i: {k: torch.from_numpy(C(v[i * 32:(i + 1) * 32], k)).cuda() for k in LV}
-    for i, (x, y) in enumerate(D.batches(v)):
+    other, off, gap = 0, [], []
+    for i in range(0, len(x), 32):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=x.is_cuda):
+            s = scores(m, forward(m, torch.cat([x[i:i + 32, :1], codes[i:i + 32].reshape(-1, 3, 14, 14)], 1)))
+        for k in levels:
+            q, c = s[k].float(), codes[i:i + 32, k - 1][:, None]
+            best, at = q.max(1, keepdim=True)                                         # no topk on this card: over a large vocabulary it has hung it
+            other += int((at != c).sum())
+            off.append((best - q.gather(1, c)).flatten())
+            gap.append((best[:, 0] - q.scatter(1, at, -math.inf).amax(1)).flatten())
+    off = torch.cat(off)
+    return {"cells": off.numel(), "the pass names another code, %": 100 * other / off.numel(), "further than NEAR behind its best, %": 100 * float((off > NEAR).sum()) / off.numel(), "furthest, nats": float(off.max()),
+            "from the best code to the next, median, nats": float(torch.cat(gap).cpu().median())}
+
+
+def holds(r: dict) -> bool:
+    return r["the pass names another code, %"] <= OTHER and r["further than NEAR behind its best, %"] <= FAR
+
+
+def surprise(m, x, codes) -> dict:
+    """By how many nats a cell are sequences (B, 3, 196) less probable than draws are on average, and how many standard errors is that? About 0 for draws from the pass's own
+    probabilities, whatever the histories (the cells' differences are not correlated), and far below 0 for the most probable sequence."""
+    import torch
+    d = []
+    for i in range(0, len(x), 32):
+        with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16, enabled=x.is_cuda):
+            s = scores(m, forward(m, torch.cat([x[i:i + 32, :1], codes[i:i + 32].reshape(-1, 3, 14, 14)], 1)))
+        for k in LV:
+            p = s[k].float().log_softmax(1)
+            d.append((-p.gather(1, codes[i:i + 32, k - 1][:, None])[:, 0] + (p.exp() * p).sum(1)).flatten())
+    d = torch.cat(d)
+    return {"nats a cell": float(d.mean()), "standard errors": float(d.mean() / d.std() * len(d) ** 0.5), "cells": len(d)}
+
+
+def trained(TF):
+    """O_code's own trained network, seed 42 at its best-scoring save, in this arm's place. Its layers name the same codes, and its codes depend on the crop, which those of a network at
+    its start hardly do. The rows it never trained are the base's."""
+    import torch
+    r = O_CODE["out"] / "runs" / O_CODE["chosen"]()[0]
+    d, m, key = json.loads((r / "done.json").read_text()), network(TF, 42), "encoder.embed_tokens.weight"
+    if TF.sha(r / d["top_file"]) != d["top_sha256"]:
+        raise SystemExit("O_code's save is not the one its run wrote")
+    w, table = torch.load(r / d["top_file"], map_location="cpu", weights_only=True), m.state_dict()[key].clone()
+    if CUT:
+        w = {k: q for k, q in w.items() if k in m.state_dict()}
+    table[:len(w[key])] = w[key]
+    m.load_state_dict(w | {key: table})
+    return m
+
+
+def cmd_cost(a) -> int:
+    """The arm's first step on the card; if it fails, the arm waits. 20 steps on training crops; half against full precision; sequences written a second; the same ones once more with a
+    stop planted in the middle, which must give the same codes; then, on O_code's trained network, every shape the arm asks of the card: the most probable sequences held against one
+    complete pass (control: the next crop's), the drawn ones against its probabilities (control: the most probable ones); maps a second. Nothing is scored. Writes the cuts.
+    Nothing here waits for the card at every token: on 27 December it hung most often where something did."""
+    import shutil
+    import torch
+    shutil.rmtree(OUT / "writing" / TAG[0], ignore_errors=True)                       # an earlier attempt's batches would be found, not written
+    TF, small_ = swap(), a.smoke == "cpu"                                             # small_: Q13, the same lines on the processor with a few crops and three layers
+    dev, n, bs, rows, more = ("cpu", 2, 2, 2, 9) if small_ else ("cuda", 20, 32, ROWS, MANY)
+    gpu = "cpu" if small_ else TF.PX.card(a.expect_gpu)
+    D, C, m = TF.Data("tokens"), stored(TF.PX.TOK), network(TF, 42).to(dev).train()
+    v = np.sort(D.v.view[D.v.split == "train"].to_numpy())[::97][:max(n * bs, 2 * rows, more)]
+    opt, sc, t, loss, skipped = torch.optim.AdamW(m.parameters(), lr=2e-5, weight_decay=TF.WD), torch.amp.GradScaler("cuda", enabled=not small_), [], [], 0
+    clock = lambda: (small_ or torch.cuda.synchronize(), time.time())[1]
+    half = lambda: torch.autocast("cuda", dtype=torch.float16, enabled=not small_)
+    say = lambda **kw: print(json.dumps(kw), flush=True)
+    for i, (x, y) in enumerate(D.batches(v[:n * bs], bs=bs)):
         t0 = clock()
-        x, w = x.cuda(), K.labelled(y.cuda())
+        x, w = x.to(dev), K.labelled(y.to(dev))
         with half():
             o = scores(m, forward(m, x))
-        q = sum(K.code_loss(o, target(i), w).values()) / (3 * w.sum())
+        q = sum(K.code_loss(o, {k: torch.from_numpy(C(v[i * bs:(i + 1) * bs], k)).to(dev) for k in LV}, w).values()) / (3 * w.sum())
         opt.zero_grad(set_to_none=True)
         sc.scale(q).backward()
         sc.unscale_(opt)
@@ -970,66 +1191,57 @@ def cmd_cost(a) -> int:
         sc.step(opt), sc.update()
         loss.append(float(q.detach()))
         t.append(clock() - t0)
-    peak = torch.cuda.max_memory_reserved() / 2 ** 30
-    say = lambda **kw: print(json.dumps(kw), flush=True)
-    say(seconds_a_step=float(np.median(t[5:])), steps_skipped=skipped, peak_GB=peak)
+    peak, step = 0.0 if small_ else torch.cuda.max_memory_reserved() / 2 ** 30, float(np.median(t[n // 4:]))
+    say(seconds_a_step=step, steps_skipped=skipped, peak_GB=peak)
     m.eval()
-    x = torch.cat([b for b, _ in D.batches(v[:512])]).cuda()
+    x = torch.cat([b for b, _ in D.batches(v[:max(2 * rows, more)], bs=bs)]).to(dev)
     err = lambda p, q: float((p.float() - q.float()).norm() / p.float().norm())
     with torch.no_grad():
-        full = {k: h.clone() for k, h in forward(m, x[:32]).items()}
+        full = {k: h.clone() for k, h in forward(m, x[:bs]).items()}
         with half():
-            e = max(err(full[k], h) for k, h in forward(m, x[:32]).items())
-            t0 = clock()
-            for i in range(0, 256, 32):
-                scores(m, forward(m, x[i:i + 32]))
-            loss_pass = (clock() - t0) * 1788 / 256
+            e = max(err(full[k], h) for k, h in forward(m, x[:bs]).items())
+            t0, crops = clock(), min(8 * bs, len(x))
+            for i in range(0, crops, bs):
+                scores(m, forward(m, x[i:min(i + bs, crops)]))
+            loss_pass = (clock() - t0) * 1788 / crops
     del full, o, q
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-    watts, stop = [], threading.Event()
-
-    def power():
-        while not stop.wait(1.0):
-            watts.append(float(subprocess.run(["nvidia-smi", "--query-gpu=power.draw", "--format=csv,noheader,nounits", f"--id={os.environ['CUDA_VISIBLE_DEVICES']}"], capture_output=True, text=True).stdout.split()[0]))
-    th = threading.Thread(target=power, daemon=True)
-    th.start()
-    write(m, x[:32, 0])                                                               # the first calls are slower
-    t0 = clock()
-    first = written(m, x[:, 0])[:ROWS]
-    one = len(x) / (clock() - t0)
-    repeats = float((written(m, x[:ROWS, 0]) == first).float().mean())                # the same crops again: an epoch's save is read a second time at the end
-    say(sequences_a_second=one, the_same_codes_again=repeats, half_against_full_precision=e, seconds_a_loss_pass=loss_pass, watts=float(np.mean(watts)))
-    peak_one = torch.cuda.max_memory_reserved() / 2 ** 30
-    seen = []
-    c = write(m, x[:8, 0], 1, 0, look=lambda k, i, q, st: seen.append(q.half().cpu()))
-    with torch.no_grad(), half():
-        z = torch.cat([x[:8, None, None, 0].expand(8, 2, 1, 14, 14), c.view(8, 2, 3, 14, 14)], 2).reshape(16, 4, 14, 14)
-        s = scores(m, forward(m, z))
-    seen = torch.stack(seen, 2).view(16, N, 3, G).cuda().float()
-    centred = lambda p: p.float() - p.float().mean(1, keepdim=True)                   # what the softmax sees
-    stepwise = max(err(centred(s[k]), centred(seen[:, :, j])) for j, k in enumerate(LV))
-    say(written_against_one_pass=stepwise)
-    del opt, seen, s
-    m.zero_grad(set_to_none=True)
+    first, how = writers(m, x[:2 * rows, 0], rows=rows)                               # beside the optimizer, as after an epoch
+    one = 2 * rows / how["seconds_in_batches"]
+    say(sequences_a_second=one, how=how, half_against_full_precision=e, seconds_a_loss_pass=loss_pass)
+    again, stopped = writers(m, x[:2 * rows, 0], rows=rows, plant=rows, quiet=60 if small_ else 0)
+    stopped |= {"codes": first.numel(), "that differ": int((again != first).sum())}
+    say(after_a_planted_stop=stopped)
+    del opt, m
     torch.cuda.empty_cache()
-    torch.cuda.reset_peak_memory_stats()
-    t0 = clock()
-    written(m, x[:64, 0], DRAWS, 1, rows=288)
-    many = 64 * 9 / (clock() - t0)
-    say(sequences_a_second_9_a_crop=many)
-    stop.set(), th.join()
-    draw, q = K.Maps("cuda"), C(v[:512], 3)
+    m, tried = trained(TF).to(dev).eval(), {}
+    for name, crops, draws, foreign, at_once in (("the best one", rows, 0, False, rows), ("the best one, more crops at once", more, 0, False, more), ("9 a crop", 2 * (more // (1 + DRAWS)), DRAWS, False, more),
+                                                 ("3 a crop", more // 3, 2, False, more), ("behind another crop's L1 map", rows, 0, True, rows)):       # every shape that this arm asks of the card
+        c, h = writers(m, x[:crops, 0], draws, 1, first[:, 0].roll(1, 0) if foreign else None, at_once)
+        if name == "the best one":
+            first, control = c[:, 0], beside_pass(m, x[:crops], c[:, 0].roll(1, 0))
+        if name == "9 a crop":
+            k = min(12, crops)
+            drawn = {"drawn sequences": surprise(m, x[:k].repeat_interleave(DRAWS, 0), c[:k, 1:].flatten(0, 1)), "control, the most probable ones": surprise(m, x[:crops], c[:, 0])}
+        tried[name] = h | beside_pass(m, x[:crops], c[:, 0], LV[1:] if foreign else LV) | {"sequences a second": crops * (1 + draws) / h["seconds_in_batches"]}
+        say(**{name: tried[name]})
+    say(control_behind_the_next_crops_codes=control, nats_a_cell_less_probable_than_draws=drawn)
+    nine, many = tried["9 a crop"], tried["9 a crop"]["sequences a second"]
+    draw, q = K.Maps(dev, *([2] if small_ else [])), C(v[:512], 3)
     draw(q[:32], 3)
     t0 = time.time()
     draw(q, 3).cpu()
-    maps, step = len(q) / (time.time() - t0), float(np.median(t[5:]))
-    peaks = [round(p, 2) for p in (peak, peak_one, torch.cuda.max_memory_reserved() / 2 ** 30)]
+    maps, start = len(q) / (time.time() - t0), min(how["seconds_beside"], nine["seconds_beside"])      # the one that did not hang, if one did
+    peaks = {"training": peak, "writing beside the optimizer": how["GB_on_the_card"], "writing 9 a crop": nine["GB_on_the_card"]}
     r = {"when": TF.now(), "gpu": gpu, "seconds_a_step": step, "seconds_a_loss_pass": loss_pass, "sequences_a_second": {"the best one": one, "9 a crop": many}, "maps_a_second": maps,
-         "peak_GB": dict(zip(("training", "writing beside the optimizer", "writing 9 a crop"), peaks)), "watts_while_writing": {"mean": float(np.mean(watts)), "least": min(watts), "samples": len(watts)},
-         "loss": [loss[0], loss[-1]], "steps_skipped": skipped, "half_against_full_precision": e, "written_against_one_pass": stepwise, "the_same_codes_again": repeats, "code_sha256": CODE}
-    r["cuts"] = cuts(step, loss_pass, one, many, maps)
-    r["ok"] = all(map(math.isfinite, loss[5:] + [e, stepwise])) and max(e, stepwise) < 0.05 and max(peaks) < 11.3 and repeats == 1 and r["cuts"]["fits"]
+         "seconds_a_writing_beside_its_batches": start, "peak_GB": peaks, "loss": [loss[0], loss[-1]], "steps_skipped": skipped, "half_against_full_precision": e, "a_planted_stop": stopped,
+         "every shape against one complete pass": tried, "control, the next crop's codes": control, "nats a cell less probable than draws": drawn, "hung by itself": sum(q["hung"] for q in (how, stopped, *tried.values())) - 1,
+         "limits": {"another code, % at most": OTHER, "NEAR, nats": NEAR, "further behind, % at most": FAR, "draws, standard errors at most": DRAWN, "hours": LIMIT}, "code_sha256": CODE}
+    r["cuts"] = cuts(step, loss_pass, one, many, maps, start)
+    r["failed"] = [q for q, v in {"numbers": all(map(math.isfinite, loss[5:])), "half precision": e < 0.05, "memory": max(peaks.values()) < 11.5, "the planted stop": stopped["that differ"] == 0 and stopped["hung"] >= 1 and stopped["starts"] >= 2,
+                                  **{f"one pass, {q}": holds(v) for q, v in tried.items()}, "control, the next crop's codes": not holds(control), "draws": abs(drawn["drawn sequences"]["standard errors"]) <= DRAWN,
+                                  "control, draws": abs(drawn["control, the most probable ones"]["standard errors"]) > DRAWN, "hours": r["cuts"]["fits"]}.items() if not v]
+    r["ok"] = not r["failed"]
     TF.put(OUT / f"cost_{a.expect_gpu.replace(' ', '')}.json", r)
     if r["ok"]:
         TF.put(OUT / "PLAN.json", r["cuts"])
@@ -1168,19 +1380,42 @@ def q5() -> dict:
 
 def q6() -> dict:
     import torch
-    _, m, _, x, _ = small(1)
-    for k in LV:
-        c = m.levels[f"L{k}"].head.head[-1]
-        c.weight.data.zero_()
-        c.bias.data.fill_(-30.0)
-        c.bias.data[torch.tensor([7, 100, 4000])] = torch.tensor([0.5, 0.3, 0.2]).log()
-    a, b, c = (written(m, x[:, 0], DRAWS, s) for s in (42, 42, 43))
+    _, m, _, x, _ = small(3)
+    depth, m.encoder.layers, S.DEPTH = S.DEPTH, m.encoder.layers[:3], 3               # three layers do: which numbers a code is drawn with is not the encoder's doing
+    try:
+        # the writing in a process of its own: three batches of a crop, a best and two drawn sequences each; the first process stops for good inside the second batch
+        plain, other = (written(m, x[:, 0], 2, s, rows=3) for s in (42, 43))
+        stopped, how = writers(m, x[:, 0], 2, 42, rows=3, quiet=60, plant=1)
+        after, found = writers(m, x[:, 0], 2, 42, rows=3, quiet=60, plant=1)          # the same command after a death: it finds what is there
+        behind, b2 = (q(m, x[:, 0], 2, 42, x[:, 1].reshape(3, G), 3) for q in (written, lambda *z: writers(*z)[0]))
+        first = write(m, x[1:2, 0], 2, batch_seed(42, 0))                             # the second batch under the first one's random numbers
+        # two batches of two crops: the last one holds the third crop and, to fill it up, the first
+        filled, f2 = (q(m, x[:, 0], 2, 42, None, 6) for q in (written, lambda *z: writers(*z)[0]))
+        last = write(m, x[[2, 0], 0], 2, batch_seed(42, 2))
+        # planted probabilities
+        for k in LV:
+            c = m.levels[f"L{k}"].head.head[-1]
+            c.weight.data.zero_()
+            c.bias.data.fill_(-30.0)
+            c.bias.data[torch.tensor([7, 100, 4000])] = torch.tensor([0.5, 0.3, 0.2]).log()
+        a, b, c = (written(m, x[:1, 0], DRAWS, s) for s in (42, 42, 43))
+    finally:
+        S.DEPTH = depth
     d = a[:, 1:]
     share = [float((d == q).float().mean()) for q in (7, 100, 4000)]
     lv = [float((d[:, :, j] == 7).float().mean()) for j in range(3)]
+    g, p = (lambda s: torch.Generator().manual_seed(s)), (3 * torch.randn(500, N, generator=torch.Generator().manual_seed(5))).softmax(-1)
+    drawn = lambda s: draw_one(p, g(s))
     ok = {"shape": tuple(a.shape) == (1, 9, 3, G), "shares": max(abs(s - q) for s, q in zip(share, (0.5, 0.3, 0.2))) < 0.03, "every level draws": max(abs(q - 0.5) for q in lv) < 0.05, "the first is the best": bool((a[:, 0] == 7).all()),
-          "a seed repeats": torch.equal(a, b), "sequences differ": all(not torch.equal(d[0, i], d[0, j]) for i in range(8) for j in range(i))}
-    return {"ok": all(ok.values()), "ctrl": not torch.equal(a, c), "failed": [k for k, v in ok.items() if not v], "shares": share}
+          "a seed repeats": torch.equal(a, b), "sequences differ": all(not torch.equal(d[0, i], d[0, j]) for i in range(8) for j in range(i)),
+          "a draw is torch.multinomial's": all(torch.equal(drawn(s), torch.multinomial(p, 1, generator=g(s))[:, 0]) for s in range(8)),
+          "a stopped writing gives the same codes": torch.equal(plain, stopped) and (how["hung"], how["starts"], how["found"]) == (1, 2, 0), "a finished batch is found again": torch.equal(plain, after) and (found["starts"], found["found"]) == (0, 3),
+          "behind a given L1 map too": torch.equal(behind, b2) and torch.equal(behind[:, 1, 0], x[:, 1].reshape(3, G)),
+          "the last batch is filled up": torch.equal(filled, f2) and len(filled) == 3 and torch.equal(filled[2], last[0])}
+    ctrl = {"another seed": not torch.equal(a, c), "another seed's draws": not torch.equal(drawn(0), drawn(1)), "a stopped writing against another seed's": not torch.equal(stopped, other) and torch.equal(stopped[:, 0], other[:, 0]),
+            "a batch under another batch's random numbers": not torch.equal(stopped[1:2], first) and torch.equal(stopped[1:2, 0], first[:, 0]),
+            "what fills a batch is not returned": not torch.equal(filled[2], last[1])}
+    return {"ok": all(ok.values()), "ctrl": all(ctrl.values()), "failed": [k for k, v in (ok | ctrl).items() if not v], "shares": share, "the stopped writing": how}
 
 
 def q7() -> dict:
@@ -1275,12 +1510,12 @@ def q8() -> dict:
     names, went = [NAME.format(1e-4, s) for s in SEEDS], walk(row, code)
     want = {"codes unfinished": ["stops: WAITS"] * 2 + [False, False], "nothing yet": [(1e-4, 42), "stops: the a", False, False], "one run short": [(1e-4, 43), "stops: the a", False, False], "finished": ["choice", names, False, True],
             "at the searched rate": [(2e-5, 42), "stops: the a", False, False], "lost its gradients": ["stops: STOP "] * 2 + [False, False], "a failed control": ["stops: STOP "] * 2 + [False, False]}
-    h = lambda **kw: cuts(*({"step": 0.9, "loss_pass": 18.0, "one": 40.0, "many": 40.0, "maps": 297.0} | kw).values())
-    by = hours(0.9, 18.0, 40.0, 40.0, 297.0)
-    hand = 2 * (25 * (316 * 0.9 + 18 + 1788 / 40 + 3 * 1788 / 297) + 2 * (18 + 2 * 1788 / 40 + 9 * 1788 / 297) + 1788 * 5 / 3 / 40 + 5 * 1788 / 297 + 2 * (3389 * 10 / 40 + 3389 * 30 / 297) + 48 * 3389 / 297 + 600) / 3600
+    h = lambda **kw: cuts(*({"step": 0.9, "loss_pass": 18.0, "one": 40.0, "many": 40.0, "maps": 297.0, "start": 15.0} | kw).values())
+    by = hours(0.9, 18.0, 40.0, 40.0, 297.0, 15.0)
+    hand = 2 * (25 * (316 * 0.9 + 18 + 1788 / 40 + 3 * 1788 / 297) + 2 * (18 + 2 * 1788 / 40 + 9 * 1788 / 297) + 1788 * 5 / 3 / 40 + 5 * 1788 / 297 + 2 * (3389 * 10 / 40 + 3389 * 30 / 297) + 48 * 3389 / 297 + 600 + (25 + 4 + 2 + 4) * 15) / 3600
     order = [h()["cut"], h(step=1.1)["cut"][-5:], h(step=1.4)["cut"][-5:], h(step=1.5, one=25.0, many=25.0)["cut"][-5:], h(step=1.7, one=20.0, many=20.0)["fits"]]
-    bounds = [8 < hours(1.1, 18.0, 40.0, 40.0, 297.0) < 10, 8 < hours(1.4, 18.0, 40.0, 40.0, 297.0, 2) < 10, hours(1.5, 18.0, 25.0, 25.0, 297.0, 2) > 10, hours(1.7, 18.0, 20.0, 20.0, 297.0, 2, 2) > 10]
-    fewer = by - hours(0.9, 18.0, 40.0, 40.0, 297.0, 2) - 2 * 100 / 3600                 # and one step a seed that need not start
+    bounds = [8 < hours(1.1, 18.0, 40.0, 40.0, 297.0, 15.0) < 10, 8 < hours(1.4, 18.0, 40.0, 40.0, 297.0, 15.0, 2) < 10, hours(1.5, 18.0, 25.0, 25.0, 297.0, 15.0, 2) > 10, hours(1.7, 18.0, 20.0, 20.0, 297.0, 15.0, 2, 2) > 10]
+    fewer = by - hours(0.9, 18.0, 40.0, 40.0, 297.0, 15.0, 2) - 2 * 100 / 3600           # and one step a seed that need not start
     ok = {"runs": got == want, "hours by hand": abs(by - hand) < 1e-9, "what the first cut saves": abs(fewer - 2 * (3389 * 6 / 40 + 3389 * 18 / 297 + 24 * 3389 / 297) / 3600) < 1e-9,
           "cuts in the rule's order": order == ["nothing", "there", "there", "crops", False] and all(bounds), "steps": went == ["cost", "cost", f"train --lr 0.0001 --seed 42", f"train --lr 0.0001 --seed 43", 2 + 4 + 4, 2 + 4 + 2, "predict", 0]}
     return {"ok": all(ok.values()), "ctrl": got["one run short"] != got["finished"], "failed": [k for k, v in ok.items() if not v] + [k for k in want if got[k] != want[k]], "hours": by, "order": order, "got": {k: got[k] for k in want if got[k] != want[k]}}
@@ -1427,13 +1662,14 @@ def q12() -> dict:
 
 
 def tiny(tag: str, *args, resume: bool = False, look: bool = False) -> dict:
-    """Two epochs of two steps on the CPU, in this gate's own scratch folder; `look` also writes the selection maps of both saves (Q11)."""
+    """Two epochs of two steps on the CPU, three layers deep, in this gate's own scratch folder; `look` also writes the selection maps of both saves (Q11), and writes in processes of its own,
+    as on the card. The other runs do not, so equal scores say that both ways of writing agree."""
     import shutil
     import subprocess
     d = OUT / "gate_smoke" / tag
     if d.exists():
         shutil.rmtree(d)
-    env = {k: v for k, v in os.environ.items() if k not in ("TMFT_OUT", "TMFT_SAME_OUT")} | {"TMFT_SEQ_OUT": str(d), "OMP_NUM_THREADS": "2", "CUDA_VISIBLE_DEVICES": ""}
+    env = {k: v for k, v in os.environ.items() if k not in ("TMFT_OUT", "TMFT_SAME_OUT")} | {"TMFT_SEQ_OUT": str(d), "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", "2"), "CUDA_VISIBLE_DEVICES": "", "TMFT_LAYERS": "3"} | ({"TMFT_WRITERS": "1"} if look else {})
     run = lambda *x: subprocess.run([sys.executable, __file__, *x], env=env, capture_output=True, text=True)
     go = lambda *x: run("train", "--lr", "1e-4", *args, "--smoke", "cpu", "--expect-gpu", "none", *x)
     if resume:
@@ -1482,7 +1718,27 @@ def q10_q11() -> tuple:
             {"ok": all(look[s][w] for s in SAVES for w in ("best", "wrong", "drawn maps are their codes'")), "ctrl": all(look[s]["another crop's differs"] for s in SAVES), "crops": look["n"], "scores": look["score"]["scores"], "foreign": look["foreign"]})
 
 
-CHECKS = {"Q1,Q2": q1_q2, "Q3": q3, "Q4": q4, "Q5": q5, "Q6": q6, "Q7": q7, "Q8": q8, "Q9": q9, "Q12": q12, "Q10,Q11": q10_q11}
+def q13() -> dict:
+    """The card's check in small, on the processor. Only the hours may fail, and both of its controls must be caught."""
+    import shutil
+    import subprocess
+    d = OUT / "gate_smoke" / "cost"
+    if d.exists():
+        shutil.rmtree(d)
+    env = {k: v for k, v in os.environ.items() if k not in ("TMFT_OUT", "TMFT_SAME_OUT")} | {"TMFT_SEQ_OUT": str(d), "CUDA_VISIBLE_DEVICES": "", "TMFT_LAYERS": "3"}
+    z = subprocess.run([sys.executable, __file__, "cost", "--smoke", "cpu", "--expect-gpu", "none"], env=env, capture_output=True, text=True)
+    f = d / "cost_none.json"
+    if not f.exists():
+        raise SystemExit(f"Q13: rc {z.returncode}\n{z.stdout[-1500:]}\n{z.stderr[-3000:]}")
+    r = json.loads(f.read_text())
+    control, draws = r["control, the next crop's codes"], r["nats a cell less probable than draws"]
+    out = {"ok": z.returncode == 1 and r["failed"] == ["hours"] and not (d / "PLAN.json").exists(), "ctrl": not holds(control) and abs(draws["control, the most probable ones"]["standard errors"]) > DRAWN,
+           "failed": r["failed"], "the next crop's codes": control, "draws": draws, "the pass names another code, %": {k: q["the pass names another code, %"] for k, q in r["every shape against one complete pass"].items()}}
+    shutil.rmtree(d)
+    return out
+
+
+CHECKS = {"Q1,Q2": q1_q2, "Q3": q3, "Q4": q4, "Q5": q5, "Q6": q6, "Q7": q7, "Q8": q8, "Q9": q9, "Q12": q12, "Q13": q13, "Q10,Q11": q10_q11}
 
 
 def cmd_gate(a) -> int:
@@ -1509,21 +1765,27 @@ def cmd_gate(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = {n: sub.add_parser(n) for n in ("ref", "gate", "cost", "next", "train", "foreign", "predict", "apart", "count", "read")}
+    p = {n: sub.add_parser(n) for n in ("ref", "gate", "cost", "next", "train", "foreign", "predict", "write", "apart", "count", "read")}
     for n in ("cost", "train", "foreign", "predict", "apart"):
         p[n].add_argument("--expect-gpu", required=True)
     p["gate"].add_argument("--only", default="", help="Q3+Q4, ... (Q1,Q2 and Q10,Q11 go together)")
     p["train"].add_argument("--lr", type=float, required=True)
     p["train"].add_argument("--seed", type=int, choices=SEEDS, required=True)
     p["train"].add_argument("--die-after", type=int, default=0)
+    p["write"].add_argument("--job", required=True)
     for n in ("foreign", "predict", "apart"):
         p[n].add_argument("--run", required=True)
     for n in ("predict", "apart"):
         p[n].add_argument("--save", choices=SAVES, required=True)
-    for n in ("train", "foreign", "predict"):
+    for n in ("cost", "train", "foreign", "predict"):
         p[n].add_argument("--smoke", choices=("cpu", "gpu"))
     a = ap.parse_args()
-    return {"ref": cmd_ref, "gate": cmd_gate, "cost": cmd_cost, "next": cmd_next, "train": cmd_train, "foreign": cmd_foreign, "predict": cmd_predict, "apart": cmd_apart, "count": cmd_count, "read": cmd_read}[a.cmd](a)
+    TAG[0] = "_".join([a.cmd] + [f"{v}" for k, v in vars(a).items() if k in ("lr", "seed", "run", "save") and v is not None])
+    rc = {"ref": cmd_ref, "gate": cmd_gate, "cost": cmd_cost, "next": cmd_next, "train": cmd_train, "foreign": cmd_foreign, "predict": cmd_predict, "write": cmd_write, "apart": cmd_apart, "count": cmd_count, "read": cmd_read}[a.cmd](a)
+    if rc == 0 and a.cmd != "write" and (OUT / "writing" / TAG[0]).exists():          # the command has its results: its batches are not needed again
+        import shutil
+        shutil.rmtree(OUT / "writing" / TAG[0])
+    return rc
 
 
 if __name__ == "__main__":
