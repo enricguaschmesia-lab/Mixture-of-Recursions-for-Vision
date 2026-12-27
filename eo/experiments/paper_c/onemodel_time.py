@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import zlib
@@ -378,7 +379,16 @@ def cmd_gate_repeat(a) -> int:
 
 
 # ====================================================================================== decode and TerraMind-B (mor, GPU)
-def decode_tokens(T_, g):
+def decode_seed(cond: str) -> int:
+    """The decoder's noise seed (27 Dec, the orchestrator; rule C16.GT, Decoder noise): a condition with a sample index k (…_k<k>,
+    tmb_k<k>) is decoded with seed k, so the three networks, drawn at samples 0, 1 and 2, no longer share the decoder's noise scene by
+    scene and their average reduces it, as the simple rule's dates already do. The true tokens keep seed 0 (TM.DECODE_SEED), so what
+    was decoded before the change (truth; m1_s42_time_k0) is unchanged."""
+    m = re.search(r"_k(\d+)$", cond)
+    return int(m.group(1)) if m else 0
+
+
+def decode_tokens(T_, g, seed: int = 0):
     import torch
     import tm_compare_eval as TM
     from terramesh_tok import tokenizers as TK
@@ -386,7 +396,7 @@ def decode_tokens(T_, g):
     with torch.no_grad():
         for i in range(0, len(g), TM.BATCH):
             outs.append(TK.decode(tok, torch.from_numpy(np.asarray(g[i:i + TM.BATCH], dtype=np.int64)).to(TK.DEVICE),
-                                  timesteps=TM.STEPS, seed=TM.DECODE_SEED).float().cpu().numpy())
+                                  timesteps=TM.STEPS, seed=TM.DECODE_SEED + seed).float().cpu().numpy())
     return np.concatenate(outs).astype(np.float16)
 
 
@@ -419,9 +429,9 @@ def cmd_decode(a) -> int:
             raise SystemExit(f"{a.cond} {cell}: rows differ")
         f.parent.mkdir(parents=True, exist_ok=True)
         t0 = time.time()
-        x = decode_tokens(cell_parts(cell)[1], np.asarray(z["tokens"], dtype=np.int64).reshape(-1, 14, 14))
+        x = decode_tokens(cell_parts(cell)[1], np.asarray(z["tokens"], dtype=np.int64).reshape(-1, 14, 14), seed=decode_seed(a.cond))
         np.save(f.with_suffix(".tmp.npy"), x); os.replace(f.with_suffix(".tmp.npy"), f)
-        print(f"{now()} decoded {a.cond} {cell}: {time.time() - t0:.0f} s ({gpu})", flush=True)
+        print(f"{now()} decoded {a.cond} {cell} (decoder seed {decode_seed(a.cond)}): {time.time() - t0:.0f} s ({gpu})", flush=True)
     return 0
 
 
