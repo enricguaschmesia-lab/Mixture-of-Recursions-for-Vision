@@ -81,7 +81,7 @@ PART1 = {"m1": ["m1_s42_time_k0", "m1_s43_time_k0", "m1_s44_time_k0"], "m1_avg3"
          "base": ["base_time_k0"], "base_alone": ["base_alone_k0"], "swap": ["m1_s42_swap_k0"],
          "tmb": ["tmb_k0", "tmb_k1", "tmb_k2"]}
 PART2 = {"eh": ["eh_s42_time_k0", "eh_s43_time_k0", "eh_s44_time_k0"], "eh_avg3": ["eh_avg3"]}
-RULES = ("nearest", "meanclr", "nearest_raw", "meanclr_raw")
+RULES = ("nearest", "meanclr", "nearest_raw", "mean_raw", "meanclr_raw")
 BASELINES = RULES
 LABEL = {"m1": "M1′", "eh": "E-half", "base": "the base"}
 
@@ -559,6 +559,8 @@ def predictions(cell: str, cond: str):
         return lambda i: wmean(np.stack([phys(tr[i, u]) for u in oth[i]]).astype(np.float64), weights(cell, i, oth[i]))
     if cond == "nearest_raw":
         return lambda i: raw[i, near[i]]
+    if cond == "mean_raw":
+        return lambda i: wmean(np.asarray(raw[i, oth[i]], np.float64), np.ones((len(oth[i]), 1, 1, 1)))
     if cond == "meanclr_raw":
         return lambda i: wmean(np.asarray(raw[i, oth[i]], np.float64), weights(cell, i, oth[i]))
     members = AVG.get(cond, [cond])
@@ -720,20 +722,27 @@ def s_avg(c, who, n):
     else:
         h = (f"Whether the mean of {who}'s three networks' images beats a cloud-free average of the other dates is {v} "
              f"({sp}).")
-    return h + " One average per cell: no seed check." + by_cell(c, c["mean"]["tasks"])
+    return (h + " The three seeds are inside the average, so there is no seed check: the interval covers locations only "
+                "(5-km groups); seed 42's own three samples averaged stand beside." + by_cell(c, c["mean"]["tasks"]))
 
 
 def s_q1(one, avg, who) -> str:
+    """The headline: "beats both simple rules" only if both comparisons are higher on the mean; otherwise each side in
+    its own words (a level or lower side as the plain negative; an unresolved side as unresolved)."""
     a, b = one["mean"]["verdict"], avg["mean"]["verdict"]
     if a in HIGHER and b in HIGHER:
         return (f"Scored as images, {who} beats both simple rules on average: copying the nearest date and a cloud-free "
                 f"average of the other dates." + SMOOTH)
-    if b in HIGHER:
-        return f"Scored as images, {who} beats a cloud-free average of the other dates but not copying the nearest date ({a})."
-    if a in HIGHER:
-        return (f"Scored as images, {who}'s sample beats copying the nearest date, but a cloud-free average of the other "
-                f"dates is as good as its image, or better ({b}).")
-    return f"Scored as images, {who} beats neither simple rule: against the nearest date {a}, against the average {b}."
+    neg = lambda v: v == "level" or v in LOWER  # noqa: E731
+    if neg(a) and neg(b):
+        return f"Scored as images, {who} beats neither simple rule: against the nearest date {a}, against the average {b}."
+    p1 = (f"its sample beats copying the nearest date ({a})" if a in HIGHER else
+          f"copying the nearest date is as good as its sample, or better ({a})" if neg(a) else
+          f"whether its sample beats copying the nearest date is {a}")
+    p2 = (f"the mean of its three networks' images beats a cloud-free average of the other dates ({b})" if b in HIGHER else
+          f"a cloud-free average of the other dates is as good as its image, or better ({b})" if neg(b) else
+          f"whether its image beats a cloud-free average of the other dates is {b}")
+    return f"Scored as images, {who} does not beat both simple rules: {p1}; {p2}."
 
 
 def s_q2(c, who):
@@ -816,9 +825,9 @@ def users(S: dict, who: str = "m1", avg: str = "m1_avg3") -> dict:
     out = {}
     for p, T_ in S.items():
         g = T_["g"]
-        row = {k: mae(g[k]) for k in (who, avg, "nearest", "meanclr", "nearest_raw", "meanclr_raw") if k in g}
+        row = {k: mae(g[k]) for k in (who, avg, "nearest", "meanclr", "nearest_raw", "mean_raw", "meanclr_raw") if k in g}
         row["decoded truth"] = mae(T_["ceil"])
-        row["cannot be won with these tokens"] = [k for k in ("nearest_raw", "meanclr_raw") if k in row
+        row["cannot be won with these tokens"] = [k for k in ("nearest_raw", "mean_raw", "meanclr_raw") if k in row
                                                   and row["decoded truth"] >= row[k]]
         out[p] = row
     return out
@@ -826,9 +835,10 @@ def users(S: dict, who: str = "m1", avg: str = "m1_avg3") -> dict:
 
 def s_users(u: dict, cells: list) -> str:
     lost = {p: v["cannot be won with these tokens"] for p, v in u.items() if p in cells and v["cannot be won with these tokens"]}
-    names = {"nearest_raw": "the raw nearest date", "meanclr_raw": "the raw cloud-free average"}
+    names = {"nearest_raw": "the raw nearest date", "mean_raw": "the raw plain mean of the other dates",
+             "meanclr_raw": "the raw cloud-free average"}
     if not lost:
-        return ("From the raw rasters, what a user gets: the decoded truth itself is below both raw rules in every cell, so "
+        return ("From the raw rasters, what a user gets: the decoded truth itself is below all three raw rules in every cell, so "
                 "each can be won with these tokens (the MAE of each stands in `users`).")
     return ("From the raw rasters, what a user gets: the decoded truth itself is not below "
             + "; ".join(f"{' and '.join(names[k] for k in ks)} on {NICE[p]}" for p, ks in lost.items())
@@ -945,7 +955,7 @@ def cmd_gate_source(a) -> int:
 GROUPS_T = groups_for(1)
 
 
-def planted_scores(delta: dict, sd: float = 0.02, top: float = 0.3):
+def planted_scores(delta: dict, sd: float = 0.02, top: float = 0.3, noise: dict | None = None):
     """Per-scene errors where a group's skill on every cell moves by `delta[group]` (a number, or {cell: number}); a
     group's members spread by `sd` around its mean; `top` sets the decoded truth's error (as a share of the base error)."""
     rng = np.random.default_rng(0)
@@ -966,7 +976,7 @@ def planted_scores(delta: dict, sd: float = 0.02, top: float = 0.3):
             d = d.get(cell, 0.0) if isinstance(d, dict) else d
             ms = GROUPS_T.get(g, [c])
             k = ms.index(c) - (len(ms) - 1) / 2
-            sk = 0.5 + d + sd * k + np.random.default_rng(zlib.crc32(f"{c}|{cell}".encode())).normal(0, 0.02, N_LOC)
+            sk = 0.5 + d + sd * k + np.random.default_rng(zlib.crc32(f"{c}|{cell}".encode())).normal(0, (noise or {}).get(g, 0.02), N_LOC)
             x = 1.6 * e - sk * (1.3 * e)
         m = np.zeros((N_LOC, 4)); m[:, 0] = x * 1000; m[:, 2] = 1000; m[:, 3] = np.nan
         return m
@@ -984,8 +994,8 @@ def cmd_selftest(a) -> int:
     cases, fails = [], []
     R = planted_rows()
 
-    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3):
-        r = read_all(GROUPS_T, score=planted_scores(delta, sd=sd, top=top), R=R)
+    def case(name, delta, key, must, must_not=(), sd=0.0, top=0.3, noise=None):
+        r = read_all(GROUPS_T, score=planted_scores(delta, sd=sd, top=top, noise=noise), R=R)
         s = r[key].get("sentence", "") if key != "users" else r["users_sentence"]
         ok = all(x in s for x in must) and not any(x in s for x in must_not)
         cases.append({"case": name, "key": key, "sentence": s, "ok": ok})
@@ -995,14 +1005,22 @@ def cmd_selftest(a) -> int:
 
     both = {"m1": 0.2, "m1_avg3": 0.2}
     case("Q1 both higher", both, "Q1", ["beats both simple rules", "is not called better images"])
-    case("Q1 one higher, the average not: the plain negative", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
-         ["beats copying the nearest date, but a cloud-free average of the other dates is as good as its image, or better"])
+    NB = ["beats both simple rules", "Better than simple rules", "better than simple rules"]
+    case("Q1 only the first higher: the plain negative", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
+         ["does not beat both simple rules: its sample beats copying the nearest date", "a cloud-free average of the other dates is as good as its image, or better (level)"], NB)
+    case("Q1 only the second higher", {"m1": 0.0, "m1_avg3": 0.2}, "Q1",
+         ["copying the nearest date is as good as its sample, or better (level); the mean of its three networks' images beats"], NB)
+    case("Q1 the first not resolved, the second higher", {"m1": 0.0, "m1_avg3": 0.2}, "Q1",
+         ["whether its sample beats copying the nearest date is not resolved; the mean of its three"], NB + ["as good as its sample"], noise={"m1": 3.0})
+    case("Q1 the second not resolved, the first higher", {"m1": 0.2, "m1_avg3": 0.0}, "Q1",
+         ["whether its image beats a cloud-free average of the other dates is not resolved"], NB + ["as good as its image"], noise={"m1_avg3": 3.0})
     case("Q1_avg level: the negative sentence", {"m1_avg3": 0.0}, "Q1_avg", ["A cloud-free average of the other dates is as good as"])
     case("Q1_avg lower: the negative sentence", {"m1_avg3": -0.2}, "Q1_avg", ["is as good as M1′'s image, or better", "is behind"])
     case("Q1_avg higher", {"m1_avg3": 0.2}, "Q1_avg", ["beats a cloud-free average of the other dates", "no seed check"])
     case("Q1_one higher", {"m1": 0.2}, "Q1_one", ["sample beats copying the nearest date"])
     case("Q1_one lower", {"m1": -0.2}, "Q1_one", ["copying the nearest date does better than M1′'s sample"])
-    case("Q1 neither", {"m1": -0.2, "m1_avg3": -0.2}, "Q1", ["beats neither simple rule"])
+    case("Q1 neither", {"m1": -0.2, "m1_avg3": -0.2}, "Q1", ["beats neither simple rule"], NB)
+    case("Q1_avg says it has no seed check", {"m1_avg3": 0.2}, "Q1_avg", ["the interval covers locations only"])
     case("Q1_one seed-dependent", {"m1": 0.04}, "Q1_one", ["depends on the training seed (seeds -0.0"], sd=0.06)
     case("control: no spread, no seed dependence", {"m1": 0.04}, "Q1_one", [], ["depends on the training seed"])
     case("Q2 higher (gap only)", {"m1": 0.2}, "Q2", ["improve M1′'s image over that day's radar alone", "over the gap-fill cells"])
@@ -1014,7 +1032,9 @@ def cmd_selftest(a) -> int:
     case("Q3 lower", {"m1": -0.2, "m1_alone": -0.2}, "Q3", ["TerraMind-B from that day's radar fills an optical date better"])
     case("Q4 level", {}, "Q4", ["leaves M1′'s images in time level", "The base is one sample"])
     case("Q4 lower", {"m1": -0.2, "m1_avg3": -0.2}, "Q4", ["Task training costs M1′'s images in time"])
-    case("users: truth behind a raw rule", {"meanclr_raw": 0.6}, "users", ["cannot be won with these tokens", "the raw cloud-free average on"], ["nearest date on"])
+    case("users: truth behind a raw rule", {"meanclr_raw": 0.6}, "users", ["cannot be won with these tokens", "the raw cloud-free average on"], ["nearest date on", "plain mean"])
+    case("users: truth behind the raw plain mean only", {"mean_raw": 0.6}, "users",
+         ["the raw plain mean of the other dates on"], ["cloud-free average on", "nearest date on"])
     case("users control: truth ahead of both", {}, "users", ["each can be won with these tokens"])
     r = case("floor", {"base": {"left_out:S1GRD": -0.45}}, "Q1_one", ["over the 7 cells the base can do"])
     if "left_out:S1GRD" not in r["not_counting"]:
