@@ -333,8 +333,9 @@ def cmd_gate_prompt(a) -> int:
         locs, ts_, ce = z["locations"][:8], z["t"][:8], z["ce"][:8]
         e = doc["layouts"][LAYOUT[task]]
         seqs = [T.task_sequence(temporal, int(l), T.layout_blocks(e, tgt, int(t))) for l, t in zip(locs, ts_)]
-        mine = T.score_target(model, [T.scored(s) for s in seqs], tgt, 4)["ce"]
-        moved = T.score_target(model, [T.scored(T.move_dates(s, "target", 36, 0)) for s in seqs], tgt, 4)["ce"]
+        # batch 1: four full prompts' logits over the vocabulary do not fit the Titan X (out of memory on 27 Dec, 09:33)
+        mine = T.score_target(model, [T.scored(s) for s in seqs], tgt, 1)["ce"]
+        moved = T.score_target(model, [T.scored(T.move_dates(s, "target", 36, 0)) for s in seqs], tgt, 1)["ce"]
         diff, mv = float(np.abs(mine - ce).max()), float(np.abs(moved - ce).max())
         out[cell] = {"max_abs_diff": diff, "control_max_abs_diff": mv, "stored": ce.tolist(), "here": mine.tolist()}
         ok &= diff < 1e-4
