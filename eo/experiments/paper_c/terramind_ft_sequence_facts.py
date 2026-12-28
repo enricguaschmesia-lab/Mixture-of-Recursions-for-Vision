@@ -2,20 +2,28 @@
 """Paper C: MM-5B's side of the sentence on both datasets (plan, Sections 28.8 and 32.4). terramind_ft_sequence.py's arm in the numbers that terramind_ft_sequence_reben_read.py asks for. That
 script holds the rule and the words; here are numbers only. The arm's own code, runs, counts and read stay as they are, and no test crop is opened again.
 
-    look    --seed 42           CPU   while the arm trains: do the written codes that were kept give the scores its log shows? (about 15 minutes for one epoch)
-    epochs  --expect-gpu CARD   card  selection crops: the sequence's epochs from the kept codes, and both saves of the codes named apart, computed once more -> epochs32.json (about 25 minutes)
-    facts                       CPU   facts32.json, once the arm is read
-    gate    [--only F1]         CPU   F1 and F2, each with a control that must fail
+    count   [--session NAME]   every kept writing's scores and counts, each once, oldest first (sequence_epochs/counted). With --session: goes on until that tmux session is gone or both runs are done
+    look    --seed 42          while the arm trains: do the writings counted so far give the scores its log shows?
+    epochs                     the sequence's epochs, and the codes named apart as the queue's last step computed them on the card (epochs32.json) -> epochs33.json
+    facts                      facts32.json, once the arm is read
+    gate    [--only F1]        F1 to F3, each with a control that must fail
+All on the processor. While sequence_epochs/PAUSE is there, `count` starts no new epoch.
 An epoch counts only if its maps give the three scores that the run recorded for it.
 F1  a made-up training's writings: each is found for its epoch, another image's, an unfinished one and another version's are left out, and the counts are a plain loop's (control: scores that were changed)
 F2  the numbers taken from a read are those of its own counts, in the other arm's sign where needed (control: a read with one number changed, and the arms exchanged)
+F3  the arm's own kept writings are on selection()'s crops, all of them; a counted writing is not counted again unless its codes are others (control: the first row of each crop's tokens, and the next crop's)
+
+The first version (tmft/code32) took the first of the 14 rows of each crop's image tokens for the whole grid, so it knew none of the arm's writings; F1 made its writings with the same function and could not
+see it. `look` found it on the arm's first epoch, 28 December, 05:35. What that version computes on the card, the codes named apart, does not use these crops; its epochs32.json is right in that part.
 """
 import argparse
 import functools
 import hashlib
+import inspect
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -27,7 +35,9 @@ import terramind_ft_sequence as Q                                               
 K, S, LV, SAVES, SEEDS, DRAWS, OUT = Q.K, Q.S, Q.LV, Q.SAVES, Q.SEEDS, Q.DRAWS, Q.OUT
 CODE = hashlib.sha256((hashlib.sha256(Path(__file__).read_bytes()).hexdigest() + Q.CODE).encode()).hexdigest()
 KEPT = Path(os.environ.get("TMFT_SEQ_KEPT", str(Q._B / "sequence_epochs")))           # what keep_epochs.py kept
+FIRST = "1bef84e15b22404806a8e9b622c3c55220bfdd4fbb3d199132b3950dd40da745"            # the first version: the queue's last step runs it, and gate_facts.json is its
 STAND_IN = Q._B / "sequence_facts" / "stand_in"                                       # F2: a read and its counts from a rehearsal of the arm's read on other arms' maps
+COUNTED = KEPT / "counted"                                                            # this script's own: every kept epoch's scores and counts
 SAME, NEAR = 0.02, 0.1                                                                # mIoU points: an epoch's maps against its recorded scores; the codes named apart, once more, against theirs
 SIDE = {"code": "codes named apart", "lin": "three linear layers"}
 
@@ -39,7 +49,7 @@ def selection(TF, few: int = 0) -> tuple:
     D = TF.Data("tokens")
     v = np.sort(D.v.view[D.v.split == "val"].to_numpy())
     v = v[::few] if few else v
-    return D, v, np.stack([D.image(i)[0] for i in v]).astype(np.int64), torch.from_numpy(np.stack([D.label(i) for i in v]))
+    return D, v, np.stack([D.image(i) for i in v]).astype(np.int64), torch.from_numpy(np.stack([D.label(i) for i in v]))
 
 
 def writings(folder: Path, image) -> tuple:
@@ -77,31 +87,57 @@ def counts(maps: dict, y, par: dict) -> list:
     return out.tolist()
 
 
+def drawn(codes, k: int, draw):
+    """draw()'s maps of the codes (n, 196) of one level; each different row is drawn once."""
+    u, at = np.unique(codes, axis=0, return_inverse=True)
+    return draw(u, k)[at.reshape(-1)]
+
+
 def scored(TF, codes: dict, y, par: dict, draw) -> tuple:
     """Codes as maps -> their three scores, as the loop makes them, and the counts."""
-    maps = {k: draw(codes[k], k) for k in LV}
+    maps = {k: drawn(codes[k], k, draw) for k in LV}
     return {f"L{k}": float(TF.score(K.confusion(maps[k], y, par, k))) for k in LV}, counts(maps, y, par)
 
 
 def matched(recorded: dict, got: dict, tol: float = SAME) -> dict:
-    """recorded: epoch -> its three scores. got: writing -> its three. -> epoch -> the first writing that gives them."""
-    out = {}
-    for w, s in got.items():
-        e = [e for e, m in recorded.items() if max(abs(m[q] - s[q]) for q in s) <= tol]
-        if len(e) > 1:
-            raise SystemExit(f"epochs {e} have the same three scores")
-        if e:
-            out.setdefault(e[0], w)
+    """recorded: epoch -> its three scores. got: writing -> its three. -> epoch -> the writing that comes nearest to them, if it gives them."""
+    far = lambda w, m: max(abs(m[q] - got[w][q]) for q in m)
+    near = {e: min(got, key=lambda w: far(w, m)) for e, m in recorded.items()} if got else {}
+    out = {e: w for e, w in near.items() if far(w, recorded[e]) <= tol}
+    if len(set(out.values())) < len(out):
+        raise SystemExit(f"two epochs would share a writing: {out}")
     return out
 
 
-def of_training(TF, folder: Path, recorded: dict, image, y, par: dict, draw, tol: float = SAME) -> dict:
-    """epoch -> its scores and counts, for every epoch whose written codes were kept."""
+def makes() -> str:
+    """What a writing's counted numbers hang on: the functions that make them, and the arm's version."""
+    return hashlib.sha256("".join([*(inspect.getsource(f) for f in (selection, counts, drawn, scored, parents)), Q.CODE]).encode()).hexdigest()
+
+
+def once_only(cache: Path, name: str, codes, make) -> tuple:
+    """make()'s scores and counts of one writing, from its file if these codes were counted before. The third says whether they had to be counted now."""
+    f, sha = cache / f"{name}.json", hashlib.sha256(codes.tobytes()).hexdigest()
+    if f.exists():
+        z = json.loads(f.read_text())
+        if (z["made_by"], z["codes_sha256"]) == (makes(), sha):
+            return z["scores"], z["counts"], False
+    s, c = make()
+    cache.mkdir(parents=True, exist_ok=True)
+    t = f.with_suffix(".part")
+    t.write_text(json.dumps({"scores": s, "counts": c, "made_by": makes(), "codes_sha256": sha, "when": time.strftime("%F %T")}))
+    t.replace(f)
+    return s, c, True
+
+
+def of_training(TF, folder: Path, recorded: dict, image, y, par: dict, draw, tol: float = SAME, cache: Path = None, only_counted: bool = False) -> dict:
+    """epoch -> its scores and counts, for every epoch whose written codes were kept. cache: where the counted ones lie; only_counted: none is counted now."""
     kept, other = writings(folder, image)
-    got = {n: scored(TF, {k: c[:, j] for j, k in enumerate(LV)}, y, par, draw) for n, c in kept}
+    todo = [n for n, _ in kept if only_counted and not (cache / f"{n}.json").exists()]
+    make = lambda c: scored(TF, {k: c[:, j] for j, k in enumerate(LV)}, y, par, draw)
+    got = {n: once_only(cache, n, c, lambda: make(c))[:2] if cache else make(c) for n, c in kept if n not in todo}
     at = matched(recorded, {n: s for n, (s, _) in got.items()}, tol)
     return {"epochs": {e: {"writing": w, "scores": got[w][0], "recorded": recorded[e], "counts": got[w][1]} for e, w in sorted(at.items())}, "missing": sorted(set(recorded) - set(at)),
-            "other writings": other | {"no epoch's scores": len(got) - len(set(at.values()))}}
+            "other writings": other | {"no epoch's scores": len(got) - len(set(at.values()))}} | ({"not counted yet": len(todo)} if only_counted else {})
 
 
 def parents(TF, dev: str) -> dict:
@@ -109,29 +145,60 @@ def parents(TF, dev: str) -> dict:
     return {k: torch.from_numpy(v.astype(np.int64)).to(dev) for k, v in TF.parents().items()}
 
 
+def on_cpu(TF) -> tuple:
+    """The crops the arm is scored on, and what makes maps of codes: (image tokens, labels, the tree, codes -> maps)."""
+    import torch
+    torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 2)))
+    step, (_, _, image, y) = Q.plan()["selection_step"], selection(TF)
+    return image[::step], y[::step], parents(TF, "cpu"), K.Maps("cpu", 2)
+
+
+def cmd_count(a) -> int:
+    """Every kept writing, counted once."""
+    TF, lr = Q.O_CODE["swap"](), Q.code_arm()["lr"]
+    image, y, par, draw = on_cpu(TF)
+    while True:
+        ended = not a.session or all((OUT / "runs" / Q.NAME.format(lr, s) / "done.json").exists() for s in SEEDS) or subprocess.run(["tmux", "has-session", "-t", f"={a.session}"], capture_output=True).returncode != 0
+        new = 0
+        for n in (f"train_{lr}_{s}" for s in SEEDS):
+            for w, c in writings(KEPT / n, image)[0]:
+                while (KEPT / "PAUSE").exists():
+                    time.sleep(20)
+                t = time.time()
+                s, _, now = once_only(COUNTED / n, w, c, lambda: scored(TF, {k: c[:, j] for j, k in enumerate(LV)}, y, par, draw))
+                if now:
+                    new += 1
+                    print(time.strftime("%F %T"), n, w, {k: round(x, 2) for k, x in s.items()}, f"{time.time() - t:.0f} s", flush=True)
+        if not new:
+            if ended:
+                print(time.strftime("%F %T"), "nothing is left to count", flush=True)
+                return 0
+            time.sleep(60)
+
+
 def cmd_look(a) -> int:
     """The epochs so far, by the scores in the arm's log (one decimal)."""
-    TF = Q.O_CODE["swap"]()
-    lr = Q.code_arm()["lr"]
-    log, rec, on = Path(a.log).read_text(errors="replace").splitlines(), {}, False
+    TF, lr = Q.O_CODE["swap"](), Q.code_arm()["lr"]
+    log, rec, on, n = Path(a.log).read_text(errors="replace").splitlines(), {}, False, f"train_{lr}_{a.seed}"
     for x in log:
         if " start " in x:
             on = f"start train --lr {lr:g} --seed {a.seed} " in x
         m = re.match(r"epoch (\d+): .*best code mIoU L1 ([\d.]+) L2 ([\d.]+) L3 ([\d.]+)", x)
         if on and m:
             rec[int(m[1])] = {f"L{k}": float(m[k + 1]) for k in LV}
-    step = Q.plan()["selection_step"]
-    _, _, image, y = selection(TF)
-    r = of_training(TF, KEPT / f"train_{lr}_{a.seed}", rec, image[::step], y[::step], parents(TF, "cpu"), K.Maps("cpu", 2), 0.051)
-    print(json.dumps(r, indent=1))
-    ok = bool(r["epochs"]) and not r["missing"]
-    print("the kept codes give every epoch's scores" if ok else "NOT every epoch's scores were found")
-    return 0 if ok else 1
+    image, y, par, draw = on_cpu(TF)
+    r = of_training(TF, KEPT / n, rec, image, y, par, draw, 0.051, COUNTED / n, only_counted=True)
+    for e, q in r["epochs"].items():
+        print(f"epoch {e}: counted " + " ".join(f"{k} {x:.3f}" for k, x in q["scores"].items()) + ", in the log " + " ".join(f"{x:.1f}" for x in q["recorded"].values()) + f", counts {q['counts']}")
+    left, bad = r["not counted yet"], len(r["missing"]) > r["not counted yet"] or r["other writings"]["no epoch's scores"] or not r["epochs"]
+    print({k: r[k] for k in ("missing", "other writings", "not counted yet")})
+    print("NOT every counted epoch gives its scores" if bad else "every counted epoch gives the scores in the log" + (f"; {left} still to be counted" if left else ""))
+    return 1 if bad else 0
 
 
-# ------------------------------------------------------------------------------------------------------- epochs32.json
+# ------------------------------------------------------------------------------------------------------- epochs33.json
 def gated() -> None:
-    g = json.loads((OUT / "gate_facts.json").read_text())
+    g = json.loads((OUT / "gate_facts33.json").read_text())
     if not (g["ok"] and g["code_sha256"] == CODE):
         raise SystemExit("the checks have not passed on this version")
 
@@ -155,21 +222,19 @@ def once_more(TF, D, v, y, par: dict, draw, run: str, save: str, dev: str, step:
 
 
 def cmd_epochs(a) -> int:
+    """The sequence's epochs from the kept codes; the codes named apart from epochs32.json, which the queue's last step made on the card."""
     gated()
-    TF = Q.O_CODE["swap"]()
-    gpu, step, lr = TF.PX.card(a.expect_gpu), Q.plan()["selection_step"], Q.code_arm()["lr"]
-    D, v, image, y = selection(TF)
-    y, par, draw, t = y.to("cuda"), parents(TF, "cuda"), K.Maps("cuda"), time.time()
-    res = {"seq": {}, "code": {}}
+    TF, lr = Q.O_CODE["swap"](), Q.code_arm()["lr"]
+    card = json.loads((OUT / "epochs32.json").read_text())
+    if card["code_sha256"] != FIRST or card["arm_code_sha256"] != Q.CODE or card["selection_step"] != Q.plan()["selection_step"] or [card["code"][str(s)]["run"] for s in SEEDS] != Q.code_runs():
+        raise SystemExit("epochs32.json is another version's, or of other runs")
+    (image, y, par, draw), res = on_cpu(TF), {}
     for s, run in zip(SEEDS, Q.chosen()):
-        d = json.loads((OUT / "runs" / run / "done.json").read_text())
-        r = of_training(TF, KEPT / f"train_{lr}_{s}", {int(e): q for e, q in d["miou"].items()}, image[::step], y[::step], par, draw)
-        res["seq"][s] = {"run": run, "at": {"score": d["top"], "loss": d["best"]["epoch"]}} | r
-        print(run, f"{len(r['epochs'])} of {len(d['miou'])} epochs, other writings {r['other writings']}, {time.time() - t:.0f} s", flush=True)
-    for s, run in zip(SEEDS, Q.code_runs()):
-        res["code"][s] = {"run": run} | {sv: once_more(TF, D, v, y, par, draw, run, sv, "cuda", step) for sv in SAVES}
-        print(run, {sv: res["code"][s][sv]["counts"] for sv in SAVES}, f"{time.time() - t:.0f} s", flush=True)
-    TF.put(OUT / "epochs32.json", res | {"when": TF.now(), "gpu": gpu, "code_sha256": CODE, "arm_code_sha256": Q.CODE, "selection_step": step})
+        d, n = json.loads((OUT / "runs" / run / "done.json").read_text()), f"train_{lr}_{s}"
+        r = of_training(TF, KEPT / n, {int(e): q for e, q in d["miou"].items()}, image, y, par, draw, cache=COUNTED / n)
+        res[s] = {"run": run, "at": {"score": d["top"], "loss": d["best"]["epoch"]}} | r
+        print(run, f"{len(r['epochs'])} of {len(d['miou'])} epochs, other writings {r['other writings']}", flush=True)
+    TF.put(OUT / "epochs33.json", {"seq": res, "code": card["code"], "when": TF.now(), "gpu": card["gpu"], "code_sha256": CODE, "card_code_sha256": FIRST, "arm_code_sha256": Q.CODE, "selection_step": card["selection_step"]})
     return 0
 
 
@@ -223,14 +288,16 @@ def curves(ep: dict, sv: str):
 def cmd_facts(a) -> int:
     import terramind_ft as TF
     gated()
-    f, g = OUT / "read.json", OUT / "epochs32.json"
-    read, ep = json.loads(f.read_text()), json.loads(g.read_text()) if g.exists() else None
-    if read["code_sha256"] != Q.CODE or (ep and (ep["code_sha256"] != CODE or ep["arm_code_sha256"] != Q.CODE or [ep["seq"][str(s)]["run"] for s in SEEDS] != read["runs"]["seq"] or [ep["code"][str(s)]["run"] for s in SEEDS] != read["runs"]["codes"])):
+    f, g, to = OUT / "read.json", OUT / "epochs33.json", OUT / "facts32.json"
+    read, ep = json.loads(f.read_text()), json.loads(g.read_text())
+    if read["code_sha256"] != Q.CODE or ((ep["code_sha256"] != CODE or ep["arm_code_sha256"] != Q.CODE or [ep["seq"][str(s)]["run"] for s in SEEDS] != read["runs"]["seq"] or [ep["code"][str(s)]["run"] for s in SEEDS] != read["runs"]["codes"])):
         raise SystemExit("the read or the epochs are another version's, or of other runs")
     res = {sv: numbers(read, OUT, sv) for sv in SAVES}
     for sv in SAVES:
-        res[sv]["code"]["curves"], res[sv]["lin"]["curves"] = curves(ep, sv) if ep else None, None      # the plan checks equal accuracy on MM-5B against codes named apart only (28.8)
-    TF.put(OUT / "facts32.json", {"when": TF.now(), "code_sha256": CODE, "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "arm_code_sha256": Q.CODE, "read_sha256": hashlib.sha256(f.read_bytes()).hexdigest(), "epochs_sha256": hashlib.sha256(g.read_bytes()).hexdigest() if ep else None,
+        res[sv]["code"]["curves"], res[sv]["lin"]["curves"] = curves(ep, sv), None      # the plan checks equal accuracy on MM-5B against codes named apart only (28.8)
+    if to.exists() and json.loads(to.read_text())["code_sha256"] == FIRST:                # the queue's last step made it, without the sequence's epochs
+        to.rename(OUT / "facts32_first.json")
+    TF.put(to, {"when": TF.now(), "code_sha256": CODE, "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), "arm_code_sha256": Q.CODE, "read_sha256": hashlib.sha256(f.read_bytes()).hexdigest(), "epochs_sha256": hashlib.sha256(g.read_bytes()).hexdigest(),
                                   "keeps": read["keeps"], "saves": res})
     print(json.dumps(res, indent=1))
     return 0
@@ -241,7 +308,9 @@ def f1() -> dict:
     import tempfile
     import terramind_ft_among_wrong as AW
     TF = Q.O_CODE["swap"]()
-    _, v, image, y = selection(TF, 160)                                               # 12 crops
+    D, v, image, y = selection(TF, 160)                                               # 12 crops
+    if image.shape != (len(v), 14, 14) or not all(np.array_equal(D.x[int(i)].reshape(-1), q.reshape(-1)) for i, q in zip(v, image)):
+        return {"ok": False, "ctrl": False, "selection() is not the crops' token grids": list(image.shape)}
     par, draw, g, n, T = parents(TF, "cpu"), K.Maps("cpu", 2), np.random.default_rng(7), 5, K.Codes(TF.PX.TOK)
     truth = np.stack([np.asarray(T(v, k)).reshape(len(v), 196) for k in LV], 1).astype(np.int64)
     recorded, plain, said = {}, {}, {}
@@ -250,7 +319,7 @@ def f1() -> dict:
             d = Path(tmp) / name
             d.mkdir()
             (d / "job.json").write_text(json.dumps({"n": n, "code_sha256": version}))
-            np.savez(d / "crops.npz", image=x)
+            np.savez(d / "crops.npz", image=x)                                        # as terramind_ft_sequence.py's write_all() has them
             for i in range(0, len(x), n):
                 if i != but:
                     np.savez(d / f"{i}.npz", codes=codes[i:i + n, None].astype(np.uint16), seconds=0.0, GB=0.0)
@@ -302,14 +371,30 @@ def f2() -> dict:
     return {"ok": all(same), "ctrl": refused == 2 and max(diff) > 0.3, "checks": len(same), "failed": [i for i, q in enumerate(same) if not q], "pixels right at L3, the wrong arm's": diff}
 
 
-CHECKS = {"F1": f1, "F2": f2}
+def f3() -> dict:
+    import tempfile
+    TF = Q.O_CODE["swap"]()
+    _, _, image, _ = selection(TF)
+    image, r, no = image[::Q.plan()["selection_step"]], {}, {}
+    for d in sorted(q for q in KEPT.glob("train_*") if q.is_dir()):
+        r[d.name] = {"known": len(writings(d, image)[0])} | writings(d, image)[1]
+        no[d.name] = [len(writings(d, x)[0]) for x in (image[:, 0], np.roll(image, 1, 0))]
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as tmp:            # counted once, taken from its file after that, and counted again when the codes are others
+        c, calls = np.arange(12).reshape(2, 6), []
+        make = lambda: (calls.append(1), ({"L1": 1.5}, [1, 2]))[1]
+        same = [once_only(Path(tmp) / "x", "w", q, make) == ({"L1": 1.5}, [1, 2], now) for q, now in ((c, True), (c, False), (c + 1, True), (c + 1, False))]
+    return {"ok": bool(r) and all(q["known"] and not q["another image"] and not q["another version"] and q["not finished"] <= 1 for q in r.values()) and all(same) and len(calls) == 2,
+            "ctrl": all(q == [0, 0] for q in no.values()), "the arm's writings": r, "known with the first row, with the next crop's": no}
+
+
+CHECKS = {"F1": f1, "F2": f2, "F3": f3}
 
 
 def cmd_gate(a) -> int:
     import terramind_ft as TF
     import torch
     torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", 2)))
-    f = OUT / "gate_facts.json"
+    f = OUT / "gate_facts33.json"                                                     # gate_facts.json is the first version's, and the queue's last step asks for it
     res = json.loads(f.read_text()) if f.exists() else {}
     res = res if res.get("code_sha256") == CODE else {}
     for k in a.only.split("+") if a.only else CHECKS:
@@ -325,13 +410,13 @@ def cmd_gate(a) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    p = {n: sub.add_parser(n) for n in ("look", "epochs", "facts", "gate")}
+    p = {n: sub.add_parser(n) for n in ("count", "look", "epochs", "facts", "gate")}
+    p["count"].add_argument("--session", default="")
     p["look"].add_argument("--seed", type=int, choices=SEEDS, required=True)
-    p["look"].add_argument("--log", default="/data/enric/logs/paper_c/tmft_sequence3.log")
-    p["epochs"].add_argument("--expect-gpu", required=True)
+    p["look"].add_argument("--log", default="/data/enric/logs/paper_c/tmft_sequence4.log")
     p["gate"].add_argument("--only", default="")
     a = ap.parse_args()
-    return {"look": cmd_look, "epochs": cmd_epochs, "facts": cmd_facts, "gate": cmd_gate}[a.cmd](a)
+    return {"count": cmd_count, "look": cmd_look, "epochs": cmd_epochs, "facts": cmd_facts, "gate": cmd_gate}[a.cmd](a)
 
 
 if __name__ == "__main__":
