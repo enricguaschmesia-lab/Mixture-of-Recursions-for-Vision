@@ -4,7 +4,8 @@
 The rule is in docs/plans/paper_c_c16_scaling.md, "C16.TI". A picture is one unturned cut (224 px) or one unturned series (7 dates, 128 px), encoded as C16.TOF encodes (finer_four_encode.py's own
 functions), decoded with 10 steps and the clamp off, and brought back to its own grid by averaging (finer_four_rebuild.py's own). Stored: standardized units, twelve bands, 16-bit floats.
     encode --task T --split S [--few] --expect-gpu CARD|none       IMG/T_S/{places,normal,finer}.npy; first: the normal tokens equal TO's stored ones (control: another picture's)
-    gate                                                           P3
+    gate                                                           P3 and P8
+    try    --task T --expect-gpu CARD|none [--fake]                before the whole set, on the card: a few pictures of every arm, then one forward and backward of the training on them; keeps IMG/try_T.json only
     speed  --expect-gpu CARD                                       the decoder on 256 pictures at full precision and with TF32; writes IMG/speed.json, which `decode` obeys
     decode --task T --split S --arm TI1|TIF|TI4 --expect-gpu ...   IMG/T_S/ARM.npy, resumable; then the squared error of every 50th picture (control: another picture's)
 Every decode has its own noise: seeded by arm, task, split and batch, on a fixed layout of batches. TI4 is the mean of TI1's decode and three more.
@@ -15,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -34,6 +36,7 @@ PART = 512                                                                    # 
 LIMIT = 0.01                                                                  # TF32's squared difference against that of two noises
 ME = F.sha(__file__)
 STAMP = f"{ME[:12]}+{E.ME[:12]}+{F.sha(B.__file__)[:12]}"
+SAME_TOKENS = (STAMP, "0ca961df669e+c675c1ad1cd9+fe7dfb1be73c")               # the first version (fork ab56fd2) made its tokens as this one does; it failed at its first picture on a card
 
 
 def places(t: str, split: str, few: bool = False) -> np.ndarray:
@@ -116,10 +119,10 @@ def paint(tok, sched, codes: np.ndarray, seed: int, dev: str):
 
 
 def paint_all(tok, sched, codes: np.ndarray, seeds, dev: str, small: int):
-    """(m, 196) -> (m, 12, small, small): batches of 32, one seed each, brought back to `small` pixels."""
+    """(m, 196) -> (m, 12, small, small), on the processor whatever painted them: batches of 32, one seed each, brought back to `small` pixels."""
     import torch
     assert len(seeds) == -(-len(codes) // BATCH)
-    return torch.cat([B.back(paint(tok, sched, codes[i * BATCH:(i + 1) * BATCH], s, dev), small) for i, s in enumerate(seeds)])
+    return torch.cat([B.back(paint(tok, sched, codes[i * BATCH:(i + 1) * BATCH], s, dev).cpu(), small) for i, s in enumerate(seeds)])
 
 
 def save(p: Path, x) -> None:
@@ -205,7 +208,7 @@ def cmd_encode(a) -> int:
 def codes(t: str, split: str) -> tuple:
     d = IMG / f"{t}_{split}"
     m = json.loads((d / "codes.json").read_text())
-    if m["code"] != STAMP or any(F.sha(d / f"{k}.npy") != m[f"{k}_sha256"] for k in ("places", "normal", "finer")):
+    if m["code"] not in SAME_TOKENS or any(F.sha(d / f"{k}.npy") != m[f"{k}_sha256"] for k in ("places", "normal", "finer")):
         raise SystemExit(f"{d}: not the files its record names, or another version's")
     return m, *(np.load(d / f"{k}.npy") for k in ("places", "normal", "finer"))
 
@@ -312,8 +315,83 @@ def cmd_decode(a) -> int:
     return 0
 
 
+ONE_STEP = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import numpy as np, torch, rebuilt_four_train as R
+z, t, dev = np.load(sys.argv[2]), sys.argv[3], sys.argv[4]
+x, y = (torch.from_numpy(z[k]).to(dev) for k in "xy")
+net = R.F.build((t,), 42).to(dev).train()
+with torch.autocast("cuda", dtype=torch.float16, enabled=dev == "cuda"):
+    o = net(t, R.F.standard(t, x))
+loss = R.F.loss_of(t, o, y)
+loss.backward()
+print(json.dumps({"loss": float(loss.detach()), "gradients reach": {k: any(p.grad is not None and bool(p.grad.abs().sum() > 0) for p in v.parameters()) for k, v in (("encoder", net.encoder), ("decoder", net.heads))}, "device": str(o.device), "code": R.CODE}))
+"""
+
+
+def cmd_try(a) -> int:
+    """The steps that only a card can show, on a few validation pictures (64 cuts, or 9 series of 7 dates, spread over the set), before hours go into the whole set. No picture is kept."""
+    import torch
+    from eo.geobench import s2 as G
+    t, dev = a.task, "cpu" if a.expect_gpu == "none" else "cuda"
+    gpu = "cpu" if dev == "cpu" else F.card(a.expect_gpu)
+    m, W, nor, fin = codes(t, "val")
+    if a.fake and (dev != "cpu" or not m["few"]):
+        raise SystemExit("the stand-in is for the CPU checks")
+    k, s, f, D = min(9 if t == "pastis" else 64, len(W)), SIDE[t], FRAMES[t], K.Data0("val", (t,))
+    pick = np.linspace(0, len(W) - 1, k).astype(int)
+    W, nor, fin = W[pick], nor[pick], fin[pick]
+    ten = [list(G.ORDER).index(b) for b in G.PASTIS_BANDS]
+    true = np.stack([G.standardize(true_pixels(D, t, W[i:i + 1], "cpu")).numpy().reshape(f, 12, s, s)[:, ten] for i in range(k)])
+    tok, sched = tokenizer(dev, a.fake)
+    strict(dev == "cuda" and json.loads((IMG / "speed.json").read_text())["tf32"])
+    r, z = {"task": t, "pictures": k, "gpu": gpu, "fake": a.fake, "code": STAMP}, {}
+    for arm in ARMS:
+        t0 = time.time()
+        z[arm] = pictures(tok, sched, arm, t, "val", nor, fin, 0, dev)
+        sec = (time.time() - t0) / (k * f * {"TI1": 1, "TIF": 4, "TI4": 3}[arm])
+        z[arm] = ((z[arm] + z["TI1"]) / 4 if arm == "TI4" else z[arm]).astype(np.float16)
+        e = lambda x: float(((x[:, :, ten].astype(np.float32) - true) ** 2).mean())
+        r[arm] = {"squared_error": e(z[arm]), "another picture's": e(np.roll(z[arm], k // 2, 0)), "seconds_a_decode": sec}
+    keep = IMG / f"try_{t}.{os.getpid()}.npz"                                 # in a process of its own: the maker's modules have replaced parts of terramind_four that the training needs as they are
+    np.savez(keep, x=z["TIF"][:4].reshape(-1, *((f,) if t == "pastis" else ()), 12, s, s), y=np.stack([D.item(t, int(q[0]), 0, int(q[1]), int(q[2]))[1] for q in W[:4]]))
+    q = subprocess.run([sys.executable, "-c", ONE_STEP, str(HERE), str(keep), t, dev], capture_output=True, text=True)
+    keep.unlink()
+    if q.returncode:
+        raise SystemExit("the training cannot read them: " + q.stderr[-1500:])
+    r["training"] = json.loads(q.stdout.strip().splitlines()[-1])
+    r["ok"] = bool(np.isfinite(r["training"]["loss"]) and all(r["training"]["gradients reach"].values()) and (a.fake or all(r[q]["squared_error"] < 0.5 * r[q]["another picture's"] for q in ARMS)))
+    print("a few pictures:", json.dumps(r), flush=True)
+    if not r["ok"]:
+        raise SystemExit("these pictures are not those of their places, or the training cannot read them: stop and ask")
+    F.put(IMG / f"try_{t}.json", r | {"when": F.now()})
+    return 0
+
+
+def pretended_card() -> dict:
+    """P8: torch's fake tensors stand for a card's, on a machine without one: whatever leaves the decoder on a card must reach the averaging without mixing devices (control: the first version's line does mix them)."""
+    global paint
+    import torch
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    r, own = {}, paint
+    try:
+        paint = lambda tok, sched, codes, seed, dev: torch.zeros((len(codes), 12, 224, 224), device=dev)
+        with FakeTensorMode():
+            for side in (224, 128, 112, 64):
+                r[f"to {side}"] = str(paint_all(None, None, np.zeros((40, 196), np.uint16), [0, 1], "cuda", side).device)
+            try:
+                B.back(paint(None, None, np.zeros((2, 196)), 0, "cuda"), 128)
+                r["ctrl, the first version's line"] = "went through"
+            except RuntimeError as e:
+                r["ctrl, the first version's line"] = "refused: " + str(e)[:120]
+    finally:
+        paint = own
+    return {"ok": all(v == "cpu" for q, v in r.items() if q.startswith("to ")), "ctrl": r["ctrl, the first version's line"].startswith("refused") and "device" in r["ctrl, the first version's line"], **r}
+
+
 def cmd_gate(a) -> int:
-    """P3: on C0's stored codes and seeds this path gives C0's pictures (control: another noise), and every token paints its own place (control: two quarters exchanged). CPU, about 10 minutes."""
+    """P3 and P8. P3: on C0's stored codes and seeds this path gives C0's pictures (control: another noise), and every token paints its own place (control: two quarters exchanged). CPU, about 10 minutes."""
     global BATCH
     import torch
     r = {}
@@ -345,9 +423,11 @@ def cmd_gate(a) -> int:
     r["C0"] = {"normal": m(a1, z["normal"]), "finer": m(fine, z["finer"]), "ctrl, another noise": m(other, z["normal"])}
     ok = all(min(r[t][k] for k in ("TI1", "TI4, three", "TIF")) > 0.95 and r[t]["the same again"] for t in TASKS) and r["every batch its own noise"] and max(r["C0"]["normal"], r["C0"]["finer"]) < 1e-3
     ctrl = all(max(r[t]["ctrl, quarters exchanged"], r[t]["ctrl, the next picture's"]) < 0.7 and r[t]["ctrl, the next file's noise"] for t in TASKS) and r["C0"]["ctrl, another noise"] > 0.05
+    r["P8"] = pretended_card()
+    ok, ctrl = ok and r["P8"]["ok"], ctrl and r["P8"]["ctrl"]
     r |= {"ok": bool(ok), "ctrl": bool(ctrl), "code": STAMP, "when": F.now()}
     F.put(Path(os.environ.get("TI_OUT", "/data/enric/reports/paper_c/thread1/tm_shared/tmft4_rebuilt")) / "gate_make.json", r)
-    print("P3", json.dumps(r))
+    print("P3 and P8", json.dumps(r))
     return 0 if ok and ctrl else 1
 
 
@@ -365,10 +445,14 @@ def main() -> int:
         else:
             s.add_argument("--arm", choices=ARMS, required=True)
             s.add_argument("--fake", action="store_true")
+    s = q.add_parser("try")
+    s.add_argument("--task", choices=TASKS, required=True)
+    s.add_argument("--expect-gpu", required=True)
+    s.add_argument("--fake", action="store_true")
     q.add_parser("speed").add_argument("--expect-gpu", required=True)
     q.add_parser("gate")
     a = p.parse_args()
-    return {"gate": cmd_gate, "encode": cmd_encode, "decode": cmd_decode, "speed": cmd_speed}[a.cmd](a)
+    return {"gate": cmd_gate, "encode": cmd_encode, "decode": cmd_decode, "speed": cmd_speed, "try": cmd_try}[a.cmd](a)
 
 
 if __name__ == "__main__":
