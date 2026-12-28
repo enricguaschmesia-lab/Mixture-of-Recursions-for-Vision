@@ -151,6 +151,7 @@ def cmd_gate_swap(a) -> int:
     """Gate 2 on the CPU: for each of the six tasks, a shared run's encoder moves 113 tensors that then equal the run's, every
     other tensor equals the released file's, the six left over are the other inputs' embeddings by name. Controls: a state
     dict without encoder_norm.weight is refused; the released backbone swapped in changes no tensor."""
+    import gc
     import torch
     res, ok = {"tasks": {}}, True
     run = encoder_state("s42f")
@@ -178,7 +179,8 @@ def cmd_gate_swap(a) -> int:
         ok &= t["pass"]
         res["tasks"][p] = t
         print(p, t, flush=True)
-        del g
+        del g, before, after             # free this task's model and its copies before the next is built (the 8 GB watchdog)
+        gc.collect()
     res.update(ok=bool(ok), code_sha256=sha(HERE), made=now())
     dump(OUT / "gate_swap.json", res)
     return 0 if ok else 1
