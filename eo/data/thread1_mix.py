@@ -66,6 +66,15 @@ in the five temporal eval sets, by a fixed shift onto map_c's b4375_224 slot (LU
 map tokenizer's on the U chain), so that LULC and the task maps share rows; input_ids and labels only, the other keys as
 served (`LulcRowsToMap`). Unset, every record and draw is as before.
 
+THE LABEL SHARES (Paper C's scaling plan, 2026-12-30; optional `thread1.tasks.<task>.subset` and `subset_sha256`, both or
+neither, for ben, pastis, cloudsen12 and kurosiwo): a pinned file of training samples (eo/experiments/paper_c/
+scaling_subsets.py: nested 1/2, 1/4, 1/8 draws, one per seed). The exposure stays the block's, so each sample is seen more
+often. A map task's stream becomes seg_subset.SegSubsetDataset's: an epoch stays the full set's, the subset served R = N/n
+times, pass p = e R + j its own permutation keyed on (seed, p), each view drawn at p. BEN's epoch b permutes the subset's
+rows by BEN's own key. With the whole set as the subset, both streams are the full ones, index for index. A specialist
+config that names seg.subset itself is still refused. The record gains each subset's file, hash and n only when set
+(gate eo/scripts/verify_scaling_labels.py).
+
 Runs in `.venv`, and in `mor-eo` on RCP: numpy, torch, hydra; never terratorch.
 """
 from __future__ import annotations
@@ -104,6 +113,7 @@ REPLAY_KEYS = ("first_epoch", "record")
 REPLAY_OPTIONAL = ("seed", "lulc_rows")            # C1.5: the replay's own seed; unset, the run's. C1.U: lulc_rows
 LULC_ROWS = ("map",)                                # thread1.replay.lulc_rows: LULC's ids on map_c's map slot
 TASK_KEYS = ("config", "exposure", "overrides")
+TASK_OPTIONAL = ("subset", "subset_sha256")         # the scaling plan's label shares: both or neither (THE LABEL SHARES)
 
 
 def stream_of_task(task: str) -> Tuple[str, ...]:
@@ -123,6 +133,8 @@ class TaskEntry:
     config: str
     exposure: int
     overrides: Tuple[str, ...] = ()
+    subset: Optional[str] = None                     # a pinned file of training samples (THE LABEL SHARES)
+    subset_sha256: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -159,10 +171,16 @@ class Thread1Config:
         tasks = []
         for name, t in (raw["tasks"] or {}).items():
             t = dict(t or {})
-            if sorted(t) != sorted(TASK_KEYS):
-                raise ValueError(f"thread1.tasks.{name} must hold exactly {list(TASK_KEYS)}, got {sorted(t)}")
+            if not set(TASK_KEYS) <= set(t) or not set(t) <= set(TASK_KEYS) | set(TASK_OPTIONAL):
+                raise ValueError(f"thread1.tasks.{name} must hold {list(TASK_KEYS)} and may hold {list(TASK_OPTIONAL)}, "
+                                 f"got {sorted(t)}")
+            sub = {k: t.get(k, None) for k in TASK_OPTIONAL}
+            if any(v is None for v in sub.values()) and any(v is not None for v in sub.values()):
+                raise ValueError(f"thread1.tasks.{name}: subset and subset_sha256 go together, got {sub}")
             tasks.append(TaskEntry(name=str(name), config=str(t["config"]), exposure=_int(t["exposure"], f"{name}.exposure"),
-                                   overrides=tuple(str(o) for o in (t["overrides"] or ()))))
+                                   overrides=tuple(str(o) for o in (t["overrides"] or ())),
+                                   subset=None if sub["subset"] is None else str(sub["subset"]),
+                                   subset_sha256=None if sub["subset_sha256"] is None else str(sub["subset_sha256"])))
         slots = raw["task_slots"]
         out = cls(updates=_int(raw["updates"], "updates"), tokens_cap=_int(raw["tokens_cap"], "tokens_cap"),
                   task_slots=None if slots is None else _int(slots, "task_slots"),
@@ -186,6 +204,8 @@ class Thread1Config:
         for t in self.tasks:
             if t.exposure < 1:
                 raise ValueError(f"thread1.tasks.{t.name}.exposure must be >= 1")
+            if t.subset is not None and t.name not in TASKS:
+                raise ValueError(f"thread1.tasks.{t.name}: a subset is for {list(TASKS)} only")
         if not set(self.as_replay) <= set(names):
             raise ValueError(f"thread1.as_replay {list(self.as_replay)} names tasks outside thread1.tasks {names}")
         if len(set(self.as_replay)) != len(self.as_replay):
@@ -218,8 +238,9 @@ class Thread1Config:
         return {"updates": self.updates, "tokens_cap": self.tokens_cap, "task_slots": self.task_slots,
                 "train_tasks": self.train_tasks, "as_replay": list(self.as_replay),
                 "replay": replay,
-                "tasks": {t.name: {"config": t.config, "exposure": t.exposure, "overrides": list(t.overrides)}
-                          for t in self.tasks}}
+                "tasks": {t.name: {"config": t.config, "exposure": t.exposure, "overrides": list(t.overrides),
+                                   **({} if t.subset is None else {"subset": t.subset, "subset_sha256": t.subset_sha256})}
+                          for t in self.tasks}}      # unset, the record runs before the label shares wrote
 
 
 def _int(v, what: str, lo: int = 1) -> int:
@@ -357,6 +378,7 @@ class SegStream:
     def __init__(self, seg, exposure: int, cap: int):
         self.seg, self.exposure = seg, int(exposure)
         self.E = len(seg)
+        self.passes = getattr(seg, "passes", None)       # a SegSubsetDataset: its subset served `passes` times an epoch
         self.length = int(seg.required)
         self.per = int(cap) // self.length
         if self.per < 1:
@@ -374,7 +396,18 @@ class SegStream:
         lo, hi = int(m) * self.per, min((int(m) + 1) * self.per, self.exposure)
         if not 0 <= lo < hi:
             raise IndexError(m)
-        return [(g // self.E, int(self.order(g // self.E)[g % self.E])) for g in range(lo, hi)]
+        if self.passes is None:
+            return [(g // self.E, int(self.order(g // self.E)[g % self.E])) for g in range(lo, hi)]
+        # a subset (THE LABEL SHARES): position i of epoch e is pass p = e R + i // n, its (i % n)-th sample, and the
+        # view is drawn at p (seg_subset.SegSubsetDataset.view_at); with the whole set as the subset, p = e and the same
+        n = len(self.seg.samples)
+        out = []
+        for g in range(lo, hi):
+            e, i = divmod(g, self.E)
+            j, at = divmod(i, n)
+            p = e * self.passes + j
+            out.append((p, int(self.seg.pass_order(p)[at])))
+        return out
 
     def example(self, epoch: int, sample: int) -> Dict[str, torch.Tensor]:
         self.seg.set_draw_epoch(int(epoch))            # the specialist's groups at e (a date curriculum)
@@ -389,19 +422,28 @@ class SegStream:
         return {"spec": json.loads(json.dumps(spec, default=str)), "seed": int(self.seg.seed),
                 "batch": int(self.seg.batch), "samples": int(len(self.seg.samples)), "epoch_size": self.E,
                 "length": self.length, "per": self.per, "exposure": self.exposure,
-                "epochs": self.exposure / self.E, "microbatches": self.total}
+                "epochs": self.exposure / self.E, "microbatches": self.total,
+                **({} if self.passes is None else
+                   {"subset": {"file": Path(str(self.seg.subset_path)).name, "sha256": self.seg.subset_sha256,
+                               "n": int(len(self.seg.samples)), "n_total": int(self.seg.subset["n_total"]),
+                               "passes": int(self.passes)}})}
 
 
 class BenStreams:
     """BEN's examples by input count (module docstring): `items[c]` is (n_c, 2) of (epoch, position) in order."""
 
-    def __init__(self, ben, exposure: int, cap: int):
+    def __init__(self, ben, exposure: int, cap: int, subset: Optional[Tuple[str, str]] = None):
         from eo.data import ben_dataset as B
         if ben.oversample:
             raise ValueError("thread1: BEN with ben.oversample is not supported (one example per row and epoch)")
         if ben.teacher is not None or ben.prompts_only or ben.condition != "random":
             raise ValueError("thread1: BEN's training role must be the specialist's own (random condition, true labels)")
-        self.ben, self.exposure, self.n = ben, int(exposure), len(ben)
+        self.ben, self.exposure = ben, int(exposure)
+        self.subset = None if subset is None else load_ben_subset(subset[0], subset[1], ben)
+        # the positions served: every row, or the subset's (THE LABEL SHARES); epoch b permutes them, so with every row
+        # as the subset the stream is the full one, index for index
+        self.pos = np.arange(len(ben), dtype=np.int64) if self.subset is None else self.subset["positions"]
+        self.n = len(self.pos)
         n_lab = np.array([bin(int(m)).count("1") for m in ben.labels19[ben.rows]])
         self.max_classes = int(n_lab.max())
         date = B.DATE_WIDTH if ben.date != "none" else 0
@@ -425,7 +467,7 @@ class BenStreams:
         self.total = {c: math.ceil(len(self.items[c]) / self.per[c]) for c in (1, 2)}
 
     def permutation(self, b: int) -> np.ndarray:
-        return np.random.default_rng([int(self.ben.seed), BEN_KEY, int(b)]).permutation(self.n)
+        return self.pos[np.random.default_rng([int(self.ben.seed), BEN_KEY, int(b)]).permutation(self.n)]
 
     def stream(self, c: int) -> "BenStream":
         return BenStream(self, c)
@@ -437,7 +479,27 @@ class BenStreams:
                 "max_length": int(b.max_length), "max_classes": self.max_classes,
                 "length": {f"ben{c}": self.length[c] for c in (1, 2)}, "per": {f"ben{c}": self.per[c] for c in (1, 2)},
                 "examples": {f"ben{c}": int(len(self.items[c])) for c in (1, 2)}, "exposure": self.exposure,
-                "epochs": self.exposure / self.n, "microbatches": {f"ben{c}": self.total[c] for c in (1, 2)}}
+                "epochs": self.exposure / self.n, "microbatches": {f"ben{c}": self.total[c] for c in (1, 2)},
+                **({} if self.subset is None else
+                   {"subset": {k: self.subset[k] for k in ("file", "sha256", "n", "n_total")}})}
+
+
+def load_ben_subset(path: str, sha256: str, ben) -> Dict:
+    """A BEN subset file (eo/experiments/paper_c/scaling_subsets.py; seg_subset.load's keys, sample_idx = positions in
+    BEN's index, `ben.rows` values), after its checks: the hash, task "ben", split "train", n distinct rows, n_total the
+    training role's row count, every row one of the role's. Returns the record with `positions` (into ben.rows), sorted."""
+    from eo.data import seg_subset
+    d = seg_subset.load(path, sha256, "ben")
+    ids = np.asarray(d["sample_idx"], np.int64)
+    rows = np.asarray(ben.rows, np.int64)
+    if int(d["n_total"]) != len(rows):
+        raise ValueError(f"{path}: a subset of {d['n_total']} rows, BEN's training role has {len(rows)}")
+    where = {int(r): i for i, r in enumerate(rows)}
+    missing = [int(x) for x in ids if int(x) not in where]
+    if missing:
+        raise ValueError(f"{path}: {len(missing)} rows are not training rows of BEN, e.g. {missing[:3]}")
+    return {"file": Path(path).name, "sha256": sha256, "n": int(len(ids)), "n_total": int(len(rows)),
+            "positions": np.sort(np.array([where[int(x)] for x in ids], np.int64))}
 
 
 class BenStream:
@@ -703,7 +765,8 @@ def build_tasks(cfg, tc: Thread1Config, seed: int, vocab: int) -> Tuple[Dict[str
                 raise ValueError(f"thread1: BEN's config {entry.config} is not the label-set design")
             role = bcfg.get("train_role", None) or "train"
             ben = B.from_config(tcfg, role, max_length=int(tcfg.max_length))
-            bs = BenStreams(ben, entry.exposure, cap)
+            bs = BenStreams(ben, entry.exposure, cap,
+                            subset=None if entry.subset is None else (entry.subset, entry.subset_sha256))
             for c in (1, 2):
                 streams[f"ben{c}"] = bs.stream(c)
             records["ben"] = {"config": entry.config, "overrides": task_overrides(entry, seed, vocab), **bs.record()}
@@ -720,9 +783,14 @@ def build_tasks(cfg, tc: Thread1Config, seed: int, vocab: int) -> Tuple[Dict[str
             records[entry.name] = {"config": entry.config, "overrides": task_overrides(entry, seed, vocab),
                                    **st.record()}
         else:
-            spec = SD.spec_from_cfg(tcfg, "train")
-            seg = SD.SegDataset(spec, max_length=None, seed=int(tcfg.get("seed", 42)),
-                                batch=int(tcfg.get("total_batch_size") or 1))
+            spec = SD.spec_from_cfg(tcfg, "train")       # refuses a specialist config naming seg.subset (seg_subset.py)
+            kw = dict(max_length=None, seed=int(tcfg.get("seed", 42)), batch=int(tcfg.get("total_batch_size") or 1))
+            if entry.subset is None:
+                seg = SD.SegDataset(spec, **kw)
+            else:                                         # THE LABEL SHARES: the block's pinned subset
+                from eo.data import seg_subset
+                seg = seg_subset.SegSubsetDataset(spec, entry.subset, entry.subset_sha256, **kw)
+                seg.subset_path = entry.subset
             if int(seg.lay.total) != vocab:
                 raise RuntimeError(f"{entry.name}: the specialist's map layout is {seg.lay.name} ({seg.lay.total}), "
                                    f"not the run's {vocab}")
