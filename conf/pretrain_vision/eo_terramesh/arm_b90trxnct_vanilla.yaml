@@ -1,0 +1,21 @@
+# @package _global_
+#
+# ARM B90-tr-x10-NC-T (written 2026-12-30): the temporal stage (arm_b10cltrxnct_vanilla) at 11 layers, continued from
+# B90-tr-x10-NC's checkpoint-33000 (a fresh init) extended to the temporal nc table (81,296 ids).
+#
+# ┌── THE DIFF FROM ITS 152M PARENT (arm_b10cltrxnct_vanilla), IN FULL ─────────────────────────────────┐
+# │   model_config.num_hidden_layers  29 -> 11                                                          │
+# │   pretrain_init.conversion        .../temporal/base/b10cltrxnc_ext_temporal_nc_ckpt33000            │
+# │                                   -> .../paper_c/base/b90trxnc_ext_temporal_nc_ckpt33000            │
+# │ Nothing else. stop_steps=20720 is passed on the command line (28 epochs of 740: the parent's stable │
+# │ save, before its decay begins at 21,312). Checked by eo/scripts/verify_base90.py (G2, G3, G5, G6).  │
+# └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - arm_b10cltrxnct_vanilla
+  - _self_
+
+model_config:
+  num_hidden_layers: 11
+
+pretrain_init:
+  conversion: ${oc.env:MOR_EO_RCP,/data/enric}/runs/pretrain/paper_c/base/b90trxnc_ext_temporal_nc_ckpt33000

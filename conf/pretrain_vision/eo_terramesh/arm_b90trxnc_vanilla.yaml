@@ -1,0 +1,16 @@
+# @package _global_
+#
+# ARM B90-tr-x10-NC (written 2026-12-30): B10c-tr-x10-NC (arm_b10ctrxnc_vanilla) with 11 layers instead of 29, from
+# scratch. 88,293,312 parameters at the compact map vocabulary (85,680 ids), against the parent's 152 M.
+#
+# ┌── THE DIFF FROM ITS 152M PARENT (arm_b10ctrxnc_vanilla), IN FULL ───────────────────────────────────┐
+# │   model_config.num_hidden_layers  29 -> 11   (the width stays 576, as arm_b10c11_vanilla's)         │
+# │ Nothing else: batch 256, 33,000 steps with the decay over the last 3,300, LR 3e-3, warm-up 165,     │
+# │ bf16, seed 42, no init. Checked by eo/scripts/verify_base90.py (G1, G3, G4, G6).                    │
+# └─────────────────────────────────────────────────────────────────────────────────────────────────────┘
+defaults:
+  - arm_b10ctrxnc_vanilla
+  - _self_
+
+model_config:
+  num_hidden_layers: 11
