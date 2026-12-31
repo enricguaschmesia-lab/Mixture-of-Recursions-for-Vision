@@ -1,10 +1,11 @@
 #!/usr/bin/env python
-"""BigEarthNet v2 with 4 and 12 times the labelled patches: the gate (Paper C, the scaling runs; `.venv`, CPU).
+"""BigEarthNet v2 with 4 and 12 times the labelled patches, and today's patches in the older version: the gate (Paper C, the scaling
+runs; `.venv`, CPU).
 
     source .venv/bin/activate
-    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_benv2_more.py --set x4|x12|oldval [--root DIR]
+    CUDA_VISIBLE_DEVICES= python eo/scripts/verify_benv2_more.py --set x4|x12|oldval|old20k [--root DIR]
 
-eo/experiments/paper_c/benv2_more.py builds the sets; this file holds them against their sources, which it reads itself (the
+eo/experiments/paper_c/benv2_more.py builds the sets (old20k: benv2_old20k.py, with benv2_more's functions); this file holds them against their sources, which it reads itself (the
 release's index, GEO-Bench-2's 28,000-row roots, BigEarthNet v1's index and tokens). Every check has a control that must fail,
 and the gate passes only if every check holds and every control fails. Writes <root>/gate_<set>.json.
 
@@ -34,6 +35,18 @@ and the gate passes only if every check holds and every control fails. Writes <r
        equal today's); the reader serves its prompts and refuses its training role. Control: the patches moved by one.
   ZM9  SHA256SUMS matches the files. Control: one byte of one file changed (on a copy).
   ZM10 The GPU checks' records (precheck, recheck) pass, their controls fail, and they were made by this checkout's builder.
+
+old20k (today's 24,000 rows, the training rows' optical images from v1) runs ZM1 to ZM5, ZM11 and ZM9 on its own row ranges: every token
+but the training rows' optical ones must be today's (ZM1), and those must be v1's (ZM4, ZM5, ZM11). And:
+  ZM12 Against today's optical tokens, all 20,000 patches in all eight orientations: the same patch in the same orientation shares 0.6 to
+       0.8 of its tokens, and above 0.5 in every block of 250. Controls: the next patch, the next orientation, today's dihedral root in
+       place of this one, and a root with only view 0 replaced; each must fall outside.
+  ZM13 The reader, as the one-model mixture calls it: at three seeds the task's record is today's (rows, examples, micro-batches), a radar
+       example is today's bit for bit, an example with the optical image differs from today's in exactly the tokens in which the two
+       arrays differ, examples equal ones put together by hand, and the validation examples are today's. Controls: today's
+       examples against the older arrays, another seed's draws, and either root's orientations under the other's index.
+  ZM14 The records of the pairing (no patch without an older counterpart, the radar pixels of both versions equal) and of the GPU checks
+       pass, their controls fail, and they were made by this checkout's script with the builder that made x12.
 
 No label of a test patch is read: the release's labels are loaded for its training and validation splits only.
 """
@@ -97,6 +110,10 @@ class Set:
         self.idx = pd.read_parquet(self.root / "tok/index.parquet")
         self.y = np.load(self.root / "tok/labels19.npy")
         self.n = len(self.idx)
+        older = name == "old20k"
+        self.new = {"S2L2A": (0, N_TRAIN0)} if older else {m: (N0, self.n) for m in DIR}                    # rows with v1's tokens
+        self.kept = {"S2L2A": (N_TRAIN0, N0), "S1GRD": (0, N0)} if older else {m: (0, N0) for m in DIR}     # rows with today's
+        self.word = "older" if older else "added"
 
 
 # ------------------------------------------------------------------------------------------------------- sources
@@ -119,9 +136,9 @@ def zm1(s: Set):
         b = t.iloc[np.roll(np.arange(N0), -shift)].reset_index(drop=True)
         r = {"index": bool(a.equals(b)), "labels": bool(np.array_equal(s.y[:N0], np.roll(y0, -shift, 0)))}
         for part, src, w in parts:
-            for m in DIR:
-                x = np.asarray(npy(src / DIR[m] / "tokens.npy")[: N0 * w])
-                r[f"{part} {m}"] = bool(np.array_equal(arr(s.root, part, m)[: N0 * w], np.roll(x, -shift * w, 0)))
+            for m, (lo, hi) in s.kept.items():
+                x = np.asarray(npy(src / DIR[m] / "tokens.npy")[lo * w: hi * w])
+                r[f"{part} {m}"] = bool(np.array_equal(arr(s.root, part, m)[lo * w: hi * w], np.roll(x, -shift * w, 0)))
         return r
     ok, ctl = same(0), same(1)
     return all(ok.values()), not any(ctl.values()), {"equal": ok, "control_moved_by_one": ctl}
@@ -148,7 +165,7 @@ def zm2(s: Set):
     bad = tr.copy()
     for j, sp in enumerate(("validation", "test")):
         p = held[held["split"] == sp].iloc[7]
-        bad.iloc[N_TRAIN0 + 5 + j] = [p["patch_id"], int(row1[p["s2v1_name"]])]
+        bad.iloc[min(N_TRAIN0, len(bad) - 10) + 5 + j] = [p["patch_id"], int(row1[p["s2v1_name"]])]
     ctl = find(bad)
     ok = not any(got.values()) and rest["test rows"] == 0 and rest["validation is GEO-Bench-2's"] and rest["distinct patches"] == rest["distinct v1 patches"] == s.n
     return ok, all(v == 2 for v in ctl.values()), {"found": got, **rest, "control_two_planted": ctl}
@@ -185,13 +202,12 @@ def zm4(s: Set):
     info = {"v1 patch is the release's": int((want == r).sum()), "radar names agree": int((s1[r] == names).sum()),
             "control: radar names agree, shifted": int((s1[np.roll(r, -1)] == names).sum())}
     ok, ctl = info["v1 patch is the release's"] == info["radar names agree"] == s.n, info["control: radar names agree, shifted"] < 0.01 * s.n
-    n1 = s.n - N0
-    for mod in DIR:
-        v1 = npy(V1 / DIR[mod] / "tokens.npy")
-        a, b = v1[r[N0:]], v1[np.roll(r[N0:], -1)]
-        t, d = np.asarray(arr(s.root, "tok", mod)[N0:]), np.asarray(arr(s.root, "d8", mod)[N0 * V:: V])
+    for mod, (lo, hi) in s.new.items():
+        n1, v1 = hi - lo, npy(V1 / DIR[mod] / "tokens.npy")
+        a, b = v1[r[lo:hi]], v1[np.roll(r[lo:hi], -1)]
+        t, d = np.asarray(arr(s.root, "tok", mod)[lo:hi]), np.asarray(arr(s.root, "d8", mod)[lo * V: hi * V: V])
         e = {"tok": int((t == a).all(1).sum()), "d8 view 0": int((d == a).all(1).sum()), "control shifted": int((t == b).all(1).sum())}
-        info[mod] = {"added rows": n1, **e}
+        info[mod] = {f"{s.word} rows": n1, **e}
         ok, ctl = ok and e["tok"] == e["d8 view 0"] == n1, ctl and e["control shifted"] < 0.01 * n1
     return ok, ctl, info
 
@@ -208,19 +224,19 @@ def shares(d, lo: int, hi: int):
 
 def zm5(s: Set):
     ok, ctl, info = True, True, {}
-    for mod in DIR:
+    for mod, (lo, hi) in s.new.items():
         d, p = arr(s.root, "d8", mod), arr(s.root, "d8", mod, "present")
         assert d.shape == (s.n * V, 196) and d.dtype == np.uint16 and p.shape == (s.n * V,)
-        new, old = shares(d, N0, s.n), shares(d, 0, N_TRAIN0)
+        new, old = shares(d, lo, hi), shares(npy(TODAY_D8 / DIR[mod] / "tokens.npy"), 0, N_TRAIN0)
 
         def fine(x):                                                    # x: (views, 3) as shares gives them
             return bool((np.abs(x[1:, 0] - old[1:, 0]) <= BAND[mod]).all() and (x[1:, 1] <= old[1:, 1] + 1e-3).all()
                         and (x[1:, 2] <= old[1:, 2] + 1e-3).all())
         mx = max(int(np.asarray(d[c:c + 400000]).max()) for c in range(0, len(d), 400000))
         unturned, zeros = np.tile(new[:1], (V, 1)), np.array([[1.0, 1.0, new[0, 2]]] + [[0.0, 0.0, 1.0]] * (V - 1))
-        r = {"complete": bool(np.asarray(p).all()), "largest token": mx, "share equal to view 0, added": new[:, 0].tolist(),
-             "today": old[:, 0].tolist(), "patches equal to view 0, added": new[1:, 1].tolist(), "today, patches": old[1:, 1].tolist(),
-             "constant patches, added": new[:, 2].tolist(), "constant patches, today": old[:, 2].tolist(),
+        r = {"complete": bool(np.asarray(p).all()), "largest token": mx, f"share equal to view 0, {s.word}": new[:, 0].tolist(),
+             "today": old[:, 0].tolist(), f"patches equal to view 0, {s.word}": new[1:, 1].tolist(), "today, patches": old[1:, 1].tolist(),
+             f"constant patches, {s.word}": new[:, 2].tolist(), "constant patches, today": old[:, 2].tolist(),
              "control_unturned_passes": fine(unturned), "control_zeros_passes": fine(zeros)}
         info[mod] = r
         ok = ok and r["complete"] and mx < CODEBOOK and fine(new)
@@ -249,10 +265,10 @@ def turned(d, rows: np.ndarray, roll_view: int = 0, roll_row: int = 0):
 def zm11(s: Set, chunk: int = 256):
     ok, ctl, info = True, True, {}
     want = np.arange(1, V)
-    for mod in DIR:
-        d = arr(s.root, "d8", mod)
+    for mod, (lo0, hi0) in s.new.items():
+        d, d0 = arr(s.root, "d8", mod), npy(TODAY_D8 / DIR[mod] / "tokens.npy")
 
-        def look(lo, hi, **kw):
+        def look(d, lo, hi, **kw):
             wrong = n = 0
             right, worst = np.zeros(V - 1), 0.0
             for c in range(lo, hi, chunk):
@@ -264,10 +280,10 @@ def zm11(s: Set, chunk: int = 256):
                 worst = max(worst, float((own / np.maximum(rest, 1e-9)).max()))
                 right += (m.argmin(2) == want).sum(0)
             return {"blocks of 256 x orientation": n, "nearest grid wrong": wrong, "largest ratio, right to next": worst, "patches right": (right / (hi - lo)).tolist()}
-        new, old = look(N0, s.n), look(0, N_TRAIN0)
-        c1, c2 = look(N0, N0 + 20 * chunk, roll_view=1), look(N0, N0 + 20 * chunk, roll_row=1)
+        new, old = look(d, lo0, hi0), look(d0, 0, N_TRAIN0)
+        c1, c2 = look(d, lo0, lo0 + 20 * chunk, roll_view=1), look(d, lo0, lo0 + 20 * chunk, roll_row=1)
         good = new["nearest grid wrong"] == 0 and bool((np.abs(np.subtract(new["patches right"], old["patches right"])) <= 0.03).all())
-        info[mod] = {"added": new, "today": old, "control_next_orientation": c1, "control_next_patch": c2}
+        info[mod] = {s.word: new, "today": old, "control_next_orientation": c1, "control_next_patch": c2}
         ok = ok and good
         ctl = ctl and c1["nearest grid wrong"] > 0.9 * c1["blocks of 256 x orientation"] and c2["nearest grid wrong"] > 0.3 * c2["blocks of 256 x orientation"]
     return ok, ctl, info
@@ -431,8 +447,99 @@ def zm10(s: Set):
     return all(good.values()), ctl, {**good, "builder": code, "gpu": [pre["gpu"], re_["gpu"]], "at": [pre["at"], re_["at"]]}
 
 
+def zm12(s: Set, block: int = 250):
+    a, b = arr(s.root, "d8", "S2L2A"), npy(TODAY_D8 / DIR["S2L2A"] / "tokens.npy")
+
+    def equal(row=0, view=0, a=a):
+        """(blocks, 8): the share of tokens a block's patches have in common with today's root, each orientation."""
+        out = np.empty((N_TRAIN0 // block, V))
+        for j, c in enumerate(range(0, N_TRAIN0, block)):
+            x, y = (np.asarray(z[c * V: (c + block) * V]).reshape(block, V, 196) for z in (a, b))
+            out[j] = (x == np.roll(np.roll(y, -row, 0), -view, 1)).mean((0, 2))
+        return out
+
+    def fine(e):
+        return bool((e.mean(0) > 0.6).all() and (e.mean(0) < 0.8).all() and e.min() > 0.5)
+    e, nxt, turned_, own = equal(), equal(row=1), equal(view=1), equal(a=npy(TODAY_D8 / DIR["S2L2A"] / "tokens.npy"))
+    mixed = np.concatenate([e[:, :1], own[:, 1:]], 1)                    # only view 0 replaced: seven of eight orientations still today's
+    info = {"tokens equal to today's, by orientation": e.mean(0).tolist(), "lowest block": float(e.min()), "highest block": float(e.max()),
+            "control, next patch: highest block": float(nxt.max()), "control, next orientation: highest block": float(turned_.max()),
+            "control, today's dihedral root in its place": {"equal, lowest block": float(own.min()), "passes": fine(own)},
+            "control, only view 0 replaced": {"passes": fine(mixed)}}
+    return fine(e), not fine(nxt) and not fine(turned_) and max(nxt.max(), turned_.max()) < 0.2 and own.min() == 1 and not fine(own) and not fine(mixed), info
+
+
+def zm13(s: Set):
+    import torch
+    from eo.data import ben_vocab_nc as NC, thread1_mix as TM
+    tok, d8, lo = s.root / "tok", s.root / "d8", NC.get_modality("S2L2A").codebook_offset
+    mine, now = arr(s.root, "d8", "S2L2A"), npy(TODAY_D8 / DIR["S2L2A"] / "tokens.npy")
+    rng, info, ok, ctl = np.random.default_rng(0), {"by_seed": {}}, True, True
+
+    def optical_only(x, y, row, k) -> bool:
+        """x and y differ in exactly the optical tokens in which the two arrays differ in this orientation."""
+        d = x["input_ids"] != y["input_ids"]
+        ids = torch.cat([x["input_ids"][d], y["input_ids"][d]])
+        return (x.keys() == y.keys() and all(torch.equal(x[q], y[q]) for q in x if q != "input_ids") and bool(((ids >= lo) & (ids < lo + CODEBOOK)).all())
+                and int(d.sum()) == int((np.asarray(mine[V * row + k]) != np.asarray(now[V * row + k])).sum()))
+    for seed in (42, 43, 44):
+        new, old = _ben(tok, d8, seed, "train"), _ben(TODAY, TODAY_D8, seed, "train")
+        assert (new.rows == np.arange(N_TRAIN0)).all() and (old.rows == new.rows).all()
+        r1, r0 = TM.BenStreams(new, EXPOSURE, CAP).record(), TM.BenStreams(old, EXPOSURE, CAP).record()
+        n = {"radar only": 0, "radar only, equal to today's": 0, "with the optical image": 0, "with it, differ as the arrays do": 0}
+        for e in (0, 1, 2):
+            new.set_epoch(e), old.set_epoch(e)
+            for p in (int(v) for v in rng.choice(N_TRAIN0, 200, replace=False)):
+                assert new.inputs_for(p) == old.inputs_for(p) and new.view_for(p) == old.view_for(p)
+                if "S2" in new.inputs_for(p):
+                    n["with the optical image"] += 1
+                    n["with it, differ as the arrays do"] += optical_only(new[p], old[p], p, new.view_for(p))
+                else:
+                    n["radar only"] += 1
+                    n["radar only, equal to today's"] += _same(new[p], old[p])
+        rec = {"rows": r1["rows"], "epochs": r1["epochs"], "microbatches": r1["microbatches"], "examples": r1["examples"],
+               "record is today's": r1 == r0, "fields that differ": sorted(k for k in set(r0) | set(r1) if r0.get(k) != r1.get(k)), "training examples": n}
+        if seed == 42:
+            x = _ben(tok, d8, 43, "train")
+            new.set_epoch(0), old.set_epoch(0), x.set_epoch(0)
+            pick = [int(v) for v in rng.choice(N_TRAIN0, 400, replace=False)]
+            hand = sum(_by_hand(new, s, p) for p in pick)
+            optical = [p for p in pick if "S2" in old.inputs_for(p)]
+            today_ = sum(_by_hand(old, s, p) for p in optical)
+            other = sum(_same(new[p], x[p]) for p in pick)
+            rec.update({"examples right, by hand": f"{hand} of 400", "control: today's optical examples right against the older arrays": f"{today_} of {len(optical)}",
+                        "control: equal under another seed": other})
+            ok, ctl = ok and hand == 400, ctl and today_ < 0.02 * len(optical) and other < 40
+        v1, v0 = _ben(tok, d8, seed, "val"), _ben(TODAY, TODAY_D8, seed, "val")
+        ve = sum(_same(v1[p], v0[p]) for p in range(len(v0)))
+        rec["validation examples equal"] = f"{ve} of {len(v0)}"
+        ok = ok and r1 == r0 and r1["rows"] == N_TRAIN0 and ve == len(v0) == len(v1) == 4000 and min(n.values()) > 100 \
+            and n["radar only"] == n["radar only, equal to today's"] and n["with the optical image"] == n["with it, differ as the arrays do"]
+        info["by_seed"][seed] = rec
+    for what, a, b in (("today's orientations with this index", tok, TODAY_D8), ("these orientations with today's index", TODAY, d8)):
+        try:
+            _ben(a, b, 42, "train")
+            info[f"control: {what}"], ctl = "accepted", False
+        except RuntimeError as err:
+            info[f"control: {what}"] = f"refused: {str(err)[-90:]}"
+    return ok, ctl, info
+
+
+def zm14(s: Set):
+    rec = {k: json.loads((s.all / f"{k}_old20k.json").read_text()) for k in ("pairs", "precheck", "recheck")}
+    me, builder = (sha(REPO / f"eo/experiments/paper_c/{f}.py") for f in ("benv2_old20k", "benv2_more"))
+    p = rec["pairs"]
+    good = {"every patch has its older images": p["patches"] == N_TRAIN0 and not any(p["without an older counterpart"].values()),
+            "radar pixels equal in both versions": p["radar pixels equal"] == N_TRAIN0 and p["pass"], "precheck": rec["precheck"]["pass"],
+            "recheck": rec["recheck"]["pass"] and rec["recheck"]["block"] == [0, N_TRAIN0] and rec["recheck"]["complete"],
+            "made by this script": all(r["code_sha256"] == me for r in rec.values()),
+            "with x12's builder": all(r["builder_sha256"] == builder for r in rec.values()) and json.loads((s.all / "gate_x12.json").read_text())["ZM10"]["builder"] == builder}
+    ctl = p["control_fails"] and rec["recheck"]["control_fails"] and all(rec["precheck"][m]["control_fails"] for m in DIR)
+    return all(good.values()), bool(ctl), {**good, "script": me, "builder": builder, "gpu": [rec[k]["gpu"] for k in ("precheck", "recheck")], "at": [r["at"] for r in rec.values()]}
+
+
 ALL = (zm1, zm2, zm3, zm4, zm5, zm11, zm6, zm7, zm9, zm10)
-CHECKS = {"x4": ALL, "x12": ALL, "oldval": (zm8, zm9)}
+CHECKS = {"x4": ALL, "x12": ALL, "oldval": (zm8, zm9), "old20k": (zm1, zm2, zm3, zm4, zm5, zm11, zm12, zm13, zm9, zm14)}
 
 
 def main() -> None:
@@ -442,7 +549,7 @@ def main() -> None:
     ap.add_argument("--only", default="", help="comma-separated checks (writes no record)")
     a = ap.parse_args()
     s = Set(a.root, a.set)
-    want = {"x4": N4, "x12": N12, "oldval": N0}[a.set]
+    want = {"x4": N4, "x12": N12, "oldval": N0, "old20k": N0}[a.set]
     res, all_ok = {"set": a.set, "root": str(a.root), "rows": s.n, "rows_expected": want}, s.n == want
     for f in CHECKS[a.set]:
         name = f.__name__.upper()
