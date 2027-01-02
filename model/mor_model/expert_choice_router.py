@@ -100,6 +100,8 @@ class MoRLlamaDecoderLayer(nn.Module):
         #   mor.expert.rank "fp32": the router runs outside autocast and tokens are ranked by its raw output. "as_coded"
         #     (default) ranks sigmoid(score) * alpha in the autocast's dtype, where close scores become equal, and topk
         #     then chooses among equals by index.
+        #   mor.expert.select "random": each pass takes its tokens at random; the router still gives the gate and learns
+        #     from the same auxiliary loss. mor.rand_router draws the gate at random too.
         for blk in self.block:
             if cfg.mor.expert.get("share_attention", False):
                 blk.self_attn.__class__ = MoRLlamaAttention     # same modules and weights, the router's forward
@@ -128,6 +130,9 @@ class MoRLlamaDecoderLayer(nn.Module):
             raise ValueError(f"mor.expert.rank {self.eo_rank!r}: as_coded or fp32")
         if self.eo_rank == "fp32" and self.router_func != "sigmoid":
             raise ValueError("mor.expert.rank fp32 is written for router_func sigmoid")
+        self.eo_select = str(cfg.mor.expert.get("select", "score") or "score")
+        if self.eo_select not in ("score", "random") or (self.eo_select == "random" and cfg.mor.rand_router):
+            raise ValueError(f"mor.expert.select {self.eo_select!r}: score, or random with a learned router")
         self.eo_loss_per_microbatch = bool((cfg.get("training", None) or {}).get("loss_per_microbatch", False))
         # Plain attributes, nothing in the state dict:
         self.eo_count_keys = None       # [(key (bs, seq_len) long, -1 = not counted; n)], set by eo/train/expert_choice.py
@@ -172,8 +177,8 @@ class MoRLlamaDecoderLayer(nn.Module):
         """A pass whose tokens come from a fixed cut (eo_cut) or from outside (eo_force). `prev` is the bool mask of the
         positions still running, None at the first pass."""
         bs, seq_len, _ = total_x.shape
-        if self.cfg.mor.rand_router:
-            raise RuntimeError("eo_cut / eo_force need a learned router")
+        if self.cfg.mor.rand_router or (self.eo_select == "random" and self.eo_force is None):
+            raise RuntimeError("eo_cut / eo_force need a learned router, and a cut needs selection by score")
         if prev is not None and prev.dtype != torch.bool:
             raise RuntimeError("eo_cut / eo_force must be set on every pass or on none")
         alive = (torch.ones(bs, seq_len, dtype=torch.bool, device=total_x.device) if prev is None else prev.squeeze(-1))
@@ -272,8 +277,10 @@ class MoRLlamaDecoderLayer(nn.Module):
         eo_pad = self._eo_padding(attention_mask, bs, seq_len) if self.eo_mask_padding else None
         if eo_pad is not None and prev_selected_tokens is not None:
             eo_pad = torch.gather(eo_pad, 1, prev_selected_tokens.squeeze(-1))
-        if self.eo_rank == "fp32" or eo_pad is not None:
+        if self.eo_rank == "fp32" or eo_pad is not None or self.eo_select == "random":
             rank = _router_weights if (self.eo_rank == "fp32" and not self.cfg.mor.rand_router) else router_probs
+            if self.eo_select == "random":
+                rank = torch.rand(bs, x.shape[1], 1, device=x.device)
             if eo_pad is not None:
                 rank = rank.masked_fill(eo_pad.unsqueeze(-1), float("-inf"))
             _, selected_tokens = torch.topk(rank, top_k, dim=1, sorted=False)

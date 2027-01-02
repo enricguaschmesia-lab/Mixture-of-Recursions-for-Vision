@@ -7,11 +7,15 @@ orders and batches of eval_checkpoint.py's main pass). `.venv`.
               swap   the same rows with their images in another order (every image in another slot)
               cut    each pass takes what scores above a fixed number, so nothing depends on later tokens; the numbers are
                      set on training rows of the mixture's single-date stream, pass by pass, at the trained shares
+              exact  the same scores ranked from the router's raw fp32 output in place of the coded rounding (an arm that
+                     ranks as coded): what remains of its schedule once equal scores are told apart
             writes <out>/<tag>/step<k>_<precision>.npz and .json; rows.npz holds the tokens once
   analyse   what a table of means explains of the variation in depth, on rows the table has not seen (two halves of the rows,
             each scored with the other's table), over image positions:
               seq (slot and place, 1 of 990), place (1 of 196), type, code, type x place, and for the next token
               next_type, next_code
+            place_in_type = (type x place - type) / (1 - type): of the variation left inside a type, what place explains
+            P = the largest of seq, place and place_in_type; sqrt(P) is about the share of rows that follow a schedule
   selftest  planted schedules: each measure must read what was planted
 """
 from __future__ import annotations
@@ -64,7 +68,7 @@ def frame(ids, mids):
     last = pos % BLOCK == BLOCK - 2                      # the next token is the image's end mark
     nxt_m = np.where(last, 0, nxt_m)
     half = np.broadcast_to((np.random.default_rng(0).permutation(R) % 2 == 1)[:, None], (R, L))
-    k = {"seq": np.broadcast_to(pos, (R, L)), "place": place, "type": mids, "code": ids, "type_place": mids * PLACES + place,
+    k = {"seq": np.broadcast_to(pos, (R, L)), "place": place, "type": mids, "code": ids, "type_place": mids * PLACES + place, "type_seq": mids.astype(np.int64) * L + pos,
          "next_type": nxt_m, "next_code": nxt_i}
     return {n: v[:, img].reshape(-1).astype(np.int64) for n, v in k.items()}, half[:, img].reshape(-1), img
 
@@ -73,7 +77,10 @@ def explained(depth, K, half, img):
     d = depth[:, img].reshape(-1)
     fb = {"code": "type", "next_code": "next_type"}
     out = {k: cross_r2(d, v, half, K[fb[k]] if k in fb else None) for k, v in K.items()}
-    out["P"] = max(out["seq"], out["place"])
+    left = 1 - out["type"]
+    out["place_in_type"] = (out["type_place"] - out["type"]) / left if left > 1e-6 else 0.0
+    out["seq_in_type"] = (out["type_seq"] - out["type"]) / left if left > 1e-6 else 0.0
+    out["P"] = max(out["seq"], out["place"], out["place_in_type"])
     return out
 
 
@@ -111,7 +118,7 @@ def analyse(a):
     for p in sorted(a.dir.glob("step*_*.npz"), key=lambda p: (int(p.stem.split("_")[0][4:]), p.stem)):
         z = np.load(p)
         r = {}
-        for m in ("topk", "cut"):
+        for m in ("topk", "exact", "cut"):
             if f"depth_{m}" in z:
                 r[m] = {"explained": explained(z[f"depth_{m}"], K, half, img), **describe(z[f"depth_{m}"], K, img)}
             if f"nll_{m}" in z:
@@ -123,7 +130,7 @@ def analyse(a):
         res[p.stem] = r
         e = r.get("topk", {}).get("explained")
         if e:
-            print(p.stem, {k: round(v, 3) for k, v in e.items()}, "swap", r.get("swap"), "ties", r["meta"].get("ties"), flush=True)
+            print(p.stem, {k: round(v, 3) for k, v in e.items()}, "exact P", (r.get("exact") or {}).get("explained", {}).get("P"), "swap", r.get("swap"), "ties", r["meta"].get("ties"), flush=True)
     if not res:
         raise SystemExit(f"{a.dir} holds no step*.npz")
     (a.dir / "analysis.json").write_text(json.dumps(res, indent=1))
@@ -147,18 +154,24 @@ def selftest(a):
     three = np.broadcast_to(1 + np.arange(L) * 3 // L, (R, L)).copy()
     rand = 1 + np.argsort(np.argsort(rng.random((R, L)), 1), 1) * 3 // L
     some = np.where(rng.random(R)[:, None] < 0.30, three, rand)
-    bytype = np.take(np.array([0, 1, 3, 3, 2, 1, 2]), mids)
+    some20 = np.where(rng.random(R)[:, None] < 0.20, three, rand)
+    take = lambda score: 1 + np.argsort(np.argsort(score, 1), 1) * 3 // L          # noqa: E731  a third of each row at each depth
+    bytype = take(np.take(np.array([0, 1, 5, 3, 2, 4, 2.5]), mids) + 0.5 * rng.random((R, L)))
+    col = np.broadcast_to(np.arange(L) % BLOCK, (R, L))
+    mixed = take(np.where(np.isin(mids, (1, 4, 6)), col, BLOCK - col) + 0.5 * rng.random((R, L)))
     byplace = np.broadcast_to(1 + (np.arange(L) % BLOCK).clip(1, PLACES) * 3 // BLOCK, (R, L))
     code3 = 1 + (ids * 2654435761 % 2**32) % 3
-    ex = {n: explained(d, K, half, img) for n, d in dict(three=three, some=some, rand=rand, bytype=bytype, byplace=byplace, bycode=code3).items()}
+    ex = {n: explained(d, K, half, img) for n, d in dict(three=three, some=some, some20=some20, mixed=mixed, rand=rand, bytype=bytype, byplace=byplace, bycode=code3).items()}
     perm = np.stack([np.roll(np.arange(N_BLOCKS), rng.integers(1, N_BLOCKS)) for _ in range(R)])
     src = (perm[:, :, None] * BLOCK + np.arange(BLOCK)[None, None]).reshape(R, L)
     follows, sticks = swap_test(three, three, perm, img), swap_test(three, np.take_along_axis(three, src, 1), perm, img)
     checks = {
         "a three-band schedule by position reads P >= 0.99": ex["three"]["P"] >= 0.99,
-        "the same on 30% of the rows reads under 0.10, near 0.09": 0.07 <= ex["some"]["P"] <= 0.10,
+        "the same on 30% of the rows reads above the limit of a no (0.04), near 0.09": 0.07 <= ex["some"]["P"] <= 0.10,
+        "on 20% of the rows it reads near 0.04": 0.03 <= ex["some20"]["P"] <= 0.05,
+        "a place schedule turned round in some types: seq and place read under 0.06, P >= 0.9": max(ex["mixed"]["seq"], ex["mixed"]["place"]) < 0.06 and ex["mixed"]["P"] >= 0.9,
         "random selection reads P and every table <= 0.02": max(ex["rand"].values()) <= 0.02,
-        "a schedule by type reads P <= 0.02 and type >= 0.99": ex["bytype"]["P"] <= 0.02 and ex["bytype"]["type"] >= 0.99,
+        "a schedule by type, a third of each row at each depth, reads P <= 0.02 and type 0.8 to 0.9": ex["bytype"]["P"] <= 0.02 and 0.8 <= ex["bytype"]["type"] <= 0.9,
         "a schedule by place in the image reads place >= 0.99 and type <= 0.02": ex["byplace"]["place"] >= 0.99 and ex["byplace"]["type"] <= 0.02,
         "a schedule by code reads code >= 0.95 and P <= 0.02": ex["bycode"]["code"] >= 0.95 and ex["bycode"]["P"] <= 0.02,
         "swap: a schedule by position follows the new place": follows["nearer_new_place"] >= 0.99 and follows["kept"] <= 0.01,
@@ -211,6 +224,8 @@ def run(a):
         ce = F.cross_entropy(lg[:, :-1].float().transpose(1, 2), lab, reduction="none")
         return torch.where(lm > 0, ce, torch.full_like(ce, float("nan")))
 
+    if "exact" in modes and any(m.eo_rank != "as_coded" for m in L):
+        raise SystemExit("--modes exact is for an arm that ranks as coded")
     meta = {"run": str(a.run_dir), "config": a.config, "step": a.step, "precision": a.precision, "device": torch.cuda.get_device_name(0) if dev == "cuda" else "cpu",
             "loaded": str(loaded)[:300], "modes": modes, "time": time.strftime("%Y-%m-%dT%H:%M:%S")}
     cuts = None
@@ -241,7 +256,7 @@ def run(a):
         for m in L:
             m.eo_keep_scores, m.eo_cut, m.eo_scores = False, None, None
         meta["cuts"], meta["cut_rows"] = cuts, int(sum(b["input_ids"].shape[0] for b in mbs))
-    out = {f"depth_{m}": [] for m in modes if L} | {f"nll_{m}": [] for m in modes if m != "swap"}
+    out = {f"depth_{m}": [] for m in modes if L} | {f"nll_{m}": [] for m in modes if m not in ("swap", "exact")}
     ids_all, mids_all, perms, ties = [], [], [], [[0.0, 0] for _ in L]
     rng, seen, t0 = np.random.default_rng(11), 0, time.time()
     for b in loader:
@@ -264,6 +279,13 @@ def run(a):
             if L:
                 out["depth_topk"].append(d.cpu().numpy())
             del lg
+        if "exact" in modes:
+            for m in L:
+                m.eo_rank = "fp32"
+            _, d = forward(x)
+            for m in L:
+                m.eo_rank = "as_coded"
+            out["depth_exact"].append(d.cpu().numpy())
         if "swap" in modes:
             perm = np.stack([np.roll(np.arange(N_BLOCKS), rng.integers(1, N_BLOCKS)) for _ in range(len(ids))])
             src = torch.from_numpy((perm[:, :, None] * BLOCK + np.arange(BLOCK)[None, None]).reshape(len(ids), -1)).to(dev)

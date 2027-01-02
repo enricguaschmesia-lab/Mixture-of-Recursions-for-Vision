@@ -1,7 +1,8 @@
 # @package _global_
 #
-# ARM XC-mx: expert choice with the CLEVR configs' scores, seed 42: alpha 0.1, tokens ranked by sigmoid(score) * alpha in
-# bf16, where close scores are equal and topk picks by index. The diff from x_mx IN FULL: those three keys.
+# ARM XC-mx: expert choice as the CLEVR expert configs set it, seed 42: alpha 0.1, tokens ranked by sigmoid(score) * alpha in
+# bf16 (close scores are equal there and topk picks by index), and upstream's layer as it is: each pass has attention weights
+# of its own and padding takes part in the ranking. The diff from x_mx IN FULL: those five keys.
 defaults:
   - x_mx
   - _self_
@@ -10,4 +11,6 @@ mor:
   expert:
     alpha: 0.1
     rank: as_coded
+    share_attention: false
+    mask_padding: false
 precision: bf16

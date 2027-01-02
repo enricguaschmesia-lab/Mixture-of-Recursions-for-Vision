@@ -1,9 +1,12 @@
 # @package _global_
 #
-# ARM XR-mx: random selection at expert choice's capacities, seed 42. The diff from x_mx IN FULL: mor.rand_router true.
+# ARM XR-mx: random selection at expert choice's capacities, seed 42. The router still gives the gate and learns from the same
+# auxiliary loss, so the arm differs from x_mx only in which tokens a pass takes. The diff from x_mx IN FULL:
+# mor.expert.select random.
 defaults:
   - x_mx
   - _self_
 
 mor:
-  rand_router: true
+  expert:
+    select: random

@@ -13,12 +13,15 @@ seed-43 files). Every check has a control that must fail it. `.venv`, CPU:
                                                                     | the top-k itself; another selection
   EC4 Padding is never selected by pass 2 or 3, and its content changes no real position's logits; the auxiliary loss is the
       mean over real positions by hand                              | the same without mask_padding
-  EC5 One update through MoRTrainer: the gradient equals sum_m grad(CE_m + 0.016 S_m) / M by hand, for x_mx and xr_mx
+  EC5 One update through MoRTrainer: the gradient equals sum_m grad(CE_m + 0.016 S_m) / M by hand, for the three arms
                                                                     | S_m left out; a forward given num_items_in_batch raises
   EC6 The counts written for update 2 equal a recount from checkpoint-1 with the selection read by hooks and the keys
       derived here; the passes' totals are the capacities'          | the same with the streams shuffled
-  EC7 The mixture and the trainer accept the six configs, which differ from a_mx only in their documented keys
+  EC7 The mixture and the trainer accept the six configs, which differ from a_mx only in their documented keys; and the course
+      arm is as upstream built it, larger than x_mx by its separate attention weights
                                                                     | each of a list of other settings is refused
+  EC9 xr_mx takes its tokens at random and gates them by its router: x_mx's model forced to the same tokens gives the same
+      logits, and the tokens change with the seed                   | x_mx's own ranking gives other logits
   EC8 pretrain.py, 2 updates on the CPU of x_mx, xc_mx and xr_mx (smoke micro-batches, small width, fp32), a save, and a third update
       resumed from it that equals an uninterrupted run's            | preflight refuses the save under another arm
 """
@@ -287,7 +290,7 @@ def ec5():
     from eo.data import thread1_mix as TM
     from util.trainer_pt import MoRTrainer
     mbs = [batch("single"), batch("ben1"), batch("cloudsen12"), batch("kurosiwo")]
-    for arm in ("x_mx", "xr_mx"):
+    for arm in ("x_mx", "xr_mx", "xc_mx"):
         base, pcfg = build(compose(arm))
         OmegaConf.set_struct(pcfg, False)
         grads = {}
@@ -334,7 +337,28 @@ def ec5():
             raised = V._raises(lambda: fwd(m, mbs[0], num_items_in_batch=torch.tensor(5)))
             record("EC5 control: num_items_in_batch raises", raised, str(raised))
         else:
-            record("EC5 xr_mx: the trainer's gradient is the hand sum's", r < 1e-6, f"relative difference {r:.1e}; logged {log['loss']}")
+            record(f"EC5 {arm}: the trainer's gradient is the hand sum's", r < 1e-6, f"relative difference {r:.1e}; logged {log['loss']}")
+
+
+# ---------------------------------------------------------------------------------------------------------------- EC9
+def ec9():
+    (r, _), (x, _) = build(compose("xr_mx")), build(compose("x_mx"))
+    r.eval(), x.eval()
+    same = all(torch.equal(p, q) for p, q in zip(r.parameters(), x.parameters()))
+    b = batch("single", rows=2)
+    torch.manual_seed(1)
+    o, s = run(r, b)
+    torch.manual_seed(2)
+    _, s2 = run(r, b)
+    own, so = run(x, b)
+    for m, sel in zip(layers(x), s):
+        m.eo_force = sel
+    f, _ = run(x, b)
+    d, dc = float((f.logits - o.logits).abs().max()), float((own.logits - o.logits).abs().max())
+    n = b["input_ids"].shape[1]
+    record("EC9 random selection, the router's gate", same and d < 1e-4 and not torch.equal(s[1], s2[1]) and [int(x.sum(1)[0]) for x in s] == [n, int(n * 2 / 3), int(n / 3)],
+           f"same weights {same}; logits off by {d:.1e}; {float((s[1] & s2[1]).float().sum() / s[1].sum()):.3f} of pass 2's tokens in common between two draws (chance 0.667)")
+    record("EC9 control: the arm that ranks by score gives other logits", dc > 1e-2 and not torch.equal(s[1], so[1]), f"{dc:.3f}")
 
 
 # ---------------------------------------------------------------------------------------------------------- EC6 and EC8
@@ -440,9 +464,10 @@ def ec8():
         return PF.check_resume_checkpoint(PF.PreflightContext(
             gpu_alias="titanx", run_dir=d, config_path=REPO / "conf/pretrain_vision" / f"{V.ARMS.get(arm) or ARMS[arm]}.yaml", overrides={},
             env=dict(os.environ), check_torch=False, allow_existing=True, resuming=True, n_gpus=1))
-    good = {a: check(a, runs[a][1]).ok for a in ("x_mx", "xr_mx")}
-    wrong = {f"{s} as {t}": check(t, runs[s][1]) for s, t in (("x_mx", "xr_mx"), ("xr_mx", "x_mx"), ("x_mx", "a_mx"), ("xr_mx", "r_mx"), ("xr_mx", "v5_mx"))}
-    record("EC8 preflight accepts each save under its own arm", all(good.values()), str(good))
+    good = {a: check(a, runs[a][1]).ok for a in ("x_mx", "xc_mx", "xr_mx")}
+    wrong = {f"{s} as {t}": check(t, runs[s][1]) for s, t in (("x_mx", "a_mx"), ("x_mx", "r_mx"), ("xc_mx", "a_mx"), ("xr_mx", "v5_mx"))}
+    rand = PF._checkpoint_arm(Path("."), ["model.layers.1.block.0.mlp.up_proj.weight"], {})
+    record("EC8 preflight accepts each save under its own arm", all(good.values()) and rand == (True, True, True), f"{good}; a save without a router reads as the random-router kind: {rand}")
     record("EC8 control: and refuses it under another", not any(v.ok for v in wrong.values()), "; ".join(f"{k}: {'ACCEPTED' if v.ok else 'refused'}" for k, v in wrong.items()))
 
 
@@ -456,7 +481,7 @@ def ec7():
          "mor.expert.mask_padding", "mor.expert.rank")
     S = ("seed", "thread1.replay.record")
     allowed = {"x_mx": E, "x_mx_s43": E + S, "xc_mx": E + ("precision",), "xc_mx_s43": E + S + ("precision",),
-               "xr_mx": E + ("mor.rand_router",), "xr_mx_s43": E + S + ("mor.rand_router",)}
+               "xr_mx": E + ("mor.expert.select",), "xr_mx_s43": E + S + ("mor.expert.select",)}
     extra = {k: V._covered(V._diff_keys(a, V._loaded(ARMS[k])), v) for k, v in allowed.items()}
     built = {k: not V._raises(lambda k=k: TM._check_run(compose(k), TM.Thread1Config.from_cfg(compose(k)))) if hasattr(TM.Thread1Config, "from_cfg")
              else len(V._mixture(ARMS[k], V.SMOKE)) > 0 for k in ("x_mx", "xc_mx", "xr_mx")}
@@ -464,10 +489,12 @@ def ec7():
     record("EC7 the six configs are accepted and differ from a_mx only in their documented keys",
            not any(probs.values()) and not any(extra.values()) and all(built.values()) and all(v == (43 if k.endswith("s43") else 42) for k, v in seeds.items()),
            f"problems {probs}; other keys {extra}; mixture builds {built}; seeds {seeds}")
+    size = {k: sum(p.numel() for p in build(compose(k), noise=0)[0].parameters()) for k in ("x_mx", "xc_mx", "xr_mx")}
+    record("EC7 x_mx and xr_mx have one size, xc_mx is larger", size["x_mx"] == size["xr_mx"] < size["xc_mx"], str(size))
     other = ["mor.expert.alpha=0.5", "mor.expert.rank=as_coded", "precision=bf16", "mor.expert.coeff=0.001", "mor.expert.coeff=0.01",
              "mor.expert.share_attention=false", "mor.expert.mask_padding=false", "mor.expert.sampling=aux_router", "mor.expert.router_func=tanh",
              "mor.expert.gating=none", "mor.expert.cap_warmup_step=100", "mor.expert.include_first=false", "mor.router_type=mlp", "mor.z_loss=true",
-             "mor.temp=2.0", "mor.capacity='1.0,0.5,0.25'", "recursive.num_recursion=2", "recursive.sharing=cycle", "recursive.enable=false",
+             "mor.rand_router=true", "+mor.expert.select=other", "mor.temp=2.0", "mor.capacity='1.0,0.5,0.25'", "recursive.num_recursion=2", "recursive.sharing=cycle", "recursive.enable=false",
              "+gradient_checkpointing=true", "mor.token.balancing=loss_free", "kv_sharing.enable=true"]
     res = {}
     for o in other:
@@ -483,7 +510,7 @@ def ec7():
     record("EC7 control: the mixture refuses one too", V._raises(lambda: TM.build_train(compose("x_mx", V.SMOKE + ["mor.expert.alpha=0.5"]))), "alpha 0.5")
 
 
-ORDER = ("EC1", "EC2", "EC3", "EC4", "EC5", "EC7", "EC6", "EC8")
+ORDER = ("EC1", "EC2", "EC3", "EC4", "EC5", "EC9", "EC7", "EC6", "EC8")
 
 
 def main() -> int:

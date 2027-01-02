@@ -4,9 +4,12 @@ writes at every update.
 
 WHAT MAY TRAIN. `config_problems` lists every way a config leaves the settings that gate eo/scripts/verify_mor_expert.py
 tests; eo/data/thread1_mix.py and MoRTrainer refuse a run with any. Tested are the 1 + 3 + 1 block with three passes, a
-linear router, sigmoid scores, capacities 1, 2/3 and 1/3, the auxiliary loss at 0.016, shared attention, padding left
-out of the ranking, and two (alpha, rank, precision) combinations: (1.0, fp32, fp16) and (0.1, as_coded, bf16), each
-also at precision fp32 for CPU checks. mor.rand_router true (random selection at the same capacities) is the third arm.
+linear router, sigmoid scores, capacities 1, 2/3 and 1/3, the auxiliary loss at 0.016, and three arms:
+  repaired       alpha 1, ranking on fp32 scores, fp16, shared attention, padding left out of the ranking
+  random         the same, each pass taking its tokens at random (mor.expert.select random), gate and losses learned as there
+  as configured  the CLEVR expert configs' alpha 0.1, ranking as coded in bf16, and upstream's layer as it is: attention
+                 weights of its own per pass, padding in the ranking
+each also at precision fp32 for CPU checks.
 
 WHY 0.016. Upstream adds 0.001 x the auxiliary loss to every micro-batch's share of the update's loss without dividing it
 by the accumulation steps; at the CLEVR configs' 16 steps that weighs 0.016 against the mean loss. Under
@@ -30,7 +33,9 @@ import torch
 
 BANDS = 10
 FILE = "expert_shares.jsonl"
-TESTED = {(1.0, "fp32", "fp16"), (0.1, "as_coded", "bf16"), (1.0, "fp32", "fp32"), (0.1, "as_coded", "fp32")}
+#: (alpha, rank, select, share_attention, mask_padding, precision)
+TESTED = {(a, r, s, k, k, p) for a, r, s, k, ps in ((1.0, "fp32", "score", True, ("fp16", "fp32")), (1.0, "fp32", "random", True, ("fp16", "fp32")),
+                                                   (0.1, "as_coded", "score", False, ("bf16", "fp32"))) for p in ps}
 
 
 def _get(c, k, d=None):
@@ -67,11 +72,11 @@ def config_problems(cfg) -> List[str]:
     need("mor.expert.include_first", bool(_get(e, "include_first", True)), True)
     need("mor.expert.coeff", float(_get(e, "coeff", 0.01)), 0.016)
     need("mor.expert.gating", _get(e, "gating", "weighted"), "weighted")
-    need("mor.expert.share_attention", _get(e, "share_attention", False), True)
-    need("mor.expert.mask_padding", _get(e, "mask_padding", False), True)
-    combo = (float(_get(e, "alpha", 0.1)), str(_get(e, "rank", "as_coded")), str(_get(cfg, "precision")))
+    need("mor.rand_router", bool(_get(mor, "rand_router", False)), False)
+    combo = (float(_get(e, "alpha", 0.1)), str(_get(e, "rank", "as_coded")), str(_get(e, "select", "score")), bool(_get(e, "share_attention", False)),
+             bool(_get(e, "mask_padding", False)), str(_get(cfg, "precision")))
     if combo not in TESTED:
-        p.append(f"(mor.expert.alpha, rank, precision) {combo} (need one of {sorted(TESTED)})")
+        p.append(f"(mor.expert.alpha, rank, select, share_attention, mask_padding, precision) {combo} (need one of {sorted(TESTED)})")
     if _get(_get(cfg, "kv_sharing") or {}, "enable"):
         p.append("kv_sharing with expert choice")
     if _get(_get(cfg, "relaxation") or {}, "enable"):
