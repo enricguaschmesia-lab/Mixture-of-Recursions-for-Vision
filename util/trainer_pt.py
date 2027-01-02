@@ -279,7 +279,11 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         self.loss_per_microbatch = bool(cfg is not None and (cfg.get("training") or {}).get("loss_per_microbatch", False))
         if self.loss_per_microbatch:
             problems = []
-            if cfg.mor.get("type") != "token":
+            expert = cfg.mor.get("type") == "expert"
+            if expert:      # 2027-01-02: only the settings gate verify_mor_expert.py covers
+                from eo.train.expert_choice import config_problems
+                problems += config_problems(cfg)
+            elif cfg.mor.get("type") != "token":
                 problems.append(f"mor.type {cfg.mor.get('type')!r} (token-choice only)")
             if cfg.mor.token.get("balancing") not in ("loss",) and not cfg.mor.get("rand_router", False):
                 problems.append(f"mor.token.balancing {cfg.mor.token.get('balancing')!r} (loss only)")
@@ -290,7 +294,7 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         super().__init__(*args, **kwargs)
         if self.loss_per_microbatch:
             self.model_accepts_loss_kwargs = False
-            layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == "token"]
+            layers = [m for m in self.model.modules() if getattr(m, "mor_type", None) == cfg.mor.get("type")]
             if not layers or not all(getattr(m, "eo_loss_per_microbatch", False) for m in layers):
                 raise ValueError("training.loss_per_microbatch: the model's MoR layer was not built with it "
                                  "(its balancing and z terms would keep the per-token scaling)")
@@ -314,6 +318,12 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
         self.init_per_modality(cfg)      # shared with EOTrainer, see the mixin
         self.cfg = cfg
         self._eo_depth_setup()
+        self._ec = None     # expert choice on the mixture: the passes' counts per update (eo/train/expert_choice.py)
+        if cfg.get("dataset") == "thread1_mix" and cfg.mor.get("enable", False) and cfg.mor.get("type") == "expert":
+            if self.args.world_size > 1:
+                raise ValueError("expert choice on the mixture is gated on one process only")
+            from eo.train.expert_choice import ExpertShares
+            self._ec = ExpertShares(cfg, self.model, self.args.output_dir)
         self._ct_setup()
         self._dt_setup()
         self._mx_prepass_setup()
@@ -1723,8 +1733,13 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
                 ct["ent_sum"] = es.detach().double() if ct["ent_sum"] is None else ct["ent_sum"] + es.detach().double()
                 ct["ent_cnt"] = ec.detach().double() if ct["ent_cnt"] is None else ct["ent_cnt"] + ec.detach().double()
         else:
+            ec = getattr(self, "_ec", None) if train_fwd else None
+            if ec is not None:
+                ec.before(inputs, modality_ids)
             outputs = self._dt_forward(model, inputs, modality_ids,
                                        bool(model.training and not return_outputs))
+            if ec is not None:
+                ec.after()
         if mx is not None:
             self._mx_after_forward()
 
@@ -1803,6 +1818,8 @@ class MoRTrainer(PerModalityLossMixin, Trainer):
     def _maybe_log_save_evaluate(self, tr_loss, grad_norm, model, trial, epoch, ignore_keys_for_eval, start_time):
         self._mx_end_update()           # P0 M8: the update's pre-pass checked and cleared, before its line is written
         self._eo_depth_flush()          # once per update: the depth shares of the update that just ended
+        if getattr(self, "_ec", None) is not None:
+            self._ec.flush(int(self.state.global_step))
         if self.control.should_log and self.state.global_step > self._globalstep_last_logged:
             if is_torch_xla_available():
                 xm.mark_step()

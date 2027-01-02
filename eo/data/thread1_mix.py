@@ -735,7 +735,13 @@ def _check_run(cfg, tc: Thread1Config) -> Tuple[int, int, int]:
     # MoRTrainer and the token-choice layer honour training.loss_per_microbatch (gate verify_mor_mx.py MX3). Expert-choice
     # and a recursive model without a router stay refused.
     mor, rec = (cfg.get("mor") or {}), (cfg.get("recursive") or {})
-    if mor.get("enable") and (mor.get("type") != "token" or not rec.get("enable")):
+    if mor.get("enable") and mor.get("type") == "expert":
+        # 2027-01-02: expert choice, only in the settings gate verify_mor_expert.py covers (eo/train/expert_choice.py)
+        from eo.train.expert_choice import config_problems
+        problems = config_problems(cfg)
+        if problems:
+            raise ValueError("the Thread 1 mixture trains an expert-choice MoR only in its tested settings: " + "; ".join(problems))
+    elif mor.get("enable") and (mor.get("type") != "token" or not rec.get("enable")):
         raise ValueError("the Thread 1 mixture trains the vanilla arm or a token-choice MoR (mor.type token, recursive)")
     if rec.get("enable") and not mor.get("enable"):
         raise ValueError("the Thread 1 mixture trains the vanilla arm or a token-choice MoR, not a recursive model without "

@@ -1,0 +1,22 @@
+# @package _global_
+#
+# ARM X-mx: expert-choice routing on the mixture, seed 42. Each pass takes the best-scored share of the sequence (1, 2/3,
+# 1/3) where a_mx's router gives each token a depth. Gate: eo/scripts/verify_mor_expert.py; the settings that may train:
+# eo/train/expert_choice.py. The diff from a_mx IN FULL:
+#   mor.type expert; mor.router_type linear and mor.z_loss false (the MoR authors' expert-choice recipe, sigmoid and aux_loss
+#   already stand in the block); mor.expert.alpha 1.0 (0.1 there) and coeff 0.016 (0.001 x 16 accumulation steps, which
+#   upstream does not divide out); share_attention, mask_padding, rank fp32: model/mor_model/expert_choice_router.py.
+defaults:
+  - a_mx
+  - _self_
+
+mor:
+  type: expert
+  router_type: linear
+  z_loss: false
+  expert:
+    alpha: 1.0
+    coeff: 0.016
+    share_attention: true
+    mask_padding: true
+    rank: fp32

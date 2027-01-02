@@ -1578,6 +1578,8 @@ def _checkpoint_arm(ckpt: Path, keys: List[str], cfg: dict) -> "tuple[bool, bool
         return True, True, False   # MoR implies recursive sharing here
     if any(".block_list." in k for k in keys):
         return True, True, True    # the MoR transform without a learned router
+    if any(".block." in k for k in keys):
+        return True, True, True    # expert choice's transform (one `.block.` per pass) without a learned router
 
     n_layers = (cfg.get("model_config") or {}).get("num_hidden_layers")
     n_rec = (cfg.get("recursive") or {}).get("num_recursion")
@@ -1689,6 +1691,14 @@ def check_resume_checkpoint(ctx: PreflightContext) -> CheckResult:
             "Resuming across arms is a PARTIAL model load that HF reports as a warning. "
             "It is caught today only by the optimizer's param-group check, i.e. only when "
             "optimizer.pt is present. Do not rely on that.")
+
+    if got_mor:     # token choice keeps one `block_list`, expert choice one `.block.` per pass (2027-01-02)
+        got_type = "expert" if any(".block." in k for k in keys) else "token"
+        want_type = (cfg.get("mor") or {}).get("type")
+        if got_type != want_type:
+            return CheckResult("resume checkpoint", False,
+                               f"{ckpt.name} is a {got_type}-choice checkpoint but this run is {want_type}-choice",
+                               "Resuming across arms is a PARTIAL model load that HF reports as a warning.")
 
     step = ckpt.name[11:]
     fmt = "safetensors" if (ckpt / "model.safetensors").is_file() else "bin"

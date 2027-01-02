@@ -92,8 +92,19 @@ class MoRLlamaDecoderLayer(nn.Module):
         self.cap_warmup_step = cap_warmup_step  # warm_up step for capacity_factor
         
         torch_dtype = get_param_dtype(cfg)
+        # EO (expert choice on the task mixture, 2027-01-02). Every key below is absent from upstream's configs, and then
+        # nothing changes (gate verify_mor_expert.py EC1).
+        #   mor.expert.share_attention: keep the block's attention weights. Upstream builds a NEW attention per pass here,
+        #     after the sharing step, so the passes share their MLPs and norms but not their attention.
+        #   mor.expert.mask_padding: padding takes no part in the ranking or the auxiliary loss.
+        #   mor.expert.rank "fp32": the router runs outside autocast and tokens are ranked by its raw output. "as_coded"
+        #     (default) ranks sigmoid(score) * alpha in the autocast's dtype, where close scores become equal, and topk
+        #     then chooses among equals by index.
         for blk in self.block:
-            blk.self_attn = MoRLlamaAttention(config, blk.self_attn.layer_idx).to(torch_dtype)
+            if cfg.mor.expert.get("share_attention", False):
+                blk.self_attn.__class__ = MoRLlamaAttention     # same modules and weights, the router's forward
+            else:
+                blk.self_attn = MoRLlamaAttention(config, blk.self_attn.layer_idx).to(torch_dtype)
 
         self.training_step = 0
         
@@ -110,6 +121,84 @@ class MoRLlamaDecoderLayer(nn.Module):
             self.mlp_router = ROUTER_TYPES[cfg.mor.router_type](config).to(torch_dtype)
             
         self.bce_loss = nn.BCEWithLogitsLoss(reduction="sum")
+
+        self.eo_mask_padding = bool(cfg.mor.expert.get("mask_padding", False))
+        self.eo_rank = str(cfg.mor.expert.get("rank", "as_coded") or "as_coded")
+        if self.eo_rank not in ("as_coded", "fp32"):
+            raise ValueError(f"mor.expert.rank {self.eo_rank!r}: as_coded or fp32")
+        if self.eo_rank == "fp32" and self.router_func != "sigmoid":
+            raise ValueError("mor.expert.rank fp32 is written for router_func sigmoid")
+        self.eo_loss_per_microbatch = bool((cfg.get("training", None) or {}).get("loss_per_microbatch", False))
+        # Plain attributes, nothing in the state dict:
+        self.eo_count_keys = None       # [(key (bs, seq_len) long, -1 = not counted; n)], set by eo/train/expert_choice.py
+        self.eo_pass_counts = None      # per key: (n,) long, the positions this pass selected
+        self.eo_cut_ties = None         # (sum over rows of the share of candidates whose score equals the cut's, rows)
+        self.eo_cut = None              # evaluation: select score >= eo_cut, a fixed number, in place of the top-k
+        self.eo_force = None            # evaluation: (bs, seq_len) bool, the positions this pass takes
+        self.eo_scores = None           # evaluation: with eo_keep_scores, this pass's raw scores (bs, seq_len), nan = no candidate
+        self.eo_keep_scores = False
+
+    @staticmethod
+    def _eo_padding(attention_mask, bs, seq_len):
+        """(bs, seq_len) bool, True on padding, from the mask the model built; None when it holds none. Padding is on the
+        right, so the last row of a causal mask hides exactly the padded columns."""
+        if attention_mask is None:
+            return None
+        if attention_mask.dim() == 2:
+            return attention_mask == 0
+        return (attention_mask[:, 0, -1, :seq_len] < 0).expand(bs, -1)
+
+    def _eo_masked_pass(self, total_x, select, weights, attention_mask, position_ids, position_embeddings, **kw):
+        """One pass over the positions in `select` (bs, seq_len) when rows take different numbers of them (evaluation
+        only): the block runs on the full sequence with every unselected key hidden, and only selected positions are
+        updated. A selected token attends to the same keys as in the gathered pass (gate EC4)."""
+        bs, seq_len, _ = total_x.shape
+        lo = torch.finfo(total_x.dtype).min
+        ok = torch.ones(seq_len, seq_len, dtype=torch.bool, device=total_x.device).tril()[None, None]
+        if attention_mask is not None:
+            ok = ok & (attention_mask[:, :, :, :seq_len] >= 0)
+        ok = ok & select[:, None, None, :]
+        ok = ok | torch.eye(seq_len, dtype=torch.bool, device=total_x.device)[None, None]
+        mask = torch.zeros(bs, 1, seq_len, seq_len, dtype=total_x.dtype, device=total_x.device).masked_fill(~ok, lo)
+        h = total_x
+        for blk in self.block:
+            out = blk(h, attention_mask=mask, position_ids=position_ids, past_key_value=None, output_attentions=False,
+                      use_cache=False, cache_position=None, position_embeddings=position_embeddings, **kw)
+            h = out[0]
+        upd = h * weights if self.cfg.mor.expert.get("gating", "weighted") == "weighted" else h
+        return torch.where(select.unsqueeze(-1), total_x + upd, total_x), out
+
+    def _eo_eval_pass(self, total_x, attention_mask, position_ids, position_embeddings, prev, **kw):
+        """A pass whose tokens come from a fixed cut (eo_cut) or from outside (eo_force). `prev` is the bool mask of the
+        positions still running, None at the first pass."""
+        bs, seq_len, _ = total_x.shape
+        if self.cfg.mor.rand_router:
+            raise RuntimeError("eo_cut / eo_force need a learned router")
+        if prev is not None and prev.dtype != torch.bool:
+            raise RuntimeError("eo_cut / eo_force must be set on every pass or on none")
+        alive = (torch.ones(bs, seq_len, dtype=torch.bool, device=total_x.device) if prev is None else prev.squeeze(-1))
+        raw, probs, rank = self._eo_scores(total_x)
+        if self.eo_force is not None:
+            select = self.eo_force.to(total_x.device) & alive
+        else:
+            select = alive & (rank.squeeze(-1).float() >= float(self.eo_cut))
+            pad = self._eo_padding(attention_mask, bs, seq_len) if self.eo_mask_padding else None
+            if pad is not None and prev is not None:
+                select = select & ~pad
+        if self.eo_keep_scores:
+            self.eo_scores = rank.squeeze(-1).detach().float().masked_fill(~alive, float("nan"))
+        x, out = self._eo_masked_pass(total_x, select, probs, attention_mask, position_ids, position_embeddings, **kw)
+        return MoRLayerOutputWithPast(hidden_state=x, attention_weights=out[1:], selected_tokens=select.unsqueeze(-1))
+
+    def _eo_scores(self, x):
+        """(raw router output, gate, the quantity tokens are ranked by), each (bs, n, 1), for router_func sigmoid."""
+        if self.eo_rank == "fp32":
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                raw = self.mor_router(x.float() / self.cfg.mor.temp)
+            return raw, F.sigmoid(raw) * self.cfg.mor.expert.alpha, raw
+        raw = self.mor_router(x / self.cfg.mor.temp)
+        probs = F.sigmoid(raw) * self.cfg.mor.expert.alpha
+        return raw, probs, probs
                                         
     def reset_parameters(self):
         for blk in self.block:
@@ -134,6 +223,12 @@ class MoRLlamaDecoderLayer(nn.Module):
     ):          
         total_x = x
         bs, seq_len, hidden_dim = total_x.shape
+        if self.eo_loss_per_microbatch and kwargs.get("num_items_in_batch", None) is not None:
+            raise RuntimeError("training.loss_per_microbatch, but the forward received num_items_in_batch")
+        if self.eo_cut is not None or self.eo_force is not None:
+            if self.training:
+                raise RuntimeError("eo_cut / eo_force are for evaluation")
+            return self._eo_eval_pass(total_x, attention_mask, position_ids, position_embeddings, prev_selected_tokens, **kwargs)
         
         if self.training:
             self.training_step += 1
@@ -154,9 +249,12 @@ class MoRLlamaDecoderLayer(nn.Module):
         
         """STEP 1: get logits and top_k tokens"""
         if not self.cfg.mor.rand_router:
-            _router_weights = self.mor_router(x / self.cfg.mor.temp) # [bs, seq_len, 1]
+            _router_weights = self.mor_router(x / self.cfg.mor.temp) if self.eo_rank != "fp32" else None # [bs, seq_len, 1]
         
-            if self.router_func is None:
+            if self.eo_rank == "fp32":
+                _router_weights, router_probs, _ = self._eo_scores(x)
+                router_weights = F.sigmoid(_router_weights)
+            elif self.router_func is None:
                 router_probs = router_weights = _router_weights
             elif self.router_func == "sigmoid":
                 router_weights = F.sigmoid(_router_weights)
@@ -171,7 +269,28 @@ class MoRLlamaDecoderLayer(nn.Module):
             router_weights = _router_weights = torch.rand(bs, x.shape[1], 1, device=x.device, dtype=x.dtype)
             router_probs = router_weights * self.cfg.mor.expert.get("alpha", 0.1)
             
-        weights, selected_tokens = torch.topk(router_probs, top_k, dim=1, sorted=False) # [bs, k, 1]
+        eo_pad = self._eo_padding(attention_mask, bs, seq_len) if self.eo_mask_padding else None
+        if eo_pad is not None and prev_selected_tokens is not None:
+            eo_pad = torch.gather(eo_pad, 1, prev_selected_tokens.squeeze(-1))
+        if self.eo_rank == "fp32" or eo_pad is not None:
+            rank = _router_weights if (self.eo_rank == "fp32" and not self.cfg.mor.rand_router) else router_probs
+            if eo_pad is not None:
+                rank = rank.masked_fill(eo_pad.unsqueeze(-1), float("-inf"))
+            _, selected_tokens = torch.topk(rank, top_k, dim=1, sorted=False)
+            weights = torch.gather(router_probs, 1, selected_tokens)
+        else:
+            rank = router_probs
+            weights, selected_tokens = torch.topk(router_probs, top_k, dim=1, sorted=False) # [bs, k, 1]
+        if self.eo_keep_scores and not self.training:
+            full = torch.full((bs, seq_len), float("nan"), device=x.device)
+            at = (torch.arange(seq_len, device=x.device).expand(bs, -1) if prev_selected_tokens is None
+                  else prev_selected_tokens.squeeze(-1))
+            self.eo_scores = full.scatter(1, at, rank.detach().float().squeeze(-1))
+        if self.eo_count_keys is not None and top_k < x.shape[1]:
+            with torch.no_grad():
+                r = rank.detach().squeeze(-1)
+                cut = torch.gather(r, 1, selected_tokens.squeeze(-1)).amin(1, keepdim=True)
+                self.eo_cut_ties = ((r == cut).float().mean(1).sum(), bs)
         # IMPORTANT: need to sort indices to keep causal order for those tokens that are processed in a block
         selected_tokens, index = torch.sort(selected_tokens, dim=1)
         weights = torch.gather(weights, dim=1, index=index)
@@ -207,7 +326,13 @@ class MoRLlamaDecoderLayer(nn.Module):
                 topk_acc = topk_acc / (bs * top_k)
                 
             elif self.sampling == "aux_loss":
-                if self.router_func is None or self.router_func == "sigmoid":
+                if eo_pad is not None:
+                    keep = ~eo_pad.view(-1)
+                    sampling_loss = F.binary_cross_entropy_with_logits(
+                        _router_weights.view(-1), targets.view(-1).to(_router_weights.dtype), weight=keep.to(_router_weights.dtype),
+                        reduction="sum") / keep.sum()
+                    prediction = (router_weights >= 0.5)
+                elif self.router_func is None or self.router_func == "sigmoid":
                     sampling_loss = self.bce_loss(_router_weights.view(-1), targets.view(-1)) / (bs * router_weights.shape[1])
                     prediction = (router_weights >= 0.5)
                 elif self.router_func == "tanh":
@@ -222,6 +347,13 @@ class MoRLlamaDecoderLayer(nn.Module):
         if prev_selected_tokens is not None:
             selected_tokens = torch.gather(prev_selected_tokens, dim=1, index=selected_tokens)
             indices_expanded = selected_tokens.expand(-1, -1, hidden_dim)
+        if self.eo_count_keys is not None:
+            with torch.no_grad():
+                self.eo_pass_counts = []
+                for key, n in self.eo_count_keys:
+                    at = torch.gather(key, 1, selected_tokens.squeeze(-1)).reshape(-1)
+                    self.eo_pass_counts.append(torch.zeros(n, dtype=torch.long, device=at.device).scatter_add_(
+                        0, at.clamp(min=0), (at >= 0).long()))
 
         if "kv_sharing" in self.cfg and self.cfg.kv_sharing.enable and "update_cache" in self.cfg.kv_sharing and self.cfg.kv_sharing.update_cache:
             kwargs["selected_tokens"] = selected_tokens
